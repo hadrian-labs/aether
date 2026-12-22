@@ -652,7 +652,10 @@ public:
             reopen_plan_ = 0;
         }
         in_prompt_ = r.more;
-        const int step_limit = (r.pos > 0 && !r.more) ? kStepTailTokens : prefillp::kStepPrompt;
+        const bool stq_short = m_.prompt_dims().stq_dq_bytes > 0 && !prefill_ && !r.more && r.rows_after == 0 && !r.next_tokens;
+        const int step_limit = (r.pos > 0 && !r.more) ? kStepTailTokens
+                               : stq_short ? kStqStepTailTokens
+                               : prefillp::kStepPrompt;
         if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > step_limit) {
             std::string err;
             const int batched = r.n_tokens;
@@ -664,9 +667,9 @@ public:
             // a final short tail after a yield boundary runs decode windows on the whole tier
             // instead of reopening a prompt workspace just for a handful of tokens
             const int base_tail = m_.prompt_dims().stq_dq_bytes > 0 ? kStqStepTailTokens : kStepTailTokens;
-            // Follow-ups (pos > 0) keep the warm VRAM tier intact up to 160 fresh tokens; new conversations (pos == 0)
-            // use decode windows up to 64 tokens (warming VRAM + DSpark) and fast batched prefill + partial lend above 64.
-            const int step_tail = (r.pos > 0 && !r.more) ? base_tail : 64;
+            // Follow-ups (pos > 0) and STQ/EXL3 short prompts keep the warm VRAM tier intact up to 160 tokens
+            // (avoiding the 12s batched STQ prefill cliff on 65-160t prompts while warming VRAM + DSpark).
+            const int step_tail = ((r.pos > 0 && !r.more) || stq_short) ? base_tail : 64;
             if (!prefill_ && !r.more && r.n_tokens < step_tail && std::max(prev_plan, plan_tokens) >= kLendTierTokens) {
                 if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
                 if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {

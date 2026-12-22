@@ -70,6 +70,7 @@ struct ExpertTierSpec {
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
+    bool peer_v8_exl3 = false;                   ///< caller supports v8 per-expert EXL3/STQ peer dispatch
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     int expert_cache = 0;
     uint64_t resident_budget = 0;
@@ -144,8 +145,7 @@ struct JoinWord {
     ~JoinWord() { raise(); }
     void raise() {
         if (!armed) return;
-        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
-        *(volatile uint32_t*) word = value;
+        std::atomic_ref<uint32_t>(*word).store(value, std::memory_order_release);   // the rows before the word
         armed = false;
     }
 };
@@ -321,6 +321,8 @@ public:
     core::PeerExperts* peer_for(int layer) const {
         return peers_.empty() ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
     }
+    /// The peer card that fetches misses for `layer` over its own link (peer_for(layer) when peer_can_fetch holds, else null).
+    core::PeerExperts* fetch_peer_for(int layer) const;
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
     const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
     /// The first active second card's share of a prompt chunk's experts; null without any active share.
@@ -344,6 +346,12 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    const kernels::cpu::NativeFmt& fmt_at(int layer, int e) const {
+        if (!fmt_at_.empty() && has_per_expert(layer))
+            return fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
+        return fmt_[(size_t) layer];
+    }
+    size_t act_stride() const { return act_stride_; }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -449,7 +457,7 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
-    bool warm(int layer, int e) const { return !warm_idx_.empty() && warm_idx_[(size_t) layer * n_expert_ + e] >= 0; }
+    bool warm(int layer, int e) const { return !warm_idx_.empty() && warm_idx_[(size_t) layer * n_expert_ + e] != -1; }
     uint64_t ram_slot_stride(int layer) const {
         const uint64_t b = s_.layers[(size_t) layer].blob_bytes;
         return ram_align_4k_ ? ((b + 4095ull) & ~4095ull) : b;
@@ -460,6 +468,7 @@ private:
         const size_t c = (size_t) layer_card_[(size_t) layer];
         return c < peer_link_bps_.size() && peer_link_bps_[c] > 0.0 && peer_link_bps_[c] < 2.0e9;
     }
+    bool peer_can_fetch(size_t card) const;
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
     /// The layer's exact expert bytes: the sum of a v8 layer's per-expert sizes, else the slot size times the count.
@@ -586,13 +595,21 @@ private:
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
     std::vector<core::RamAllocation> warm_allocations_; ///< Tier-2B zero-pin warm RAM spans
     std::vector<uint8_t*> warm_;            ///< [layer] warm_cover_ zero-pin expert slots (4 KiB-strided)
-    std::vector<int32_t> warm_idx_;         ///< [layer * n_expert + e] Tier-2B warm slot or -1
+    std::vector<int32_t> warm_idx_;         ///< [layer * n_expert + e] Tier-2B warm slot (>=0 dynamic, -2 static compact, -1 absent)
     int warm_cover_ = 0;                    ///< experts per layer in Tier-2B zero-pin warm RAM
+    int warm_dyn_ = 0;                      ///< dynamic strided LRU slots per layer inside hybrid compact Tier-2B warm RAM
+    std::vector<uint64_t> warm_dyn_base_;   ///< [layer] byte offset in warm_[layer] where dynamic strided slots begin (0 if pure strided)
+    bool peer_compact_ = false;             ///< v8: peer GPU homes sized using exact compact per-expert bytes
+    bool v8_compact_t2a_ = false;           ///< v8: Tier-2A pinned RAM stays compact even with partial file spill (Tier-2B absorbs SSD LRU)
     bool ram_align_4k_ = false;             ///< pad uniform RAM slot stride to 4 KiB for zero-copy Direct I/O
+    double main_link_bps_ = 0.0;            ///< measured/negotiated PCIe link bandwidth of main card (bytes/s)
     std::vector<double> peer_link_bps_;     ///< [card] measured/negotiated PCIe link bandwidth (bytes/s)
-    std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
+    std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (actual_file_only == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
     std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<uint8_t> warm_compact_;       ///< [layer] 1 when v8 compact packing is active for Tier-2B warm RAM (actual_file_only == 0)
+    std::vector<uint64_t> warm_compact_span_; ///< [layer] exact byte span of compact-packed Tier-2B warm experts in this layer
+    std::vector<uint64_t> warm_compact_off_;  ///< [layer * n_expert + e] byte offset in warm_[layer] when warm_compact_[layer]
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

@@ -9,6 +9,7 @@
 #include "aether/log.hpp"
 #include "aether/kernels/dense_ops.hpp"
 #include "aether/kernels/native_mmvq.hpp"
+#include "aether/kernels/pdl.hpp"
 #include "aether/platform/compiler.hpp"
 #include "aether/platform/file.hpp"
 #include "aether/models/deepseek41/attn.hpp"
@@ -131,13 +132,14 @@ struct CardScratch {
     // the experts' staging, made with the card's tier
     bool experts = false;
     bool has_exl3 = false, has_gguf = false, has_v8 = false;
+    kernels::Exl3ExpertDesc* v8_descs = nullptr;   // [n_layers * n_expert] device PAIR1 descriptors
+    std::vector<kernels::Exl3ExpertDesc> h_v8_descs;
+    std::vector<uint8_t> layer_pair1;              // [n_layers] 1 iff every expert in layer is PAIR1
     void *ex_plan = nullptr, *ex_plan2 = nullptr, *ex_xq = nullptr, *ex_xf32 = nullptr, *ex_scr = nullptr, *d_plan_host = nullptr;
     void *h_xq = nullptr, *d_xq_host = nullptr;
     float* ex_rows = nullptr;
     ExpertPlan* h_plan = nullptr;
     int32_t *h_ids = nullptr, *d_ids_host = nullptr;
-    uint32_t *h_join = nullptr, *d_join = nullptr;   // the word a layer's weighted sum waits for (mapped)
-    uint32_t join_seq = 0;                           // the value it was last armed with
     bool ids_read = false;                           // a layer took the mapped ids and has not cleared them yet
     std::vector<cudaGraphExec_t> share_g;            // [layer * (kMaxK + 1) + experts on the card]
     ~CardScratch() {
@@ -866,19 +868,48 @@ public:
             // the plan at replay): no copy-engine job queues behind the promotion copies, and the host sync at the top of
             // each layer orders their reuse; the other plans travel in a kernel's parameters
             if (!c.host((void**) &c.h_plan, sizeof(ExpertPlan), kMapped) || !c.host((void**) &c.h_ids, kLookupK * 4, kMapped) ||
-                !c.host((void**) &c.h_join, 64, kMapped) ||
                 (c.has_gguf && (!c.host(&c.h_xq, kernels::native_q8_1_bytes(g_.n_embd, rows), kMapped) ||
                                 cudaHostGetDevicePointer(&c.d_xq_host, c.h_xq, 0) != cudaSuccess)) ||
-                cudaHostGetDevicePointer((void**) &c.d_join, c.h_join, 0) != cudaSuccess ||
                 cudaHostGetDevicePointer(&c.d_plan_host, c.h_plan, 0) != cudaSuccess ||
                 cudaHostGetDevicePointer((void**) &c.d_ids_host, c.h_ids, 0) != cudaSuccess) {
                 err = "deepseek41: cannot allocate the pinned expert staging";
                 return false;
             }
             for (int k = 0; k < kLookupK; ++k) c.h_ids[k] = kIdPending;
-            *c.h_join = 0;
+            c.layer_pair1.assign((size_t) g_.n_layers, 0);
+            if (c.has_v8 && c.has_exl3) {
+                std::vector<kernels::Exl3ExpertDesc> h_descs((size_t) g_.n_layers * (size_t) g_.n_expert);
+                bool any_pair1 = false;
+                for (int il = 0; il < g_.n_layers; ++il) {
+                    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+                    if (!el.has_per_expert()) continue;
+                    bool all_p1 = true;
+                    for (int e = 0; e < g_.n_expert; ++e) {
+                        if (!kernels::cpu::stq_pair_supported(el.gu_type_of(e)) ||
+                            !kernels::cpu::stq_pair_supported(el.d_type_of(e))) {
+                            all_p1 = false;
+                            break;
+                        }
+                    }
+                    if (!all_p1) continue;
+                    c.layer_pair1[(size_t) il] = 1;
+                    any_pair1 = true;
+                    for (int e = 0; e < g_.n_expert; ++e) {
+                        h_descs[(size_t) il * (size_t) g_.n_expert + (size_t) e] =
+                            kernels::exl3_expert_desc_pair1(el.gu_type_of(e), el.d_type_of(e), g_.n_embd, g_.n_ff_exp);
+                    }
+                }
+                if (any_pair1) {
+                    const size_t db = h_descs.size() * sizeof(kernels::Exl3ExpertDesc);
+                    if (!c.alloc((void**) &c.v8_descs, db) ||
+                        cudaMemcpy(c.v8_descs, h_descs.data(), db, cudaMemcpyHostToDevice) != cudaSuccess)
+                        return oom(err);
+                    c.h_v8_descs = std::move(h_descs);
+                }
+            }
             c.experts = true;
         }
+        v8_descs_ = sc_->v8_descs;
         ex_xq_ = sc_->ex_xq;
         ex_xf32_ = sc_->ex_xf32;
         ex_scr_ = sc_->ex_scr;
@@ -891,8 +922,6 @@ public:
         d_xq_host_ = sc_->d_xq_host;
         h_ids_ = sc_->h_ids;
         d_ids_host_ = sc_->d_ids_host;
-        h_join_ = sc_->h_join;
-        d_join_ = sc_->d_join;
         DsModel::SharedTier& shared = m_.shared_tier(card_);
         if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
             tier_ = shared.tier;
@@ -936,6 +965,11 @@ public:
             return false;
         }
         if (!t->open(r, h_rows_, *reads, err)) return false;
+        if (!sc_->h_v8_descs.empty()) {
+            for (const auto& p : t->peers())
+                if (p && p->exl3_ready() && !p->set_v8_descs(sc_->h_v8_descs.data(), g_.n_layers, g_.n_expert, err))
+                    return false;
+        }
         tier_ = t;
         shared = {std::move(t), h_x_, h_rows_};
         return true;
@@ -991,7 +1025,8 @@ public:
         }
         const int n = g_.n_embd;
         const bool per_expert = el.has_per_expert();
-        const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
+        const bool is_exl3 = layer_is_exl3(el);
+        const void* act_buf = is_exl3 ? ex_xf32_ : ex_xq_;
         const kernels::NativeExpertLayout L =
             per_expert ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
         if (!per_expert && L.bytes != el.blob_bytes) {
@@ -1001,18 +1036,24 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
-        if (per_expert && peer) {
-            err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
+        core::PeerExperts* fpeer = (per_expert && is_exl3) ? tier_->fetch_peer_for(tl) : peer;
+        if (per_expert && peer && !is_exl3) {
+            err = "deepseek41: v8 non-EXL3 per-expert layers require --gpu-mode split or single GPU";
             return false;
         }
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
         if (peer) {
-            kernels::NativeExpertLayout limited = L;
-            limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-            if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, h_xq_)) return false;
-            armed.peer = peer;
+            if (per_expert) {
+                if (!peer->begin_v8_share(err)) return false;
+            } else {
+                kernels::NativeExpertLayout limited = L;
+                limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+                if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err, is_exl3 ? nullptr : h_xq_))
+                    return false;
+                armed.peer = peer;
+            }
         }
         await_ids(st, T * K);
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
@@ -1043,26 +1084,63 @@ public:
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
         const int n_fetched = tier_->fetch_rows(tl, lk, start);
-        // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-        // experts it fetched over its own link are planned beside the ones it holds
-        if (peer) {
-            int32_t kind[kLookupK] = {};
-            for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
-            if (!peer->raise(tl, h_ids_, kind, err)) return false;
-        }
-        // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
-        // the experts still being read from the file follow it
-        bool cpu = false, reading = false, on_peer = false;
+        // Start the CPU pool FIRST (it takes longest and reads h_x_/lk read-only into disjoint h_rows_ entries),
+        // overlapping worker wakeup & compute with peer CUDA device switch + GPU 0 kernel launches.
+        bool cpu = false, reading = false;
         for (int i = 0; i < nu; ++i) {
             cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
             reading = reading || lk.reading[i];
-            on_peer = on_peer || lk.peer[i];
         }
-        core::JoinWord jw;
         CpuJoin join;
         if (cpu) {
             tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
             join.tier = tier_.get();
+        }
+        // the second card's plan next: its share waits for it, and its rows land in disjoint h_rows_ entries
+        bool peer_v8_x_copied = false;
+        const bool use_pair1_dev = v8_descs_ != nullptr && (size_t) il < sc_->layer_pair1.size() && sc_->layer_pair1[(size_t) il] != 0;
+        const auto dispatch_peer_v8 = [&](core::PeerExperts* target, bool fetched, bool copy_x) -> bool {
+            if (!target) return true;
+            unsigned long long ptr[core::ExpertTier::kMaxK];
+            int32_t gstart[core::ExpertTier::kMaxK + 1];
+            int32_t tok_i[kLookupK], out_r[kLookupK], eid_i[kLookupK];
+            int gu_t[core::ExpertTier::kMaxK], d_t[core::ExpertTier::kMaxK];
+            int ng = 0, ne = 0;
+            const bool dev_ok = use_pair1_dev && target->has_v8_descs();
+            for (int i = 0; i < nu; ++i) {
+                if (uniq[i] < 0 || !lk.peer[i] || lk.fetched[i] != fetched) continue;
+                ptr[ng] = (unsigned long long) lk.peer[i];
+                gstart[ng] = ne;
+                if (!dev_ok) {
+                    gu_t[ng] = el.gu_type_of(uniq[i]);
+                    d_t[ng] = el.d_type_of(uniq[i]);
+                }
+                for (int j = start[i]; j < start[i + 1]; ++j) {
+                    tok_i[ne] = tok[j];
+                    out_r[ne] = row[j];
+                    eid_i[ne] = uniq[i];
+                    ++ne;
+                }
+                ++ng;
+            }
+            if (ng == 0) return true;
+            gstart[ng] = ne;
+            if (target == peer && copy_x) peer_v8_x_copied = true;
+            if (dev_ok) {
+                return target->launch_v8_exl3_dev(il, h_x_, T, ptr, gstart, ng, tok_i, out_r, eid_i, ne,
+                                                  g_.clamp_exp[(size_t) il], fetched, copy_x, err);
+            }
+            return target->launch_v8_exl3(h_x_, T, ptr, gstart, gu_t, d_t, ng, tok_i, out_r, ne,
+                                          g_.clamp_exp[(size_t) il], fetched, copy_x, err);
+        };
+        if (peer) {
+            if (per_expert) {
+                if (!dispatch_peer_v8(peer, /*fetched=*/false, /*copy_x=*/true)) return false;
+            } else {
+                int32_t kind[kLookupK] = {};
+                for (int r = 0; r < T * K; ++r) kind[r] = !lk.peer[uidx[r]] ? 0 : lk.fetched[uidx[r]] ? 3 : 2;
+                if (!peer->raise(tl, h_ids_, kind, err)) return false;
+            }
         }
 
         // the GPU's share: pack ONLY active words [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne)] into
@@ -1089,8 +1167,54 @@ public:
                                                    (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
                                                    ng, ne, act_buf, ex_scr_, ex_rows_, stream);
         };
-        // Bundled v8 EXL3/PAIR1 dispatch: one compact put_words upload + one exl3_in/mid/out pass across all rates.
+        // Bundled v8 EXL3/PAIR1 dispatch: uses device-descriptor exl3_expert_grouped_v8_dev on all-PAIR1 layers
+        // (zero host layout/rate-bucketing + L2 weight prefetching ahead of pdl_wait), falling back to bucketed v8.
         const auto dispatch_v8_exl3 = [&](bool fetched, void* dev_plan_base) -> bool {
+            if (use_pair1_dev) {
+                unsigned long long ptr[core::ExpertTier::kMaxK];
+                int32_t gstart[core::ExpertTier::kMaxK + 1];
+                int32_t dst[kLookupK], tok_i[kLookupK];
+                int ng = 0, ne = 0;
+                for (int i = 0; i < nu; ++i) {
+                    if (!lk.dev[i] || lk.fetched[i] != fetched) continue;
+                    ptr[ng] = (unsigned long long) lk.dev[i];
+                    gstart[ng] = ne;
+                    for (int j = start[i]; j < start[i + 1]; ++j) {
+                        dst[ne] = row[j];
+                        tok_i[ne] = tok[j];
+                        ++ne;
+                    }
+                    ++ng;
+                }
+                if (ng == 0) return true;
+                gstart[ng] = ne;
+                constexpr size_t kMaxDevWords = 3 * core::ExpertTier::kMaxK + 3 * kLookupK + 4;
+                static_assert(kMaxDevWords * 4 <= (size_t) kMaxPlanBuckets * kPlanSlotBytes, "packed v8_dev plan fits ex_plan");
+                uint32_t words[kMaxDevWords];
+                const int n_ids = T * K;
+                const int off_start = 2 * ng;
+                const int off_ng = off_start + ng + 1;
+                const int off_dst = off_ng + 1;
+                const int off_tok = off_dst + ne;
+                const int off_eid = off_tok + ne;
+                const int total_words = off_eid + n_ids;
+                std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+                std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+                words[off_ng] = (uint32_t) ng;
+                std::memcpy(words + off_dst, dst, (size_t) ne * 4);
+                std::memcpy(words + off_tok, tok_i, (size_t) ne * 4);
+                std::memcpy(words + off_eid, h_ids_, (size_t) n_ids * 4);
+                put_words(words, dev_plan_base, total_words, stream);
+                auto* dp = (uint32_t*) dev_plan_base;
+                kernels::PdlScope pdl(true, false);
+                kernels::exl3_expert_grouped_v8_dev(
+                    n, g_.n_ff_exp, v8_descs_ + (size_t) il * (size_t) g_.n_expert,
+                    (const int32_t*) (dp + off_eid), (const unsigned long long*) dp,
+                    (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                    (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                    ng, ne, (const float*) act_buf, ex_scr_, ex_rows_, stream, ng, g_.clamp_exp[(size_t) il]);
+                return true;
+            }
             unsigned long long ptr[core::ExpertTier::kMaxK];
             int32_t gstart[core::ExpertTier::kMaxK + 1];
             int32_t dst[kLookupK], tok_i[kLookupK];
@@ -1254,27 +1378,26 @@ public:
             }
         }
         // the second card's fetched experts run once their copies land, long after these launches
-        if (peer && !peer->run_fetched(err)) return false;
-        // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
-        // launch and the next layer's are off the path from the last rows to the sum
-        WindowRowPtrs rp{};
-        for (int r = 0; r < T * K; ++r)
-            rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
-        if (cpu || reading || on_peer) {
-            jw.word = h_join_;
-            jw.value = ++sc_->join_seq;
-            jw.armed = true;
-            kernels::wait_word(d_join_, jw.value, stream);
+        if (per_expert) {
+            if (fpeer && !dispatch_peer_v8(fpeer, /*fetched=*/true, /*copy_x=*/!peer_v8_x_copied))
+                return false;
+        } else if (peer && !peer->run_fetched(err)) {
+            return false;
         }
-        weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+        // Flush GPU 0's resident/fetched expert kernels immediately so GPU 0 computes in parallel with CPU + peer,
+        // without parking a busy-spinning wait_word kernel on GPU 0 (which can deadlock cross-GPU peer streams on WDDM).
+        (void) cudaStreamQuery(st);
         // the CPU's share ran while the GPU works; its rows land in their rows
         if (cpu) join.now();
         if (reading) {
             if (!tier_->run_reading_pipelined(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
         }
-        if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
-        jw.raise();
+        WindowRowPtrs rp{};
+        for (int r = 0; r < T * K; ++r)
+            rp.p[r] = lk.dev[uidx[r]] ? ex_rows_ + (size_t) r * n : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+        weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+        if (cpu || reading) tier_->promote(tl, lk);
         core::progress_tick();
         if (const unsigned long long code = kernels::wait_abort_code(); code != 0) {
             err = "deepseek41: device wait aborted (" + kernels::wait_abort_text(code) + ")";
@@ -1282,7 +1405,7 @@ public:
         }
         tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
         tier_->pump(-1, 2 + T);
-        for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
+        for (int r = 0; r < T * K; ++r) std::atomic_ref<int32_t>(h_ids_[r]).store(kIdPending, std::memory_order_release);
         sc_->ids_read = false;
         return true;
     }
@@ -1297,16 +1420,13 @@ public:
         sc_->ids_read = true;
         (void) cudaStreamQuery(st);   // submit the publish before polling its host word
         constexpr int kSpins = 1 << 22;
-        const volatile int32_t* ids = h_ids_;
         {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
             core::window_sync::HostSpin spin;
             for (int s = 0; s < kSpins; ++s) {
                 bool all = true;
-                for (int k = 0; k < n_ids; ++k) all = all && ids[k] != kIdPending;
-                if (all) {
-                    std::atomic_thread_fence(std::memory_order_acquire);
-                    return;
-                }
+                for (int k = 0; k < n_ids; ++k)
+                    all = all && std::atomic_ref<int32_t>(h_ids_[k]).load(std::memory_order_acquire) != kIdPending;
+                if (all) return;
                 platform::cpu_relax();
             }
         }
@@ -1324,7 +1444,8 @@ public:
             return false;
         }
         const bool per_expert = el.has_per_expert();
-        const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
+        const bool is_exl3 = layer_is_exl3(el);
+        const void* act_buf = is_exl3 ? ex_xf32_ : ex_xq_;
         const kernels::NativeExpertLayout L =
             per_expert ? kernels::NativeExpertLayout{}
                        : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
@@ -1335,44 +1456,82 @@ public:
         cudaStream_t st = (cudaStream_t) stream;
         // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
-        if (per_expert && peer) {
-            err = "deepseek41: v8 per-expert layers require --gpu-mode split or single GPU";
+        core::PeerExperts* fpeer = (per_expert && is_exl3) ? tier_->fetch_peer_for(tl) : peer;
+        if (per_expert && peer && !is_exl3) {
+            err = "deepseek41: v8 non-EXL3 per-expert layers require --gpu-mode split or single GPU";
             return false;
         }
         PeerArm armed;
         if (peer && !peer->prepare_for_copy_pump(err)) return false;
         tier_->pump(tl, 0);
         if (peer) {
-            kernels::NativeExpertLayout limited = L;
-            limited.swiglu_limit = g_.clamp_exp[(size_t) il];
-            if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, h_xq_)) return false;
-            armed.peer = peer;
+            if (per_expert) {
+                if (!peer->begin_v8_share(err)) return false;
+            } else {
+                kernels::NativeExpertLayout limited = L;
+                limited.swiglu_limit = g_.clamp_exp[(size_t) il];
+                if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err, is_exl3 ? nullptr : h_xq_))
+                    return false;
+                armed.peer = peer;
+            }
         }
         if (shared_out) await_ids(st, K);
         else core::window_sync::host_sync(st);
         core::ExpertTier::Lookup lk;
         if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
         const int n_fetched = tier_->fetch(tl, lk);
-        // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land; the
-        // experts it fetched over its own link are planned beside the ones it holds
-        if (peer) {
-            int32_t kind[kLookupK] = {};
-            for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
-            if (!peer->raise(tl, lk.experts, kind, err)) return false;
-        }
-        // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
-        // the experts still being read from the file follow it
-        bool cpu = false, reading = false, on_peer = false;
+        // Start the CPU pool FIRST to maximize overlap with peer CUDA launch and GPU 0 kernel launches.
+        bool cpu = false, reading = false;
         for (int k = 0; k < K; ++k) {
             cpu = cpu || (!lk.dev[k] && !lk.peer[k] && !lk.reading[k] && !lk.dropped[k]);
             reading = reading || lk.reading[k];
-            on_peer = on_peer || lk.peer[k];
         }
-        core::JoinWord jw;
         CpuJoin join;
         if (cpu) {
             tier_->start_cpu(tl, h_x_, lk, h_rows_);
             join.tier = tier_.get();
+        }
+        // the second card's plan next: its share waits for it, and its rows land in disjoint h_rows_ entries
+        bool peer_v8_x_copied = false;
+        const bool use_pair1_dev = v8_descs_ != nullptr && (size_t) il < sc_->layer_pair1.size() && sc_->layer_pair1[(size_t) il] != 0;
+        const auto dispatch_peer_v8 = [&](core::PeerExperts* target, bool fetched, bool copy_x) -> bool {
+            if (!target) return true;
+            unsigned long long ptr[kMaxK];
+            int32_t gstart[kMaxK + 1], tok_i[kMaxK], out_r[kMaxK], eid_i[kMaxK];
+            int gu_t[kMaxK], d_t[kMaxK];
+            int ng = 0;
+            const bool dev_ok = use_pair1_dev && target->has_v8_descs();
+            for (int k = 0; k < K; ++k) {
+                if (!lk.peer[k] || lk.fetched[k] != fetched) continue;
+                ptr[ng] = (unsigned long long) lk.peer[k];
+                gstart[ng] = ng;
+                tok_i[ng] = 0;
+                out_r[ng] = k;
+                eid_i[ng] = lk.experts[k];
+                if (!dev_ok) {
+                    gu_t[ng] = el.gu_type_of(lk.experts[k]);
+                    d_t[ng] = el.d_type_of(lk.experts[k]);
+                }
+                ++ng;
+            }
+            if (ng == 0) return true;
+            gstart[ng] = ng;
+            if (target == peer && copy_x) peer_v8_x_copied = true;
+            if (dev_ok) {
+                return target->launch_v8_exl3_dev(il, h_x_, 1, ptr, gstart, ng, tok_i, out_r, eid_i, ng,
+                                                  g_.clamp_exp[(size_t) il], fetched, copy_x, err);
+            }
+            return target->launch_v8_exl3(h_x_, 1, ptr, gstart, gu_t, d_t, ng, tok_i, out_r, ng,
+                                          g_.clamp_exp[(size_t) il], fetched, copy_x, err);
+        };
+        if (peer) {
+            if (per_expert) {
+                if (!dispatch_peer_v8(peer, /*fetched=*/false, /*copy_x=*/true)) return false;
+            } else {
+                int32_t kind[kLookupK] = {};
+                for (int k = 0; k < K; ++k) kind[k] = !lk.peer[k] ? 0 : lk.fetched[k] ? 3 : 2;
+                if (!peer->raise(tl, lk.experts, kind, err)) return false;
+            }
         }
 
         // the GPU's share: the experts the VRAM tier holds, one group each, writing the row of their router index; the
@@ -1380,6 +1539,44 @@ public:
         if (per_expert) {
             const auto dispatch_v8 = [&](bool fetched, void* dev_plan_base) {
                 if (layer_is_exl3(el)) {
+                    if (use_pair1_dev) {
+                        unsigned long long ptr[kMaxK];
+                        int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
+                        int ng = 0;
+                        for (int k = 0; k < K; ++k) {
+                            if (!lk.dev[k] || lk.fetched[k] != fetched) continue;
+                            ptr[ng] = (unsigned long long) lk.dev[k];
+                            gstart[ng] = ng;
+                            dst[ng] = k;
+                            tok_i[ng] = 0;
+                            ++ng;
+                        }
+                        if (ng == 0) return;
+                        gstart[ng] = ng;
+                        uint32_t words[6 * kMaxK + 4];
+                        const int off_start = 2 * ng;
+                        const int off_ng = off_start + ng + 1;
+                        const int off_dst = off_ng + 1;
+                        const int off_tok = off_dst + ng;
+                        const int off_eid = off_tok + ng;
+                        const int total_words = off_eid + K;
+                        std::memcpy(words, ptr, (size_t) ng * sizeof(unsigned long long));
+                        std::memcpy(words + off_start, gstart, (size_t) (ng + 1) * 4);
+                        words[off_ng] = (uint32_t) ng;
+                        std::memcpy(words + off_dst, dst, (size_t) ng * 4);
+                        std::memcpy(words + off_tok, tok_i, (size_t) ng * 4);
+                        std::memcpy(words + off_eid, lk.experts, (size_t) K * 4);
+                        put_words(words, dev_plan_base, total_words, stream);
+                        auto* dp = (uint32_t*) dev_plan_base;
+                        kernels::PdlScope pdl(true, false);
+                        kernels::exl3_expert_grouped_v8_dev(
+                            g_.n_embd, g_.n_ff_exp, v8_descs_ + (size_t) il * (size_t) g_.n_expert,
+                            (const int32_t*) (dp + off_eid), (const unsigned long long*) dp,
+                            (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
+                            (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
+                            ng, ng, (const float*) act_buf, ex_scr_, ex_rows_, stream, ng, g_.clamp_exp[(size_t) il]);
+                        return;
+                    }
                     unsigned long long ptr[kMaxK];
                     int32_t gstart[kMaxK + 1], dst[kMaxK], tok_i[kMaxK];
                     uint32_t vec_off[kMaxK], dn_off[kMaxK];
@@ -1546,27 +1743,26 @@ public:
             }
         }
         // the second card's fetched experts run once their copies land, long after these launches
-        if (peer && !peer->run_fetched(err)) return false;
-        // the sum goes out now, behind the word the host writes once the CPU's and the second card's rows landed: its
-        // launch and the next layer's are off the path from the last rows to the sum
-        RowPtrs rp{};
-        for (int k = 0; k < K; ++k)
-            rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
-        if (cpu || reading || on_peer) {
-            jw.word = h_join_;
-            jw.value = ++sc_->join_seq;
-            jw.armed = true;
-            kernels::wait_word(d_join_, jw.value, stream);
+        if (per_expert) {
+            if (fpeer && !dispatch_peer_v8(fpeer, /*fetched=*/true, /*copy_x=*/!peer_v8_x_copied))
+                return false;
+        } else if (peer && !peer->run_fetched(err)) {
+            return false;
         }
-        weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+        // Flush GPU 0's resident/fetched expert kernels immediately so GPU 0 computes in parallel with CPU + peer,
+        // without parking a busy-spinning wait_word kernel on GPU 0 (which can deadlock cross-GPU peer streams on WDDM).
+        (void) cudaStreamQuery(st);
         // the CPU's share ran while the GPU works; its rows land in the router index's row
         if (cpu) join.now();
         if (reading) {
             if (!tier_->run_reading_pipelined(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
         }
-        if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;
-        jw.raise();
+        RowPtrs rp{};
+        for (int k = 0; k < K; ++k)
+            rp.p[k] = lk.dev[k] ? ex_rows_ + (size_t) k * g_.n_embd : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+        weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+        if (cpu || reading) tier_->promote(tl, lk);
         core::progress_tick();
         if (const unsigned long long code = kernels::wait_abort_code(); code != 0) {
             err = "deepseek41: device wait aborted (" + kernels::wait_abort_text(code) + ")";
@@ -1574,7 +1770,7 @@ public:
         }
         tier_->mark_gap(st);
         tier_->pump(-1, 3);
-        for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
+        for (int k = 0; k < K; ++k) std::atomic_ref<int32_t>(h_ids_[k]).store(kIdPending, std::memory_order_release);
         sc_->ids_read = false;
         return true;
     }
@@ -1662,6 +1858,7 @@ private:
     void *xq_ = nullptr, *xq2_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
     std::shared_ptr<void> iws_hold_;   // the card's shared workspace iws_ points into
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
+    kernels::Exl3ExpertDesc* v8_descs_ = nullptr;
     void *ex_plan_ = nullptr, *d_plan_host_ = nullptr, *ex_xq_ = nullptr, *ex_xf32_ = nullptr, *ex_scr_ = nullptr;
     void *h_xq_ = nullptr, *d_xq_host_ = nullptr;
     void* ex_plan2_ = nullptr;
@@ -1669,7 +1866,6 @@ private:
     ExpertPlan* h_plan_ = nullptr;
     float *h_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *d_x_host_ = nullptr;
     int32_t *h_ids_ = nullptr, *h_pos_ = nullptr, *d_ids_host_ = nullptr;
-    uint32_t *h_join_ = nullptr, *d_join_ = nullptr;   // the word a layer's weighted sum waits for (mapped)
     int64_t staged_pos_ = -1;
     std::shared_ptr<core::ExpertTier> tier_;
     static constexpr int kMaxK = 8;                 // routed experts of a token

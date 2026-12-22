@@ -207,10 +207,12 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
     check_launch("doorbell_wait");
 }
 
-__global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value, unsigned long long* abort_word) {
+__global__ void wait_word_kernel(const uint32_t* word, uint32_t value, unsigned long long* abort_word) {
     unsigned long long t0 = 0;
     unsigned iters = 0;
-    while (*word != value) {
+    for (;;) {
+        const uint32_t cur = doorbell_load_relaxed(word);
+        if ((int32_t) (cur - value) >= 0) break;
         spin_pause();
         if ((++iters & 1023u) == 0u) {
             unsigned long long now = 0;
@@ -227,7 +229,7 @@ __global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value, 
             }
         }
     }
-    __threadfence_system();
+    cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
 }
 
 void wait_word(const uint32_t* word, uint32_t value, void* stream) {

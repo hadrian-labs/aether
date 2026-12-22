@@ -18,6 +18,7 @@
 
 #include "aether/core/expert_cache.hpp"
 #include "aether/core/expert_source.hpp"
+#include "aether/kernels/exl3_kernels.hpp"
 #include "aether/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -59,7 +60,8 @@ public:
     /// A tier whose owner keeps the experts' places and fills the slots itself: no expert source, no adaptation.
     /// `rows`: the pinned, portable, mapped host rows a share lands in; a share's activations are pinned, portable
     /// and mapped too. A null `rows`: the card writes into the `out` of each launch, never into an armed share's rows.
-    bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows, std::string& err);
+    bool open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows,
+                    std::string& err, bool need_exl3 = false);
     /// The device bytes free for expert slots.
     uint64_t room() const;
     /// Slots of the given sizes; `admit` says which expert each holds and the loader writes it at `slot_ptr`.
@@ -93,6 +95,11 @@ public:
     bool open_scratch(int n, uint64_t bytes, std::string& err);
     /// Scratch slots still free for the armed share (all of them again once the next one is armed).
     int scratch_free() const { return (int) scratch_.size() - scratch_used_; }
+    int scratch_capacity() const { return (int) scratch_.size(); }
+    bool exl3_ready() const { return exl3_ready_; }
+    /// Upload persistent PAIR1 expert descriptors [n_layers * n_expert] once for zero-overhead v8_dev dispatch.
+    bool set_v8_descs(const kernels::Exl3ExpertDesc* descs, int64_t n_layers, int64_t n_expert, std::string& err);
+    bool has_v8_descs() const { return d_v8_descs_ != nullptr; }
     /// Wait for the previous share before submitting peer copies.
     bool prepare_for_copy_pump(std::string& err);
     /// Whether a share is armed and not raised yet.
@@ -108,6 +115,25 @@ public:
     /// Queues the entries the last `raise` planned in scratch slots behind their copies and the share: the grouped kernels
     /// over the share's activations, the scatter into open_plain's rows.  `finish` waits for them too.
     bool run_fetched(std::string& err);
+    /// open_plain: prepare the card for a v8 multi-rate share (waits for the previous share and resets scratch slots).
+    bool begin_v8_share(std::string& err);
+    /// open_plain: v8 multi-rate EXL3/PAIR1 peer dispatch for resident (`fetched == false`) or fetched (`fetched == true`,
+    /// waiting on `fetch_ev_`) entries. Copies `x` to `d_x_` when `copy_x` is true and scatters outputs into `rows_map_`.
+    bool launch_v8_exl3(const float* x, int64_t n_tok, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                        const int* grp_gu_type, const int* grp_d_type, int ng, const int32_t* ent_tok,
+                        const int32_t* ent_out_row, int ne, float swiglu_limit, bool fetched, bool copy_x,
+                        std::string& err);
+    /// open_plain: device-descriptor PAIR1 v8 dispatch (no host rate-bucketing, L2 weight prefetch ahead of pdl_wait).
+    bool launch_v8_exl3_dev(int64_t layer, const float* x, int64_t n_tok, const unsigned long long* grp_ptr,
+                            const int32_t* grp_start, int ng, const int32_t* ent_tok, const int32_t* ent_out_row,
+                            const int32_t* ent_eid, int ne, float swiglu_limit, bool fetched, bool copy_x,
+                            std::string& err);
+    /// Prefill peer-in-place STQ/EXL3 execution: copies `h_x` [T][n_embd] to this peer once, computes all `ng` resident
+    /// experts in sub-batches fitting `g_cap` on local GDDR7, and copies compact output rows to pinned `h_out_rows`.
+    bool run_prefill_v8_exl3(int64_t layer, const float* h_x, int T, const unsigned long long* grp_ptr,
+                             const int32_t* grp_start, const int* grp_gu_type, const int* grp_d_type, int ng,
+                             const int32_t* ent_tok, const int32_t* ent_eid, int ne, float swiglu_limit,
+                             float* h_out_rows, std::string& err);
     /// A slot's bytes for an expert of `layer` (and optional `expert` for v8 per-expert mixed layers).
     static uint64_t slot_bytes(int64_t layer);
     static uint64_t slot_bytes(int64_t layer, int64_t expert);
@@ -134,6 +160,11 @@ public:
     /// DEC_MOE: the residency table ([n_layers * n_expert] slot or -1) and a slot's device address.
     const std::vector<int32_t>& residency() const { return res_; }
     const uint8_t* slot_address(int32_t slot) { return cache_.device_slot(slot); }
+    /// Byte capacity allocated to `slot` in this peer's VRAM cache (handles variable-size v8 slots safely).
+    uint64_t slot_capacity(int32_t slot) const {
+        if (slot < 0 || slot >= cache_.slots()) return 0;
+        return (uint64_t) (cache_.bytes_of((int64_t) slot + 1) - cache_.bytes_of((int64_t) slot));
+    }
     /// The tier's slots: a prompt-time stage on this card reads its experts there and lends the last ones.
     const ExpertCache& cache() const { return cache_; }
 
@@ -257,6 +288,12 @@ private:
     int64_t launched_rows_ = 0;
     bool launched_direct_ = false;
     int64_t n_embd_ = 0;                              ///< activation width of the launched shares
+    int64_t n_ff_ = 0;                                ///< hidden width of the launched shares
+    bool exl3_ready_ = false;                         ///< true when d_scratch_ is sized for EXL3/STQ grouped kernels
+    kernels::Exl3ExpertDesc* d_v8_descs_ = nullptr;   ///< [v8_descs_layers_ * v8_descs_experts_] PAIR1 descriptors
+    int64_t v8_descs_layers_ = 0, v8_descs_experts_ = 0;
+    float* d_prefill_x_ = nullptr;                    ///< lazy prefill activation buffer [prefill_x_cap_][n_embd_]
+    int prefill_x_cap_ = 0;
     float* rows_map_ = nullptr;                       ///< open_plain's rows as this card addresses them
     void* meta_map_ = nullptr;                        ///< open_plain: the plan staging as this card addresses it
     const float* x_host_ = nullptr;                   ///< open_plain: the last activations armed, and as this card

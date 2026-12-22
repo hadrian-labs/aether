@@ -329,6 +329,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.diag_tier_ram = diag_tier_ram_;
     s.diag_tier_vram = diag_tier_vram_;
     s.diag_tier_frozen = tiers_.diag_tier_frozen;
+    s.peer_v8_exl3 = true;
     s.route_tail_skip = tiers_.route.tail_skip;
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
@@ -359,12 +360,12 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // Segment GPU 0's copy arena into 256 MiB VMM chunks so medium prompts borrow only the exact tail they need
     // while keep_hottest() preserves the hottest experts in the remaining segments.
     s.lend_segment = 256ull << 20;
-    // Non-evicting flat byte-packed PCIe fetch scratch (~80 MiB/bank, 2 double-buffered banks allocated in attach()
-    // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced).
+    // Non-evicting flat byte-packed PCIe fetch scratch (~128 MiB/bank, 2 double-buffered banks allocated in attach()
+    // strictly from post-slot headroom so permanent VRAM slots per layer are never reduced, covering wide T=8 windows).
     uint64_t max_layer_blob = 0;
     for (const auto& tl : s.layers) max_layer_blob = std::max(max_layer_blob, tl.blob_bytes);
     if (max_layer_blob > 0)
-        s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
+        s.fetch_scratch = (int) std::clamp<uint64_t>((128ull << 20) / max_layer_blob, 8ull, 16ull);
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
@@ -833,8 +834,15 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        const prefillp::Dims d = prompt_dims();
+        const uint64_t res = ((uint64_t) tiers_.vram_reserve_mib << 20) + prefillp::kMargin;
+        // Require at least 128 MiB (enough for initial per-layer VMM granules + resolved context) in the KV pool;
+        // on tight 16 GB single-GPU cards (dense + drafter + display), step down the reserved prompt chunk from
+        // kGridChunk (4096) through halving chunks down to kMinChunk (256), matching prefillp::plan_chunk().
+        constexpr uint64_t kMinKvPool = 128ull << 20;
+        uint64_t keep = res + prefillp::chunk_bytes(d, prefillp::kGridChunk, prefillp::kGridChunk);
+        for (int ch = prefillp::kGridChunk / 2; free_b < keep + kMinKvPool && ch >= prefillp::kMinChunk; ch /= 2)
+            keep = res + prefillp::chunk_bytes(d, ch, ch);
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     if (r.ok()) r = sessions.front()->prepare();
