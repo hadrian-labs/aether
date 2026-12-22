@@ -21,7 +21,7 @@ Always run `bin/aether` (or `bin\aether.exe`) from its extracted release folder 
 ./bin/aether serve ./my-models --port 8090 --open
 ```
 
-Pick a folder of `.aether` packs in the **Models** tab, preview live VRAM fit across your GPUs, adjust context/KV/drafter/vision settings, and click **Load Model**.
+Pick a folder of `.aether` packs in the **Models** tab, preview live VRAM fit across your GPUs, adjust context/KV/drafter/vision settings, and click **Load Model**. When accessing the Web Console from another machine on your LAN, pass `--host 0.0.0.0 --api-key <secret>` to unlock the remote **Models** library safely.
 
 ### Single 16 GB GPU - Zero-Spill (`Qwen4-35B-A3B-Single-GPU.aether`, 100% VRAM)
 
@@ -65,6 +65,18 @@ On machines with **48-64 GB+ RAM**, add `--ple-io ram` to lock the per-layer N-g
   --spec 12 --vram-reserve-mib 256 --peer-reserve-mib 768 \
   --vision dynamic --host 127.0.0.1 --port 8090
 ```
+
+### DeepSeek-V4.1-Flash-1214 (Multi-GPU Peer + NVMe Engram, 96 GB+ RAM)
+
+```bash
+./bin/aether serve DeepSeek-V4.1-Flash-1214.aether \
+  --alias DeepSeek-V4.1-Flash-1214 \
+  --expert-profile deepseek41-1214-40x384.prof \
+  --gpu 0,1,2 --gpu-mode peer --kv fp8 --ple-io direct \
+  --max-context 16384 --host 127.0.0.1 --port 8090
+```
+
+Keep `--ple-io direct` so the `97.28 GiB` Engram table streams from NVMe (unless you have `256 GB+` RAM), and adjust `--gpu` to match your cards (`--gpu 0` for 1-GPU or `--gpu 0,1 --gpu-mode peer` for 2-GPU).
 
 ## API Endpoints
 

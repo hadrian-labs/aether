@@ -814,10 +814,20 @@
     try {
       const r = await fetch("api/library", { headers: authHeaders() });
       if (r.status === 401) { showLock("API key required."); return; }
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      if (!r.ok) {
+        let msg = `HTTP ${r.status}`;
+        try {
+          const err = await r.json();
+          if (err && err.error && err.error.message) msg = err.error.message;
+        } catch {}
+        throw new Error(msg);
+      }
       libData = await r.json();
       renderLibraryView();
     } catch (e) {
+      if (!libData) {
+        $("#lib-models-grid").innerHTML = `<article class="ae-card lib-empty"><div class="empty-state">${esc(e.message)}</div></article>`;
+      }
       if (!silent) setLibNotice(`Library scan failed: ${e.message}`, true);
     } finally {
       libLoading = false;
@@ -1500,7 +1510,7 @@
       </article>
       <article class="ae-card">
         <div class="kicker">AETHER ENGINE</div>
-        <h2 class="card-title">v${esc(eng.version || "1.0.2")} <span class="mono muted small">${esc(eng.commit || "")}</span></h2>
+        <h2 class="card-title">v${esc(eng.version || "1.0.3")} <span class="mono muted small">${esc(eng.commit || "")}</span></h2>
         <div class="kv-grid mono">
           <div class="kv-box"><div class="kv-k">Context Cap</div><div class="kv-v">${fmtInt(eng.max_context || 0)} tok</div></div>
           <div class="kv-box"><div class="kv-k">KV Precision</div><div class="kv-v">${esc((eng.kv || "--").toUpperCase())}</div></div>
@@ -2775,7 +2785,7 @@
           <img src="web/aether-mark.svg" alt="" width="28" height="28">
           <div>
             <div class="ae-wordmark" style="font-size:14px">AETHER</div>
-            <div class="mono muted" style="font-size:10.5px;letter-spacing:0.14em">A HADRIAN LABS PROJECT · v${esc(eng.version || "1.0.2")}</div>
+            <div class="mono muted" style="font-size:10.5px;letter-spacing:0.14em">A HADRIAN LABS PROJECT · v${esc(eng.version || "1.0.3")}</div>
           </div>
         </div>
         <button type="button" class="mini-btn" id="ab-close">Close</button>

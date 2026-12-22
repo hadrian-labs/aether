@@ -23,6 +23,7 @@ Aether pairs native Blackwell tensor-core execution with mixed-precision per-exp
 - **Per-Head Q/K Channel Scaling (`KVC1`):** Optional `kv_scales` pack section applies reciprocal post-RoPE scaling to `Q` and `K` across 1-GPU, peer, and layer-split modes.
 - **Balanced 2-GPU Peer Striping & Elastic KV:** Slot-exact per-layer MoE striping, two-GPU `int8` bit-plane vocabulary screening for equal- or lower-bandwidth peer cards, and verified mixed-`v8` elastic KV growth out to `128K+` context.
 - **CUDA 13.2 `IQ{1..3}_S` Safety Fix:** Explicit shift-and-mask byte extraction (`packed_byte`) avoids the CUDA 13.2 `cicc` miscompilation bug on `IQ{1..3}_S` kernels for users compiling on CUDA 13.2.
+- **DeepSeek-V4.1 `STQ` Peer-in-Place Prefill & Hybrid Warm-RAM Tiering:** Compact variable-size warm-RAM packing alongside dynamic LRU slots, peer-in-place `STQ` prefill with concurrent CPU AVX-512 small-expert offload, device-resident `v8` descriptors, automatic asymmetric PCIe link guards, and WDDM-safe multi-GPU peer synchronization.
 - **Self-Contained Serving & Web Console:** Single OpenAI & Anthropic API server (`aether serve`) with zero-CLI local `.aether` folder discovery, live pre-load VRAM fit estimation, guided load settings, Chat Studio (vision/code drop, saved history, Markdown export, sampling presets), one-click Claude Code / Cursor / Python connect snippets, and real-time VRAM/slot/TPS telemetry.
 
 ---
@@ -115,7 +116,7 @@ The built binary is written to `bin/aether`.
 - **Qwen4-35B-A3B (Full 4-Bit, 32 GB / 2x 16 GB Peer):** [`HadrianLabs/Qwen4-35B-A3B-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) (`32.81 GiB`, mixed `NVFP4 + MXFP8` + fused Block-16 Hadamard + embedded BF16 vision + `dflash2`).
 - **Qwen4-35B-A3B (Single-16 GB Zero-Spill):** [`HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether) (`27.38 GiB`, `STQ-PAIR1 v8` Trellis, `100%` VRAM on one 16 GB card + embedded BF16 vision + `dflash2`).
 - **Inkling-2-Mini (NVFP4 & Compact):** [`HadrianLabs/Inkling-2-Mini-Hadrian-Aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether) (`NVFP4` & `Compact` packs with vision + `dflash2`).
-- **DeepSeek-V4.1 (`deepseek41`):** Adapter precompiled in all release binaries (`v8` per-expert EXL3/STQ-PAIR1, `NVFP4`, `IQ1-IQ3`/`MXFP4`, Engram, vision, and `dspark`).
+- **DeepSeek-V4.1-Flash-1214 (`1.75 bpw` Variable-Rate `STQ-PAIR1`):** [`HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether`](https://huggingface.co/HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether) (`225.46 GiB`, `STQ-PAIR1 v8` routed experts + native MXFP4 Engram + `dspark` drafter + embedded vision).
 
 ### 1. Download a Model
 
@@ -127,6 +128,10 @@ hf download HadrianLabs/Qwen4-35B-A3B-Aether \
 # Or Qwen4-35B-A3B (Single-16 GB zero-spill)
 hf download HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether \
   Qwen4-35B-A3B-Single-GPU.aether --local-dir .
+
+# Or DeepSeek-V4.1-Flash-1214 (1.75 bpw STQ-PAIR1, 225.46 GiB + calibrated profile)
+hf download HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether \
+  DeepSeek-V4.1-Flash-1214.aether deepseek41-1214-40x384.prof --local-dir .
 
 # Or Inkling-2-Mini (NVFP4 or Compact)
 hf download HadrianLabs/Inkling-2-Mini-Hadrian-Aether \
@@ -146,6 +151,8 @@ Start Aether with no `--model` flag (or point it at a folder of `.aether` packs)
 # Or pre-register a folder of .aether packs:
 ./bin/aether serve ./my-models --port 8090 --open
 ```
+
+> **LAN / remote browser access:** Accessing the **Models** library from another machine on your network requires `--api-key` for safety (e.g. `./bin/aether serve ./my-models --host 0.0.0.0 --port 8090 --api-key <secret>`).
 
 #### Single 16 GB Blackwell GPU (Zero-Spill `Qwen4-35B-A3B-Single-GPU.aether`, `100%` VRAM)
 
@@ -213,6 +220,21 @@ Start Aether with no `--model` flag (or point it at a folder of `.aether` packs)
   --vision dynamic \
   --host 127.0.0.1 --port 8090
 ```
+
+#### DeepSeek-V4.1-Flash-1214 (Multi-GPU Peer + NVMe Engram, `96 GB+` RAM)
+
+```bash
+./bin/aether serve DeepSeek-V4.1-Flash-1214.aether \
+  --alias DeepSeek-V4.1-Flash-1214 \
+  --expert-profile deepseek41-1214-40x384.prof \
+  --gpu 0,1,2 --gpu-mode peer \
+  --kv fp8 \
+  --ple-io direct \
+  --max-context 16384 \
+  --host 127.0.0.1 --port 8090
+```
+
+> **DeepSeek sizing tip:** Keep `--ple-io direct` (NVMe streaming) for the `97.28 GiB` Engram table unless you have `256 GB+` RAM, and adjust `--gpu` (e.g. `--gpu 0,1 --gpu-mode peer` or `--gpu 0`) to match your installed GPUs.
 
 ### 3. Smoke Test
 

@@ -189,7 +189,8 @@ jobs:
             Prebuilt binaries compiled with **CUDA 13.3** (`qwen4exp;inkling2;deepseek41`, `sm_120`).
 
             ### Highlights
-            - **Zero-CLI Model Library & Pre-Load VRAM Fit Estimator:** Run `aether serve --open` (or `aether serve ./my-models`) with no `--model` flag to scan `.aether` packs in milliseconds, check live 1-GPU / Peer / Split / Tensor / Pool VRAM fit, tweak context/KV/drafter/vision/Engram settings, copy the exact CLI command, and load or swap models straight from the Web Console.
+            - **Lossless DeepSeek-V4.1 `STQ` Prefill/Decode Speedups & Multi-Mode Tiering:** Hybrid compact+dynamic warm-RAM packing, peer-in-place `STQ` prefill with concurrent CPU AVX-512 small-expert offload (`5.1x–10.2x` faster prefill / TTFT), device-resident `v8` descriptors, automatic asymmetric PCIe link peer-fetch guard (`+10%` decode throughput), and a Windows WDDM multi-GPU peer deadlock fix (`0` aborts across long-CoT runs).
+            - **Zero-CLI Model Library & Pre-Load VRAM Fit Estimator:** Run `aether serve --open` (or `aether serve ./my-models`) with no `--model` flag to scan `.aether` packs in milliseconds, check live 1-GPU / Peer / Split / Tensor / Pool VRAM fit, tweak context/KV/drafter/vision/Engram settings, copy the exact CLI command, and load or swap models straight from the Web Console (now displaying clear `--api-key` guidance for remote LAN browsers).
             - **Upgraded Chat Studio & External Tool Setup:** Vision image paste & drag-and-drop, code/text file drop chips, code-block Copy buttons, Copy MD / Regenerate / non-destructive Edit & Resend, persistent local chat history drawer, Markdown export, compact Tune presets + System Prompt popover, VRAM Sleep/Wake controls, and a Connect popover with ready-to-paste Claude Code (PowerShell/Bash), Cursor/Cline, Python, and `curl` snippets.
             - **Blackwell `sm_120` Engine (`qwen4exp`, `inkling2`, `deepseek41`):** Warp-parallel `split_tile_plan` (`2.8 us` in CUDA Graph), register-fused Block-16 Hadamard inside both `gate_up_tma` and `down_tma` (`0` register spill, `90.5%` GDDR7 peak), full mixed-`v8` PDL chaining (`85.5%` peak in CUDA Graph + PDL), and standalone `aether-kernel-bench` (`docs/kernel-benchmarks.md`).
 
@@ -202,6 +203,7 @@ jobs:
             4. Launch the Web Console (`bin/aether serve --open`) or load a Hadrian Labs `.aether` pack directly:
                - [`Qwen4-35B-A3B-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) (Full 4-bit, 32 GB / 2x 16 GB Peer)
                - [`Qwen4-35B-A3B-Single-GPU-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether) (Single-16 GB zero-spill)
+               - [`DeepSeek-V4.1-Flash-1214-Aether`](https://huggingface.co/HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether) (`1.75 bpw` variable-rate `STQ-PAIR1`, `225.46 GiB`, Multi-GPU Peer + NVMe Engram)
                - [`Inkling-2-Mini-Hadrian-Aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether)
 
             Verify integrity against `SHA256SUMS.txt`.
