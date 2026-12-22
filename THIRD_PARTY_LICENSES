@@ -1,4 +1,7 @@
-Aether (derived from upstream Basalt v0.7.3) includes or is derived from the following projects.
+Aether is a fork of Basalt (https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors,
+taken from its main branch shortly after v0.7.3. Version numbers are Aether's own: v1.0.x is not
+newer than Basalt v0.10.0, and does not include Basalt's releases after v0.7.3.
+Aether includes or is derived from the following projects.
 
 ================================================================================
 Basalt (https://github.com/jesdga95/basalt), v0.7.3

@@ -11,6 +11,8 @@ A Blackwell-native (`sm_120` / `sm_121`) local inference engine for large Mixtur
 Aether pairs native Blackwell tensor-core execution with mixed-precision per-expert MoE kernels, fused register-level Block-16 Hadamard transforms, optional per-head Q/K channel scaling, multi-GPU peer offloading with elastic KV growth, and a built-in Web Console plus OpenAI/Anthropic-compatible API server via `aether serve`.
 
 > **Blackwell-only (`sm_120` / `sm_121`):** Aether targets NVIDIA RTX 50-series and RTX PRO Blackwell GPUs (older architectures such as RTX 40-series are rejected at configure time). For universal `llama.cpp` / Ollama / LM Studio inference on any GPU, see [`Hadrian-Qwen4-35B-A3B-Compact-IQ4` (GGUF)](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Hadrian-Compact-IQ4-GGUF).
+>
+> **Upstream Lineage:** Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3`.
 
 ---
 
@@ -235,5 +237,7 @@ Once running, Aether exposes:
 ---
 
 ## License & Attributions
+
+Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3`.
 
 Aether is open-source under the **MIT License**. Portions of the core runtime incorporate MIT-licensed upstream and third-party components (**MIT**, **Apache License 2.0**, and **SIL Open Font License 1.1**); full copyright notices and attributions are preserved in [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
