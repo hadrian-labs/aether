@@ -411,8 +411,9 @@ private:
         const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                                 (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                                 (req.gpus.cards.size() < 2 ? 0
-                                 : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
-                                                           : dense::prompt_split_main_bytes(g, w.dflash, o.max_context));
+                                 : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash) + dense::split_chunk_bytes(g, w.dflash, false)
+                                                           : dense::prompt_split_main_bytes(g, w.dflash, o.max_context) +
+                                                                 dense::split_chunk_bytes(g, w.dflash, false));
         if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
             aether::log::info("aether qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                               "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,

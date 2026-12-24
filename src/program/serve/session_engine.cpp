@@ -54,6 +54,10 @@ public:
         : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
           sessions_(std::move(started.sessions)) {}
 
+    /// Joins the split-pipeline worker before any member is destroyed: its stage 1 runs against the raw pointers of
+    /// sessions_, which an exit from execute() destroys before ~Runtime's own stop_split_pipeline would join it.
+    ~SessionRuntime() override { stop_split_pipeline(); }
+
     int init_before_input() override {
         if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
             aether::log::error("aether serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
@@ -1421,7 +1425,8 @@ public:
         return 1;
     }
     int32_t* history_stage() {
-        history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+        // a greedy lookup can feed more rows than a neural window: each input row needs its own penalty history
+        history_.resize(window.size() * (size_t) hist_n);
         return history_.data();
     }
     void upload_history(int) {}
@@ -2236,7 +2241,13 @@ Flow SessionRequest::read_to(int64_t to) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::error;
         }
-        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+        if (runtime_.halted()) {
+            // STOP, EOF and critical RAM are otherwise silent: say which one ended the read
+            aether::log::info("aether serve", "a prompt read was halted: stop %d, stdin lost %d, ram %d",
+                              (int) runtime_.stop_req.load(), (int) runtime_.stdin_lost.load(), (int) runtime_.ram_stop.load());
+            cancelled = true;
+            return Flow::quit;
+        }
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
@@ -2402,6 +2413,19 @@ void SessionRuntime::enc_command(const std::string& cmd) {
     const bool retain = cmd.rfind("ENCM ", 0) == 0;
     std::vector<std::string> replies;
     std::string fail;
+    std::vector<aether::model::ModelSession::ImageKvHold> holds(sessions_.size());
+    for (size_t b = 0; b < bs.size() && b < holds.size(); ++b) {
+        const BSlot& sl = bs[b];
+        if (!sl.swapped)
+            holds[b] = {std::max<int64_t>((int64_t) sl.ids.size(), sl.active ? sl.p : 0), sl.active};
+    }
+    // Slot 0 also serves the solo path. Keep both books' positions if they name the same model session.
+    if (solo_out != nullptr || live_ok || solo_busy) {
+        const auto& ids = solo_out != nullptr ? solo_out->live : live;
+        holds[0].positions = std::max<int64_t>(holds[0].positions, (int64_t) ids.size());
+        holds[0].active = holds[0].active || solo_busy;
+    }
+    session().images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, aether::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
@@ -2486,6 +2510,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         }
     }
     session().images_done();
+    // the server raises the refusal to the client; the engine log keeps it beside the cache and KV lines that explain it
+    if (!fail.empty()) aether::log::info("aether serve", "the %s could not be read: %s", video ? "video" : "image", fail.c_str());
     if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);

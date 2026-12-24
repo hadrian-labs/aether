@@ -1555,15 +1555,19 @@ template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int6
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
         aether::log::error("aether", "prefill fp4: cuTensorMapEncodeTiled is unavailable");
-        std::exit(1);
+        core::end_engine(1);
     }
     static thread_local Maps maps;
     const uint64_t row_bytes = (uint64_t) a.k / 64 * 36;
     for (int j = 0; j < a.n; ++j) {
+        if (a.blob[j] == nullptr) {
+            aether::log::error("aether", "prefill fp4: an expert blob is null");
+            core::end_engine(1);
+        }
         const uint8_t* base = a.blob[j] + w_off;
         if (((uintptr_t) base & 15u) != 0) {
             aether::log::error("aether", "prefill fp4: an expert matrix is not 16-byte aligned");
-            std::exit(1);
+            core::end_engine(1);
         }
         const cuuint64_t dim[2] = {row_bytes, (cuuint64_t) map_rows}, str[1] = {row_bytes};
         const cuuint32_t box[2] = {(cuuint32_t) kStepBytes, (cuuint32_t) S::features}, es[2] = {1, 1};
@@ -1615,7 +1619,7 @@ void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
 }
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
-    if (n <= 0 || n > 1024) { aether::log::error("aether", "prefill fp4: %d experts to plan", n); std::exit(1); }
+    if (n <= 0 || n > 1024) { aether::log::error("aether", "prefill fp4: %d experts to plan", n); core::end_engine(1); }
     plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, tma::kGateTiles);
     ck(cudaGetLastError(), "plan blocks");
 }

@@ -121,14 +121,14 @@ std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers) {
 }
 
 model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
-                           const std::vector<int>& devices, int reserve_mib) {
+                           const std::vector<int>& devices, int reserve_mib, bool stq) {
     const std::vector<uint64_t> layer = layer_weights(gg, g.n_layers);
     uint64_t main_weights = 0;
     for (const TensorInfo& t : gg.tensors())
         if (!t.name.starts_with("blk.") && on_card(t.name, o, 0, 0)) main_weights += weight_bytes(t);
     constexpr uint64_t kMargin = 512ull << 20;
     const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
-    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size());
+    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size(), stq);
     for (size_t i = 0; i < devices.size(); ++i) {
         size_t free_b = 0, total = 0;
         const core::OnDevice on(devices[i]);
@@ -173,7 +173,7 @@ public:
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
         const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-        for (int i = 0; i < std::max(req.sessions, 1); ++i) {
+        for (int i = 0; i < slots_; ++i) {
             std::string err;
             if (i > 0 && !dense::room_for_session(*model_, reserve)) {
                 aether::log::info("aether museglimmer", "%d slots of %d: the next would leave the KV pool short of one conversation "
@@ -353,11 +353,18 @@ private:
         o.layer_bytes = layer_weights(gg, g.n_layers);
 
         const uint64_t full_s = dense::session_bytes(g, o.max_context, false, o.kv_format(), o.kv_resident, 0, split_at_);
-        const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                                (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
-                                (split_at_ > 0 ? dense::stage_main_bytes(g, w.dflash) : 0);
-        const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-        if (need_b + reserve + (256ull << 20) > free_b) {
+        const auto need = [&](int slots) {
+            return dense::shared_bytes(g, o.max_context, slots, o.kv_format(), o.kv_resident) +
+                   (o.kv_pool ? full_s : (uint64_t) slots * full_s) + (split_at_ > 0 ? dense::stage_main_bytes(g, w.dflash) + dense::split_chunk_bytes(g, w.dflash, has_stq()) : 0);
+        };
+        const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20, rest = reserve + (256ull << 20);
+        if (o.kv_pool && o.sessions > 1 && need(o.sessions) + rest > free_b && need(1) + rest <= free_b) {
+            aether::log::info("aether museglimmer", "1 slot of %d: the memory does not hold several slots' windows", o.sessions);
+            o.sessions = 1;
+        }
+        slots_ = std::max(o.sessions, 1);
+        const uint64_t need_b = need(o.sessions);
+        if (need_b + rest > free_b) {
             err = "museglimmer: " + std::to_string((long long) o.sessions) + " session(s) of " +
                   std::to_string((long long) o.max_context) + " cells need " +
                   std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
@@ -383,7 +390,10 @@ private:
         std::vector<int> devices;
         devices.reserve(c.cards.size());
         for (const model::GpuCards::Card& card : c.cards) devices.push_back(card.device);
-        return plan_pack(*gg_, *geo_, *opt_, *bd_, devices, vram_reserve(*req_).mib);
+        return plan_pack(*gg_, *geo_, *opt_, *bd_, devices, vram_reserve(*req_).mib, has_stq());
+    }
+    bool has_stq() const {
+        return std::any_of(stq_gu_.begin(), stq_gu_.end(), [](int t) { return t != 0; });
     }
 
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override {
@@ -653,6 +663,7 @@ private:
     int embd_dev_id_ = -1;
     core::LoadPlan plan_;
     int plan_file_ = 0;
+    int slots_ = 1;   // the slots a start asks for, one where the memory does not hold several slots' windows
     int split_at_ = 0;
     std::vector<uint64_t> split_need_;
     std::vector<int> bounds_;

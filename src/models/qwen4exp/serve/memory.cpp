@@ -2,6 +2,7 @@
 #include "aether/core/gpu_mem_info.hpp"
 #include "aether/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "regrow_refill.hpp"
 
 #include "aether/core/host_plan.hpp"
 
@@ -96,7 +97,8 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
+                          const std::function<bool(std::string&)>& before_reclaim) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -156,7 +158,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         res_upload();
         if (!shrunk) return false;
-    } else if (mapped < xcache.full_bytes()) {
+    } else if (mapped < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots())) {   // or a refill that failed
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
@@ -168,17 +170,20 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         };
         std::string ferr;
         std::vector<std::pair<int32_t, int32_t>> keep_out;
-        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; };
+        struct Fill { int32_t slot; const uint8_t* b; int64_t bytes, pick; };
         std::vector<Fill> fills;
+        // host_res names a slot only once its copy has landed: a failure below leaves it and the evictions as they were
+        std::vector<char> queued(host_res.size(), 0);
+        const auto away = [&](size_t j) { return host_res[j] < 0 && !queued[j]; };
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
-            int64_t pick = (host_res[(size_t) i] < 0 && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
+            int64_t pick = (away((size_t) i) && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
             if (pick < 0) {   // back already (the adaptive tier): the layer's most-routed miss that fits the slot
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex)) ||
+                    if (!away(j) || (src.complement_ready() && !src.has_resident(layer, ex)) ||
                         !fits_slot(slot, layer, ex)) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
@@ -190,8 +195,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 e = "VRAM: refilling the cache failed: an expert has no RAM copy";
                 return false;
             }
-            fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert)});
-            host_res[(size_t) pick] = slot;
+            fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert), pick});
+            queued[(size_t) pick] = 1;
         }
         // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
         const bool repinning = src.complement_unpinned();
@@ -208,14 +213,20 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 return false;
             }
         }
-        vram_evicted.swap(keep_out);
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+        for (const Fill& f : fills) {
+            host_res[(size_t) f.pick] = f.slot;
+            xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
+        }
+        vram_evicted.swap(keep_out);
         res_upload();
         relend();
         // the slots hold the experts again: every expert in a slot below the loan has its RAM home freed (the
         // copy is the slots' now: those given up, those the loan range kept, and those the adaptive tier moved
         // back).  The loan's own slots keep theirs: a prompt overwrites them and reads those experts from RAM.
         if (src.complement_ready()) {
+            // Peer wake copies may still refer to these RAM homes. Wait before moving or freeing them.
+            if (before_reclaim && !before_reclaim(e)) return false;
             const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
             size_t released = 0;
             for (size_t j = 0; j < host_res.size(); ++j)

@@ -32,7 +32,7 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bia
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import CTX_SLACK, PromptText, primed
@@ -515,6 +515,7 @@ def make_handler(target: Service | Router):
             else:
                 data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
+            self.wfile.flush()
 
         def _starting(self, e) -> None:
             self._json(503, {"error": {"type": "server_error", "message": str(e)}}, {"Retry-After": str(RETRY_AFTER_S)})
@@ -1343,15 +1344,18 @@ def make_handler(target: Service | Router):
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
             except OSError:
                 cancel.set()                                 # client left: stop the engine
                 chunks.close()
             except EngineDied as e:                          # mid-stream
                 err = {"error": {"type": "server_error", "message": self._died(e)}}
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.flush()
             except ValueError as e:                          # engine ERR after the stream started: no 400 now
                 err = {"error": {"type": "server_error", "message": str(e)}}
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.flush()
 
         def _responses(self, req):
             """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -1804,11 +1808,16 @@ def make_handler(target: Service | Router):
             self._json(200, {"prompt": prompt})
 
         def _count_tokens(self, req):
-            """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
+            """Anthropic's token count: include visual rows without generating a reply."""
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
-            tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+            tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
             stop_strings(req)                                 # same 400 as the request itself
-            self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
+            if media := media_of(messages):
+                self._take_turn()
+                count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)
+            else:
+                count = len(self.svc.encode_prompt(messages, tools, kw, force=force))
+            self._json(200, {"input_tokens": count})
 
         def _anthropic(self, req):
             messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
@@ -1854,10 +1863,12 @@ def make_handler(target: Service | Router):
                 events.close()
             except EngineDied as e:                          # mid-stream: an Anthropic error event
                 err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
             except ValueError as e:                          # engine ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+                self.wfile.flush()
 
     return Handler
 

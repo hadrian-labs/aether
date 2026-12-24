@@ -180,6 +180,12 @@ class MuseGlimmerParser:
         if self.state == "tool":
             self.tool_buf += self.buf
             self.buf = ""
+            # a call the reply ends inside (the token cap, a stop) is dropped with what it has of its arguments: sent as
+            # a call it would run without the rest
+            opened = [m.start() for m in _INVOKE_RE.finditer(self.tool_buf)]
+            at = opened[-1] if opened else self.tool_buf.rfind("<atem:")
+            if at >= 0 and self.tool_buf.find("</atem:invoke>", at) < 0:
+                self.tool_buf = self.tool_buf[:at] if opened[:-1] else ""
             self._emit_tool(out)
         elif self.buf and self.state in ("reasoning", "content"):
             out.append(Event(self.state, self.buf))

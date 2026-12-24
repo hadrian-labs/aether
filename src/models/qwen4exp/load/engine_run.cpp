@@ -352,7 +352,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             for (int64_t l = 0; l < (int64_t) lay.fmt.size() && !nvfp4; ++l)
                 for (int64_t e = 0; e < lay.n_expert && !nvfp4; ++e) nvfp4 = lay.gu_type(l, e) == GGML_TYPE_NVFP4;
             if (nvfp4) aether::log::info("aether generate", "NVFP4 experts read prompts at 8 bits");
-            else aether::log::warn("aether generate", "--prefill-act-bits 8 has no effect: this model has no NVFP4 experts");
+            else if (o.prefill_act_bits_given)
+                aether::log::warn("aether generate", "--prefill-act-bits 8 has no effect: this model has no NVFP4 experts");
         }
         auto is_exl3_fam = [](int t) {
             return aether::kernels::cpu::exl3_supported(t) || aether::kernels::cpu::stq_pair_supported(t);
@@ -531,7 +532,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error(o.model + ": " + e.what());
         }
         const int n_qsa = (int) (gk.n_layers / gk.qsa_interval);
-        if (split_mode && !o.gpus.cards.empty()) {
+        if (!o.gpus.cards.empty()) {   // every card: a split's layers and a peer's prompt stages write keys too
             for (const auto& card : o.gpus.cards) {
                 const aether::core::OnDevice on(card.device);
                 if (!aether::kernels::kv_cal_load(kvs.data(), kvs.size(), n_qsa, (int) gk.n_head_kv, (int) gk.head_dim, err))

@@ -25,9 +25,9 @@ Protocol (one line each):
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
-    <handle> <match>:<held> ...`, one pair per slot: the tokens of the prompt the slot's idle conversation continues
+    <handle> <match>:<held>[:turn] ...`, one entry per slot: the tokens of the prompt the slot's idle conversation continues
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
-    and the tokens it holds.
+    and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
     engine runs adds after it); `PFREE <handle>` drops it.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded>]]]`
@@ -127,6 +127,7 @@ from serve.prompt import REPLY_KEY, PromptText, kv_room_error, room_error
 from serve.util import vram
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT, unstamp
+from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, server_line, start_errors, start_failure_hint, start_last_line
 
 
@@ -1098,10 +1099,10 @@ class ProcessEngine:
             keys += f" penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
         tt = sampling.get("thinking_temperature")
         tc = sampling.get("think_close")
-        if _number(tt) and _number(tc) and float(tt) >= 0.0 and int(tc) >= 0:
+        if _number(tt) and valid_think_close(tc) and float(tt) >= 0.0 and tc >= 0:
             keys += f" think_temp={float(tt)!r} think_close={int(tc)}"
             seq = sampling.get("think_close_seq")
-            if seq:
+            if valid_think_close_seq(seq):
                 keys += f" think_close_seq={seq}"
         seed = sampling.get("seed")
         if _number(seed) and seed == int(seed):
@@ -1147,8 +1148,11 @@ class ProcessEngine:
         rk = f" reply={int(reply)}" if _number(reply) and int(reply) > 0 else ""   # the ids past it are the reply so far
         sf_mode = sampling.get("script_filter")
         sfk = f" script_filter={sf_mode}" if sf_mode in ("off", "auto", "ban-cjk") else ""
-        return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
+        out = keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + sfk + logprobs_key(sampling.get(LOGPROBS_KEY))
+        if "\r" in out or "\n" in out or "\0" in out:
+            raise ValueError("engine sampling keys must not contain line breaks or NUL bytes")
+        return out
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -1572,17 +1576,18 @@ class ProcessEngine:
         left = int(max_new)
         extra: list[int] = []         # the tokens an earlier run of this request generated: the held prompt, then these
         meet, epoch = [], []          # per slot: the tokens of the prompt it covers, and the slot's epoch when it said so
+        turns = set()                 # a match of the latest turn belongs to this prompt and epoch only
         handle = held["handle"]
 
         def attach(match: bool = True) -> None:       # the control lines are held: the prompt on this engine, and what its slots cover of it
-            nonlocal handle, meet, epoch
+            nonlocal handle, meet, epoch, turns
             if held["gen"] != self.gen:             # the engine restarted while this request waited: hold it again
                 handle, _ = self._hold_prompt(ids, embeddings)
                 held.update(handle=handle, gen=self.gen)
-                meet, epoch = [], []
+                meet, epoch, turns = [], [], set()
             if match and (not meet or epoch != self.slot_epoch):
                 snap = list(self.slot_epoch)
-                meet = self._meet(handle, self.gen)
+                meet, turns = self._meet(handle, self.gen)
                 epoch = snap
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
@@ -1635,7 +1640,7 @@ class ProcessEngine:
                     alone = not any(self.slot_busy) and self.waiting == 0 and (any_slot or not self.info.get("slot0_solo")) \
                         and not self.info.get("continuous")
                     if alone and left > 1 and any_slot:
-                        solo_slot = self.pick_slot(meets(), size(), session, pin_session)   # the slot holding the longest start, else a free one
+                        solo_slot = self.pick_slot(meets(), size(), session, pin_session, turns)
                         if solo_slot is None:
                             alone = False
                         else:
@@ -1669,7 +1674,7 @@ class ProcessEngine:
                                     self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
-                                        reserved = self.pick_slot(meets(), size(), session, pin_session)
+                                        reserved = self.pick_slot(meets(), size(), session, pin_session, turns)
                                         if reserved is not None:
                                             self.slot_busy[reserved] = True
                                             self.claim_slot(reserved, session)
@@ -1725,7 +1730,7 @@ class ProcessEngine:
                                         self.admission.leave(ticket)
                                         ticket = None
                                     cur_meets = meets()
-                                    slot = self.pick_slot(cur_meets, size(), session, pin_session)
+                                    slot = self.pick_slot(cur_meets, size(), session, pin_session, turns)
                                     if ticket is not None and slot is not None:
                                         busy_sessions = {self.slot_owner[b] for b in self.slot_order
                                                          if self.slot_busy[b] and b in self.slot_owner}
@@ -2043,9 +2048,9 @@ class ProcessEngine:
         except (IndexError, ValueError):
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
 
-    def _meet(self, handle: int, born: int) -> list[int]:
-        """Per slot, the tokens of the held prompt its idle conversation covers (the engine's matching); the caller
-        holds the control lines. The engine's counts of what each idle slot holds also correct ours."""
+    def _meet(self, handle: int, born: int) -> tuple[list[int], set[int]]:
+        """The tokens each slot covers and the slots whose latest turn this prompt keeps. The caller holds the
+        control lines. The engine's counts of what each idle slot holds also correct ours."""
         self._send(f"PMATCH {handle}")
         line = self._drain_control("PMATCH", born=born)
         if line is None:
@@ -2053,22 +2058,27 @@ class ProcessEngine:
         if line.startswith("ERR"):
             raise request_err(line[4:].strip())
         meet = [0] * self.batch
+        turns = set()
         try:
             for b, w in enumerate(line.split()[2:self.batch + 2]):
+                if w.endswith(":turn"):
+                    turns.add(b)
+                    w = w.removesuffix(":turn")
                 match, held = (int(v) for v in w.split(":"))
                 meet[b] = match
                 if not self.slot_busy[b]:
                     self.slot_held[b] = held
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
-        return meet
+        return meet, turns
 
     def queue_depth(self) -> int:
         """Requests waiting for the engine or a free slot."""
         with self.slot_cv:
             return self.waiting + len(self.admission)
 
-    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False) -> int | None:
+    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
+                  turns=()) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -2076,8 +2086,8 @@ class ProcessEngine:
         own slot, and only then another session's: that owner lost its conversation.  None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
-        A prompt continues a slot's conversation only when it covers everything that slot holds: one that shares a
-        head with a longer idle conversation saves a few tokens and would cost that conversation its K/V.
+        A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
+        A shared system prompt alone does not continue a conversation.
         Read-only: `claim_slot` records the choice."""
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
@@ -2092,10 +2102,9 @@ class ProcessEngine:
             return bool(cancelled and b < len(cancelled) and cancelled[b])
 
         def held_prefix(b):
-            # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
-            # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
             m = meet[b]
-            return m if 0 < m < size and m >= self.slot_held[b] else 0
+            own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
+            return m if 0 < m < size and (m >= self.slot_held[b] or own_turn) else 0
 
         def shared_head(b):
             # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt

@@ -389,6 +389,7 @@ private:
     bool vis_encode(const std::vector<float>& patches, aether::vision::Size sz, std::vector<float>& rows, std::string& e);
     aether::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, aether::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
+    std::vector<aether::model::ModelSession::ImageKvHold> vis_kv_holds;
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took
     // the stage sides' counterpart of vram_evicted, one per stage (stages[k - 1]); sized in init_verify (kv_side() guards it)
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_evicted{};
@@ -555,7 +556,8 @@ private:
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
     void relend();
     bool home_given_up(int64_t live, std::string& e);
-    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
+    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
+                      const std::function<bool(std::string&)>& before_reclaim = {});
     int64_t cache_floor_slots();
     int64_t lend_floor_slots(const PfPart& p, int64_t chunk, const aether::core::ExpertCache& cache);
     int64_t split_floor_slots();
@@ -645,6 +647,7 @@ private:
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
+    int mtp_store_for_slot(int b) const;
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     aether::model::Result solo_window(int b, const aether::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
@@ -678,7 +681,13 @@ private:
     aether::kernels::SamplerParams solo_sp_{};
     int64_t solo_drawn_pos_ = -1;
     int32_t solo_drawn_anchor_ = -1;
-    int solo_drawn_n_ = 0;
+    int solo_drawn_n_ = 0, solo_drawn_slot_ = -1;
+    uint64_t df_settle_failed_gen_ = 0;
+    void clear_solo_proposal() {
+        solo_n_ = solo_drawn_n_ = 0;
+        solo_drawn_slot_ = solo_drawn_anchor_ = -1;
+        solo_drawn_pos_ = -1;
+    }
     aether::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
@@ -733,6 +742,7 @@ private:
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
+    std::chrono::steady_clock::time_point regrow_retry_at_{};   ///< a regrow that failed waits until then, not every round
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};

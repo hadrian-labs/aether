@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,9 @@ _SCAN_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 META_MAX_BYTES = 16 * 1024 * 1024       # cap meta section read at 16 MiB to block corrupt-pack OOM DoS
 SCAN_MAX_ENTRIES = 20000                # cap directory entries walked in one library scan
 SCAN_BUDGET_S = 2.5                     # cap wall time of a single library scan
+
+# GB/s per lane and direction after line encoding, by PCIe generation (the engine's table, src/core/device.cu)
+PCIE_LANE_GBPS = (0.0, 0.25, 0.5, 0.985, 1.969, 3.938, 7.877)
 
 ARCH_LABELS = {
     "qwen4exp": "Qwen4 MoE",
@@ -245,6 +249,32 @@ def path_in_allowed_folders(file_path: str, folders: list[str]) -> bool:
     return False
 
 
+def _card_rates(nv: Any, read: dict[str, Any]) -> dict[str, Any]:
+    """What ranks a card beside its memory size: its link, its memory bandwidth and whether this engine can run on it.
+    An unknown rate is 0.0 and an unknown architecture None."""
+    import ctypes
+    gen, width = read.get("pcie_gen_max") or 0, read.get("pcie_width") or 0
+    link = PCIE_LANE_GBPS[gen] * width if gen < len(PCIE_LANE_GBPS) else 0.0
+    # the memory clock NVML reports is half the data rate (src/program/gpu_select.cpp)
+    bus = nv._uint("nvmlDeviceGetMemoryBusWidth") or 0
+    clock = nv._uint("nvmlDeviceGetMaxClockInfo", ctypes.c_int(2)) or 0      # NVML_CLOCK_MEM
+    major, minor = ctypes.c_int(), ctypes.c_int()
+    blackwell = None
+    try:
+        if nv.lib.nvmlDeviceGetCudaComputeCapability(nv.dev, ctypes.byref(major), ctypes.byref(minor)) == 0:
+            blackwell = major.value == 12
+    except (AttributeError, OSError):
+        pass
+    return {"link_gen": gen, "link_width": width, "link_gbps": round(link, 1),
+            "mem_gbps": round(clock * bus / 4000.0), "blackwell": blackwell}
+
+
+def rank_gpus(gpus: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The cards this engine can run on, the best main card first: memory bandwidth, then memory size, then link."""
+    return sorted((g for g in gpus if g.get("blackwell") is not False),
+                  key=lambda g: (-(g.get("mem_gbps") or 0), -g["total_gib"], -(g.get("link_gbps") or 0.0), g["index"]))
+
+
 def detect_hardware() -> dict[str, Any]:
     """Read local GPUs (via NVML, zero CUDA context) and system RAM for VRAM fit estimation."""
     gpus: list[dict[str, Any]] = []
@@ -271,6 +301,7 @@ def detect_hardware() -> dict[str, Any]:
                         "free_bytes": free,
                         "total_gib": round(tot / (1024 ** 3), 2) if tot else 0.0,
                         "free_gib": round(free / (1024 ** 3), 2) if tot else 0.0,
+                        **_card_rates(nv, r),
                     })
         except Exception:
             pass
@@ -511,25 +542,24 @@ def estimate_fit(pack: dict[str, Any], hw: dict[str, Any], opts: dict[str, Any] 
     rec_ple = "ram" if (engram_gib > 0 and (ram_avail >= engram_gib + 12.0 or ram_total >= engram_gib + 32.0)) else "direct"
     rec_vision = "dynamic" if pack.get("has_vision") else "off"
 
-    if gpus:
-        best_single = max(gpus, key=lambda g: g["total_gib"])
-        single_cap = best_single["total_gib"] - 1.2
-        if active_gib + 1.0 <= single_cap:
-            rec_gpu = str(best_single["index"])
+    ranked = rank_gpus(gpus)
+    if ranked:
+        rec_gpu = str(ranked[0]["index"])
+        single = next((g for g in ranked if active_gib + 1.0 <= g["total_gib"] - 1.2), None)
+        if single is not None:
+            single_cap = single["total_gib"] - 1.2
+            rec_gpu = str(single["index"])
             rec_ctx = min(int(pack.get("context_length") or 131072), 131072 if single_cap - active_gib >= 4.0 else 65536)
-        elif len(gpus) >= 2:
-            top2 = sorted(gpus, key=lambda g: g["total_gib"], reverse=True)[:2]
-            top2.sort(key=lambda g: g["index"])
-            pair_cap = (top2[0]["total_gib"] + top2[1]["total_gib"]) - 2.2
-            all_cap = sum(g["total_gib"] for g in gpus) - 1.1 * len(gpus)
-            if active_gib <= pair_cap:
-                rec_gpu = f"{top2[0]['index']},{top2[1]['index']}"
-                rec_mode = "peer" if is_moe else "split"
-                rec_ctx = min(int(pack.get("context_length") or 131072), 65536 if pair_cap - active_gib >= 2.0 else 32768)
-            elif len(gpus) >= 3 and active_gib <= all_cap:
-                rec_gpu = "all"
-                rec_mode = "peer" if is_moe else "split"
-                rec_ctx = min(int(pack.get("context_length") or 131072), 65536 if all_cap - active_gib >= 2.0 else 32768)
+        elif len(ranked) >= 2:
+            # the main card first, as `--gpu` reads it; the first pair that holds the pack, else every card
+            pairs = [([a, b], a["total_gib"] + b["total_gib"] - 2.2) for a, b in combinations(ranked, 2)]
+            groups = pairs + ([(ranked, sum(g["total_gib"] for g in ranked) - 1.1 * len(ranked))] if len(ranked) >= 3 else [])
+            for cards, cap in groups:
+                if active_gib <= cap:
+                    rec_gpu = ",".join(str(g["index"]) for g in cards)
+                    rec_mode = "peer" if is_moe else "split"
+                    rec_ctx = min(int(pack.get("context_length") or 131072), 65536 if cap - active_gib >= 2.0 else 32768)
+                    break
 
     recommended = {
         "gpu": rec_gpu,
@@ -606,6 +636,8 @@ def estimate_fit(pack: dict[str, Any], hw: dict[str, Any], opts: dict[str, Any] 
 
     if not gpus:
         tier, label, gpu_pct, vram_fill_pct = "unknown", "No NVML GPU detected", 0, 0
+    elif not ranked:
+        tier, label, gpu_pct, vram_fill_pct = "unknown", "No Blackwell GPU detected", 0, 0
     elif active_gib + kv_gib <= usable_vram:
         gpu_pct = 100
         vram_fill_pct = max(5, min(99, int(round((need_vram / max(0.1, total_vram)) * 100))))

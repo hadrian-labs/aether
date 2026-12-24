@@ -13,7 +13,7 @@
 - `--ple-io direct` *(default)*: Streams per-layer embedding / N-gram rows directly from NVMe with ~0 GiB RAM overhead. Recommended on 32 GB RAM desktops.
 - `--ple-io ram`: Locks the full N-gram table (~10.7 GiB for Qwen4-35B-A3B) in RAM for lower decode latency. Requires 48-64 GB+ host RAM when combined with CPU-resident MoE experts.
 - `--resident-experts` *(default)*: Keeps non-VRAM MoE experts in RAM (page-locked where available) instead of re-reading from disk.
-- `--prefill-act-bits 4|8`: Bits the main GPU's NVFP4 experts read a prompt's activations at in chunks of 1,024 tokens or more. `4` *(default)* is the fastest prompt read; `8` stays closer to the full-precision model on long prompts, for a slower read and a little more scratch memory. Shorter chunks and the experts the CPU or a peer GPU computes always read 8 bits; generated tokens are not affected.
+- `--prefill-act-bits 4|8`: Bits the main GPU's NVFP4 experts read a prompt's activations at in chunks of 1,024 tokens or more. `8` *(default)* stays closer to the full-precision model; `4` reads prompts faster, further from it, with a little less scratch memory. On Qwen4-35B-A3B, answers after long prompts drifted about 14% less at `8` than at `4`, and prompts took 3 to 7% longer (RTX 5060 Ti). Shorter chunks and the experts the CPU or a peer GPU computes always read 8 bits; generated tokens are not affected.
 - `--prefill-cpu-share F`: Fraction (`0.0`-`1.0`) of streamed prompt experts computed on CPU during batched prefill. Lower values (e.g., `0.2`) shift more work to Blackwell's W4A8 tensor cores.
 
 ## KV Cache & Speculative Decoding

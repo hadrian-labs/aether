@@ -120,16 +120,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     std::vector<void*> cells_at;
     size_t cell_next = 0;
     if (pooled) {
-        std::vector<uint64_t> per;
-        for (int i = 0; i < m.n_attn; ++i) {
-            if (g.layer_swa(m.attn_layer[(size_t) i], m.o.max_context)) continue;   // SWA ring buffers live in the fixed arena
-            if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
-            else if (m.o.kv_quantized())
-                per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
-                                       kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
-            else per.insert(per.end(), {kv_row * 2, kv_row * 2});
-        }
-        if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+        const std::vector<uint64_t> per = pooled_cells(m, mtp);
         if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next

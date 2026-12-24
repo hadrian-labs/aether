@@ -18,11 +18,13 @@
 #include "aether/core/on_device.hpp"
 #include "aether/core/window_sync.hpp"
 #include "aether/kernels/elementwise.hpp"
+#include "aether/log.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <initializer_list>
 #include <cstddef>
+#include <cstdlib>
 #include <vector>
 
 namespace aether::dense {
@@ -34,6 +36,13 @@ bool cuda_ok(const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     err = std::string(what) + ": " + cudaGetErrorString(e);
     return false;
+}
+
+// a refused product leaves the rows of the part before in place: it ends the engine, as a kernel's refused launch does
+void gemm_ok(cublasStatus_t s, const char* what) {
+    if (s == CUBLAS_STATUS_SUCCESS) return;
+    aether::log::error("aether dense", "the prompt's %s product failed: %s", what, cublasGetStatusString(s));
+    std::exit(1);
 }
 
 namespace wg = kernels::wgemm;
@@ -720,15 +729,22 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
         uint16_t* gu16 = reinterpret_cast<uint16_t*>(b.g);
         uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
         kernels::to_f16(b.xn, x16, (int64_t) T * H, s);
-        kernels::exl3_dequant_gu_f16(lay, L.stq_blob, b.stq_dq, s);
         cublasSetStream(m.cublas, s);
         const float alpha = 1.0f, beta = 0.0f;
-        cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * g.n_ff, T, H, &alpha, b.stq_dq, CUDA_R_16F, H, x16, CUDA_R_16F, H,
-                     &beta, gu16, CUDA_R_16F, 2 * g.n_ff, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        const int gu_part = (int) stq_gu_rows(g.n_ff), down_part = (int) stq_down_rows(H, g.n_ff);
+        for (int r = 0; r < g.n_ff; r += gu_part) {
+            const int n = std::min(gu_part, g.n_ff - r);
+            kernels::exl3_dequant_gu_f16(lay, L.stq_blob, b.stq_dq, s, r, n);
+            gemm_ok(cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * n, T, H, &alpha, b.stq_dq, CUDA_R_16F, H, x16, CUDA_R_16F, H,
+                         &beta, gu16 + 2 * r, CUDA_R_16F, 2 * g.n_ff, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gate and up");
+        }
         kernels::swiglu_interleaved_f16(gu16, h16, T, g.n_ff, s);
-        kernels::exl3_dequant_down_f16(lay, L.stq_blob, b.stq_dq, s);
-        cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, H, T, g.n_ff, &alpha, b.stq_dq, CUDA_R_16F, g.n_ff, h16, CUDA_R_16F,
-                     g.n_ff, &beta, b.tmp, CUDA_R_32F, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        for (int r = 0; r < H; r += down_part) {
+            const int n = std::min(down_part, H - r);
+            kernels::exl3_dequant_down_f16(lay, L.stq_blob, b.stq_dq, s, r, n);
+            gemm_ok(cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, T, g.n_ff, &alpha, b.stq_dq, CUDA_R_16F, g.n_ff, h16, CUDA_R_16F,
+                         g.n_ff, &beta, b.tmp + r, CUDA_R_32F, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "down");
+        }
         if (L.post_ffn_norm != nullptr) kernels::rms_norm_add_bf16(residual(b), b.tmp, L.post_ffn_norm, T, H, g.post_norm_eps, s);
         else kernels::add_scaled(residual(b), b.tmp, nullptr, (int64_t) T * H, s);
         return;

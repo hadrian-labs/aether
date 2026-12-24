@@ -78,7 +78,9 @@ class GlmParser:
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
         text = self.raw.strip("\n")
-        if self.schema and self.schema.get("type") != "string":
+        if frontend._string_object_union(self.schema):
+            value = frontend._decode_param(text, self.schema)
+        elif self.schema and not (isinstance(self.schema, dict) and self.schema.get("type") == "string"):
             try:
                 value = json.loads(text)
             except ValueError:

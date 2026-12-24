@@ -32,6 +32,17 @@ constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks ar
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
+/// A prompt chunk unpacks an STQ layer's feed-forward matrices to FP16 in parts of their output rows, whole 128-row
+/// tiles, each multiplied before the next takes its place: a quarter of gate and up at a time, and as many of down's rows
+/// as the same buffer holds.
+constexpr int64_t kStqTile = 128, kStqParts = 4;
+constexpr int64_t stq_gu_rows(int64_t n_ff) { return (n_ff / kStqTile + kStqParts - 1) / kStqParts * kStqTile; }
+constexpr size_t stq_part_values(int64_t n_embd, int64_t n_ff) {
+    return (size_t) std::max(2 * stq_gu_rows(n_ff) * n_embd, kStqTile * n_ff);
+}
+constexpr int64_t stq_down_rows(int64_t n_embd, int64_t n_ff) {
+    return (int64_t) stq_part_values(n_embd, n_ff) / n_ff / kStqTile * kStqTile;
+}
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
@@ -143,7 +154,7 @@ struct ChunkScratch {
     void* a4 = nullptr;                           // the FP4 activations (fp4_dense), their token scales
     float* gs = nullptr;
     float* hmax = nullptr;                        // each row's largest |H| (the SwiGLU product's), for its FP4 rounding
-    uint16_t* stq_dq = nullptr;                   // dequantized FP16 [2*n_ff][n_embd] buffer for STQ-PAIR1 prefill
+    uint16_t* stq_dq = nullptr;                   // STQ-PAIR1 prefill: one part of a matrix as FP16 (stq_part_values)
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
 };
 
@@ -180,6 +191,7 @@ public:
     ChunkScratch cs;
     bool chunk_ready = false;
     int chunk = kChunk;                          // rows a prompt chunk reads at once, set by ensure_chunk
+    bool later_card = false;                     // a split's card past the main one: it is sent whole chunks (kChunk rows)
     // K/V streaming: the VRAM copy of one attention layer's far cells a prompt chunk reads (at = the resident cells; at
     // INT64_MAX without streaming), filled on stage_side from stage_free (the stage's last reader done) to stage_ready
     kernels::KvFar stage;
@@ -327,6 +339,8 @@ struct SessionState {
 
 /// One session's device state on the card of model `m` (its layers' cells and recurrent state; on the card that holds layer
 /// 0 also the logits, the picks and the drafter's state), on the current device; free_state releases it there.
+/// With the KV pool: the bytes a cell takes in each per-position cache of a session, in the order init_state lays them.
+std::vector<uint64_t> pooled_cells(const Model& m, bool mtp);
 bool init_state(Model& m, SessionState& st, std::string& err);
 void free_state(SessionState& st);
 /// The layer split's second card's state of the session `st` of model `m` (st.peer).

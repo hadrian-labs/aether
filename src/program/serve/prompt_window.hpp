@@ -56,8 +56,8 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
         slots[(size_t) b].stop = true;
         lines.erase(lines.begin() + (long) i);
     }
-    for (const Slot& s : slots)
-        if (s.active) return true;
+    for (const Slot& s : slots)   // a swapped-out slot cannot decode until KV room returns; a stop still needs its round
+        if (s.active && (!s.swapped || s.stop)) return true;
     return false;
 }
 
@@ -67,8 +67,8 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
 template <class Slot>
 bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     prompt_window_queue(lines, slots);
-    for (const Slot& s : slots)
-        if (s.active) return true;
+    for (const Slot& s : slots)   // a swapped-out slot cannot decode until KV room returns; a stop still needs its round
+        if (s.active && (!s.swapped || s.stop)) return true;
     return false;
 }
 

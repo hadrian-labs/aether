@@ -16,7 +16,7 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
-from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
+from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, OutputParser, effort_kwargs, ends_in_a_quote, forced_call,
                             images_of, mark_think_literals, media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -80,6 +80,9 @@ BEST_MIN_READ = 4096        # newly read prompt tokens, for the best prefill rat
 BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong token count with the wrong time
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
 # diagnostics, off unless the server flag sets them
+# the parser's states while no block, or message, of the reply is open yet: thinking may still come first
+UNOPENED = ("between", "header")
+
 DEBUG = False            # --debug: one line per request plus the raw model text
 
 
@@ -129,17 +132,21 @@ class Service:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row
 
+    def _think_close_tag(self) -> str:
+        return (self.dialect.reasoning_close or "").strip() or "</think>"
+
     def think_close_id(self) -> int:
-        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
-        ids = self.tok.encode("</think>", parse_special=True)
+        """The token id that closes a thinking block (`dialect.reasoning_close`, default `</think>`)."""
+        tag = self._think_close_tag()
+        ids = self.tok.encode(tag, parse_special=True)
         if not ids:
-            raise ValueError("thinking_temperature: </think> does not encode to any token")
+            raise ValueError(f"thinking_temperature: {tag} does not encode to any token")
         return int(ids[-1])
 
     def think_close_seq(self) -> list[int]:
-        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
+        """The closing tag spelled as ordinary tokens (`parse_special` off), for a
         model that writes the tag with its own pieces rather than one added special token."""
-        return list(self.tok.encode("</think>", parse_special=False))
+        return list(self.tok.encode(self._think_close_tag(), parse_special=False))
 
     @property
     def tok(self):
@@ -1359,12 +1366,15 @@ class Service:
             return prompt, [], []
         return *unmark_think_literals(prompt, self.literals), []
 
-    def thinking_on(self, kwargs: dict) -> bool:
+    def thinking_on(self, kwargs: dict, force=None) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
         its own `none` level (Inkling 2): there the level turns thinking down and the model still opens a short block,
-        so banning the block as well changes the reply (a call turn opens as text and ends, #980)."""
+        so banning the block as well changes the reply (a call turn opens as text and ends, #980). When a forced tool
+        call is already prefilled onto the prompt with thinking off, the reply starts inside that call, not thinking."""
         if kwargs.get("enable_thinking", True) is not False:
             return True
+        if force:
+            return False
         return self.dialect.none_effort
 
     def minimal_off(self, kwargs: dict) -> dict:
@@ -1381,17 +1391,22 @@ class Service:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
-        text around them as the reference processor's are."""
+        text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
+        forced call's opening ends the prompt, as a generation reads it."""
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
         if not plain and not cuts:
-            return self.tok.encode(prompt, parse_special=True)
-        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+            ids = self.tok.encode(prompt, parse_special=True)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
+        if force and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        return ids
 
     def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
         """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
@@ -1480,7 +1495,7 @@ class Service:
             max_new = ctx - CTX_SLACK
         prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
-        return prompt, self.thinking_on(kwargs), max_new
+        return prompt, self.thinking_on(kwargs, force), max_new
 
     def _check_images(self, messages, images) -> None:
         """Refuse, before rendering, a request whose images cannot reach the prompt."""
@@ -1491,27 +1506,39 @@ class Service:
         if not all(images):
             _refuse_images(IMAGE_USAGE)
 
+    def count_media_tokens(self, messages, tools, kwargs, force, image_access, media):
+        """Count even an over-context prompt. No generation will consume the embeddings."""
+        self.embeddings.path = None
+        try:
+            return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
+        finally:
+            if self.embeddings.path:
+                Path(self.embeddings.path).unlink(missing_ok=True)
+                self.embeddings.path = None
+
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         media = media_of(messages)
+        if not media and getattr(self.engine, "takes_text", False):
+            return self._prepare_text(messages, tools, kwargs, max_new, force)
+        ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
+        return self._fit(ids, kwargs, max_new, force=force)
+
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
         if videos:
             self._check_videos(videos)
-        if not media and getattr(self.engine, "takes_text", False):
-            return self._prepare_text(messages, tools, kwargs, max_new, force)
         results, spliced = [], None
         if media:
             results = self._encode_media(media, images, videos, image_access)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
-        ids = self.encode_prompt(messages, tools, kwargs, spliced)
-        if force and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
+        ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:
             ids = self._expand_images(ids, [r for r in results if isinstance(r, int)])
-        return self._fit(ids, kwargs, max_new)
+        return ids
 
     def _encode_media(self, media, images, videos, image_access) -> list:
         """The request's images and videos read and encoded into one embeddings file in prompt order
@@ -1590,7 +1617,7 @@ class Service:
             _refuse_images("the prompt and its images do not match")
         return out
 
-    def _fit(self, ids, kwargs, max_new):
+    def _fit(self, ids, kwargs, max_new, force=None):
         """(ids, thinking, max_new) with the answer cap settled against the context."""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -1609,7 +1636,7 @@ class Service:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
-        return ids, self.thinking_on(kwargs), max_new
+        return ids, self.thinking_on(kwargs, force), max_new
 
     def _note(self, n, evs, st=None, rate=None):
         with self.status_lock:
@@ -1706,15 +1733,7 @@ class Service:
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py).
-        # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
-        # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it.
-        if sampling is not None and sampling.get("thinking_temperature") is not None:
-            sampling = dict(sampling)
-            sampling.setdefault("think_close", self.think_close_id())
-            seq = self.think_close_seq()
-            if 1 < len(seq) <= 4:
-                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))"""
+        (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
@@ -1730,6 +1749,17 @@ class Service:
         budget_req = sampling
         budget_ready = False
         sampling = self.with_defaults(sampling)
+        # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
+        # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it. The model and launch
+        # defaults apply first, so they get the same ids as an explicit request.
+        if thinking and sampling is not None and sampling.get("thinking_temperature") is not None:
+            sampling = dict(sampling)
+            if sampling.get("think_close") is None:
+                sampling["think_close"] = self.think_close_id()
+            if sampling.get("think_close_seq") is None:
+                seq = self.think_close_seq()
+                if 1 < len(seq) <= 4:
+                    sampling["think_close_seq"] = ",".join(str(i) for i in seq)
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -1816,7 +1846,7 @@ class Service:
                 # timeout does not abort a healthy queued request; one that left while queued gives its place up.
                 got = False
                 try:
-                    while not got:
+                    while not got and not cancel.is_set():
                         got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
                         if got:
                             turn.callback(self.fifo.release)
@@ -1829,7 +1859,8 @@ class Service:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
                     raise
-                if not got:                              # cancelled while queued
+                if not got or cancel.is_set():
+                    turn.close()                        # cancellation may win while the FIFO is acquired
                     with self.status_lock:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
@@ -1909,7 +1940,7 @@ class Service:
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
-                            self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                            self.dialect.thinks_in_blocks and parser.state in UNOPENED and thought == 0 and not answered)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
@@ -1923,7 +1954,7 @@ class Service:
                         pass_sampling = sampling
                         think_t = sampling.get("thinking_temperature") if sampling else None
                         in_thinking = parser.state == "reasoning" or (
-                            self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
+                            self.dialect.thinks_in_blocks and parser.state in UNOPENED and thought == 0 and not answered)
                         numeric = isinstance(think_t, (int, float)) and not isinstance(think_t, bool)
                         phase_thinking = numeric and float(think_t) >= 0 and thinking and in_thinking
                         phase_stopped = False
@@ -2088,7 +2119,9 @@ class Service:
                                     finish = "stop"         # no second call after a forced one
                                     break
                                 if phase_thinking and not phase_stopped and soft is not None \
-                                        and parser.state != "reasoning" and not parser.buf and not detok.pending():
+                                        and parser.state != "reasoning" \
+                                        and not (parser.state in UNOPENED and not thinking_n and not answered) \
+                                        and not parser.buf and not detok.pending():
                                     soft.set()      # the tag closed the thinking: the next pass answers
                                     phase_stopped = True
                                 if budget and parser.state == "reasoning":
@@ -2110,7 +2143,7 @@ class Service:
                                 if live is not None:
                                     live.state = "thinking" if (
                                         parser.state == "reasoning"
-                                        or (thinking and parser.state == "between" and not answered)) else "answering"
+                                        or (thinking and parser.state in UNOPENED and not answered)) else "answering"
                                     if live.answer_now.is_set() and parser.state == "reasoning":
                                         if soft is not None:
                                             soft.set()      # the close follows the engine's last token
@@ -2285,7 +2318,7 @@ class Service:
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"
-                                or (thinking and parser.state == "between" and not answered)) else "answering"
+                                or (thinking and parser.state in UNOPENED and not answered)) else "answering"
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
@@ -2399,7 +2432,10 @@ class Service:
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        last_evs = cut(parser.finish())
+        if finish == "length" and isinstance(parser, OutputParser):
+            last_evs = cut(parser.finish(capped=True))      # a call the cap cut is dropped, not sent as text
+        else:
+            last_evs = cut(parser.finish())
         if stops is not None and stops.hit is not None and finish == "length":
             finish = "stop"
         if lp_channels is not None:
@@ -2463,7 +2499,7 @@ class Service:
             if not par:
                 got = False
                 try:
-                    while not got:
+                    while not got and not cancel.is_set():
                         got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
                         if got:
                             turn.callback(self.fifo.release)
@@ -2476,7 +2512,8 @@ class Service:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)
                     raise
-                if not got:
+                if not got or cancel.is_set():
+                    turn.close()                        # cancellation may win while the FIFO is acquired
                     with self.status_lock:
                         self.status["queued"] -= 1
                         self.waiting.pop(id(wait_key), None)

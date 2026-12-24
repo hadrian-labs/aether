@@ -180,7 +180,7 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk, bool has_stq = false, s
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * KV + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
                                         : 0;
-    const size_t ffn = 3 * T * g.n_ff * 4 + (has_stq ? 2 * (size_t) g.n_ff * H * 2 + 256 : 0);
+    const size_t ffn = 3 * T * g.n_ff * 4 + (has_stq ? stq_part_values(g.n_embd, g.n_ff) * 2 + 256 : 0);
     return keep + std::max({gdn, attn, ffn}) + T * 4 * 6 + 32 * 256;
 }
 
@@ -365,6 +365,26 @@ uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int 
     return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
 }
 
+std::vector<uint64_t> pooled_cells(const Model& m, bool mtp) {
+    const Geometry& g = m.g;
+    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    std::vector<uint64_t> per;
+    for (const int il : m.attn_layer) {
+        if (g.layer_swa(il, m.o.max_context)) continue;   // SWA ring buffers live in the fixed arena
+        if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+        else if (m.o.kv_quantized())
+            per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
+                                   kernels::kv_scale_bytes(kv_row, m.o.kv_fp4), kernels::kv_scale_bytes(kv_row, m.o.kv_fp4)});
+        else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+    }
+    if (mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+    return per;
+}
+
+uint64_t split_chunk_bytes(const Geometry& g, const BlockDrafter& bd, bool stq) {
+    return chunk_bytes(g, kChunk, stq, bd.present ? (size_t) bd.n_kv * bd.head_dim : 0) - chunk_bytes(g, kMinChunk);
+}
+
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
     return (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * g.attn_layers() * cell_bytes(g, kv);
 }
@@ -394,7 +414,7 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
 }
 
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights, int n_cards) {
+                            uint64_t main_weights, int n_cards, bool stq) {
     model::SplitSpec s;
     const bool mtp = o.drafter == Drafter::Mtp;
     // with the KV pool one conversation of the whole context counts: the slots beside it are made as the pool allows
@@ -407,7 +427,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
     }
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
                                (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
-    const uint64_t scratch = shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+    const uint64_t scratch = shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) + split_chunk_bytes(g, bd, stq);
     const uint64_t later = scratch + 2ull * kChunk * g.n_embd * 2;   // a later card: its scratch and the landing residuals
     s.fixed.assign((size_t) std::max(n_cards, 2), later);
     s.fixed[0] = main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd);
@@ -653,32 +673,55 @@ bool Model::ready_products(std::string& err) {
     return true;
 }
 
+namespace {
+// the bytes a position takes in the KV pool's shared range: each cache's cells padded as core::PooledKv::add_cells lays them
+uint64_t pooled_cell_bytes(const std::vector<uint64_t>& per_cell) {
+    uint64_t b = 0;
+    for (const uint64_t c : per_cell) b += (c + 15) & ~(uint64_t) 15;
+    return b;
+}
+size_t drafter_kv(const Model& m) {
+    return m.o.drafter == Drafter::Block ? (size_t) m.w.dflash.n_kv * m.w.dflash.head_dim : 0;
+}
+// with the KV pool: one position's cells across the session's caches, and one conversation of the whole context
+uint64_t pool_position_bytes(const Model& m) {
+    return pooled_cell_bytes(pooled_cells(m, m.o.drafter == Drafter::Mtp));
+}
+uint64_t conversation_bytes(const Model& m) {
+    return m.o.kv_pool ? m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context : 0;
+}
+// the slots a start runs: with the KV pool the ones made, as the memory allowed
+int run_slots(const Model& m) { return m.o.kv_pool && m.sessions_made > 0 ? m.sessions_made : m.o.sessions; }
+// a spare for what the engine allocates later: the image encoder's per-request buffers, or the windows' graphs (several
+// slots: a batch window's too)
+uint64_t graph_spare(const Model& m, int slots) {
+    return m.o.vision ? (3ull << 29) : (slots <= 1 ? (uint64_t) kChunkHeadroom : (1ull << 30));
+}
+// the rows a prompt chunk gets with `free_b` bytes free and `slots` slots: the full chunk, or on one card a smaller one,
+// halved while its workspaces leave less than the reserve, the spare and one conversation
+int chunk_rows(const Model& m, uint64_t free_b, uint64_t reserve, int slots) {
+    if (m.split || m.prompt_split || m.later_card) return kChunk;   // the cards of a split pass whole chunks on
+    const uint64_t want_free = reserve + graph_spare(m, slots) + conversation_bytes(m);
+    int rows = kChunk;
+    while (rows > kMinChunk && free_b < chunk_bytes(m.g, (size_t) rows, m.has_stq, drafter_kv(m)) + want_free) rows /= 2;
+    return rows;
+}
+}  // namespace
+
 bool Model::ensure_chunk(std::string& err, uint64_t reserve) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
     // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
-    // than reserve + graph_spare + kv_need (measured BEFORE cudaMalloc so WDDM lazy page commit cannot fool the check).
-    const size_t bd_kv = o.drafter == Drafter::Block ? (size_t) w.dflash.n_kv * w.dflash.head_dim : 0;
-    uint64_t kv_need = 0;
-    if (o.kv_pool) {
-        int n_global = 0;
-        for (int il : attn_layer)
-            if (!g.layer_swa(il, o.max_context)) ++n_global;
-        const uint64_t pos_b = (uint64_t) n_global * cell_bytes(g, o.kv_format()) + (o.drafter == Drafter::Mtp ? cell_bytes(g, 0) : 0);
-        kv_need = last_fixed + pos_b * (uint64_t) o.max_context;
-    }
-    const uint64_t graph_spare = o.vision ? (3ull << 29) : (o.sessions <= 1 ? (256ull << 20) : (1ull << 30));
-    const uint64_t want_free = reserve + std::max<uint64_t>(kChunkHeadroom, graph_spare) + kv_need;
+    // than chunk_rows wants (measured BEFORE cudaMalloc so WDDM lazy page commit cannot fool the check).
+    const size_t bd_kv = drafter_kv(*this);
+    const uint64_t want_free = reserve + graph_spare(*this, run_slots(*this)) + conversation_bytes(*this);
     size_t free_before = 0, total_b = 0;
     const bool have_mem = aether::core::gpu_mem_info(&free_before, &total_b) == cudaSuccess;
-    int rows = kChunk;
+    const bool whole = split || prompt_split || later_card;
+    int rows = have_mem ? chunk_rows(*this, free_before, reserve, run_slots(*this)) : kChunk;
     for (;;) {
         const size_t need = chunk_bytes(gg, (size_t) rows, has_stq, bd_kv);
-        const bool fixed = split || prompt_split || rows <= kMinChunk;
-        if (!fixed && have_mem && free_before < need + want_free) {
-            rows /= 2;
-            continue;
-        }
+        const bool fixed = whole || rows <= kMinChunk;
         const bool fits = pre_arena.reserve(need);
         size_t free_b = 0;
         if (fits && (fixed || (aether::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= want_free))) break;
@@ -740,7 +783,7 @@ bool Model::ensure_chunk(std::string& err, uint64_t reserve) {
     b.g = pre_arena.take<float>(T * gg.n_ff);
     b.u = pre_arena.take<float>(T * gg.n_ff);
     b.h = pre_arena.take<float>(T * gg.n_ff);
-    if (has_stq) b.stq_dq = pre_arena.take<uint16_t>(2 * (size_t) gg.n_ff * H);
+    if (has_stq) b.stq_dq = pre_arena.take<uint16_t>(stq_part_values(gg.n_embd, gg.n_ff));
     if (!b.h || !b.x || (has_stq && !b.stq_dq)) {
         err = o.arch + ": the prompt workspaces do not fit their arena";
         return false;
@@ -794,21 +837,13 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
 }  // namespace
 
 namespace {
-// with the KV pool: one position's cells across the session's caches, and the device memory the pool may take now (what is
-// left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
-// batch windows' graphs, the image encoder's per-request buffers)
-uint64_t pool_position_bytes(const Model& m) {
-    int n_global = 0;
-    for (int il : m.attn_layer)
-        if (!m.g.layer_swa(il, m.o.max_context)) ++n_global;
-    return (uint64_t) n_global * cell_bytes(m.g, m.o.kv_format()) + (m.o.drafter == Drafter::Mtp ? cell_bytes(m.g, 0) : 0);
-}
-uint64_t pool_room(const Model& m, uint64_t reserve) {
+// the device memory the KV pool may take now for a start of `slots` slots: what is left past the reserve, the spare, and the
+// prompt workspaces still to be placed (of the chunk that many slots get)
+uint64_t pool_room(const Model& m, uint64_t reserve, int slots) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const size_t bd_kv = m.o.drafter == Drafter::Block ? (size_t) m.w.dflash.n_kv * m.w.dflash.head_dim : 0;
-    const uint64_t graph_spare = m.o.vision ? (3ull << 29) : (m.o.sessions <= 1 ? (256ull << 20) : (1ull << 30));
-    const uint64_t spare = reserve + graph_spare + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.has_stq, bd_kv));
+    const uint64_t spare = reserve + graph_spare(m, slots) +
+                           (m.chunk_ready ? 0 : chunk_bytes(m.g, (size_t) chunk_rows(m, free_b, reserve, slots), m.has_stq, drafter_kv(m)));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -816,16 +851,16 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= m.last_fixed + pool_position_bytes(m) * (uint64_t) m.o.max_context;
+    return pool_room(m, reserve, m.sessions_made + 1) >= conversation_bytes(m);
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
     if (!m.ensure_chunk(err, reserve)) return false;   // the prompt workspaces before the pool takes what is left
-    const uint64_t budget = pool_room(m, reserve);
+    const uint64_t budget = pool_room(m, reserve, run_slots(m));
     const uint64_t pos_bytes = pool_position_bytes(m);
-    const uint64_t full = m.last_fixed + pos_bytes * (uint64_t) m.o.max_context;
+    const uint64_t full = conversation_bytes(m);
     if (budget < full) {
         err = m.o.arch + ": the KV pool's " + std::to_string(budget >> 20) + " MiB do not hold one conversation of the whole context (" +
               std::to_string(full >> 20) + " MiB); lower --max-context or --max-running";

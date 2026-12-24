@@ -286,6 +286,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         lw.dflash = {};
         model = make_model(g, lw, o, err);
         if (!model) return false;
+        model->later_card = true;
         model->home = main.home;   // products plan as the card that holds layer 0, not as this stage's parent
         model->w.dflash.window = bd.window;
         model->w.dflash.target_layers = bd.target_layers.empty() ? targets : bd.target_layers;

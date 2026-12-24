@@ -78,15 +78,18 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
                                 float swiglu_limit = 0.f);
 
 /// One expert blob's gate and up in the original basis as fp16, interleaved as the prompt path reads them: row 2r =
-/// gate row r, row 2r+1 = up row r, n_embd values each.
-void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);
-/// The blob's down matrix in the original basis as fp16: n_embd rows of n_ff.
-void exl3_dequant_down_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream);
+/// gate row r, row 2r+1 = up row r, n_embd values each.  `rows` > 0: only the rows [row0, row0 + rows) of gate and of up
+/// (both multiples of 128, the decoder's tile), dst row 0 = gate row row0; their values are the whole matrix's.
+void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream, int64_t row0 = 0,
+                         int64_t rows = 0);
+/// The blob's down matrix in the original basis as fp16: n_embd rows of n_ff, or its rows [row0, row0 + rows) as above.
+void exl3_dequant_down_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream, int64_t row0 = 0,
+                           int64_t rows = 0);
 /// The same for up to kDqBatch experts in one launch, each expert's result in its own dst: a single expert's 200
 /// gate/up tiles leave the machine mostly idle, four experts' 800 fill it.
 void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
-                               void* stream);
+                               void* stream, int64_t row0 = 0, int64_t rows = 0);
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
-                                 void* stream);
+                                 void* stream, int64_t row0 = 0, int64_t rows = 0);
 
 }  // namespace aether::kernels

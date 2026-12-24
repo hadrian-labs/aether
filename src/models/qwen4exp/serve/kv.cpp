@@ -4,6 +4,7 @@
 #include "aether/models/qwen4exp/shared_names.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
+#include "regrow_refill.hpp"
 
 #include <optional>
 #include <thread>
@@ -327,7 +328,10 @@ bool Engine::cache_regrow(std::string& e) { return cache_regrow_side(kv_side(0),
 
 bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     aether::core::ExpertCache& xc = *sd.cache;
-    if (!xc.segmented() || xc.mapped_bytes() >= xc.full_bytes()) return true;
+    if (!xc.segmented()) return true;
+    // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
+    const bool owed = regrow_refill_due(*sd.evicted, xc.slots());
+    if (xc.mapped_bytes() >= xc.full_bytes() && !owed) return true;
     std::optional<aether::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     // Wait briefly if session_kv_map just ran on a paged driver so free-VRAM telemetry includes those new KV mappings.
@@ -336,11 +340,13 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     const int64_t cushion = aether::platform::gpu_memory_pages() ? (64LL << 20) : 0;   // absorb paged-driver jitter without thrashing
-    const int64_t room = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
-    if (room <= 0) return true;
+    const int64_t room = xc.mapped_bytes() >= xc.full_bytes() ? 0 :
+        read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom() + cushion);
+    if (room <= 0 && !owed) return true;
     if (!pipe_land(e)) return false;
+    const int64_t before = xc.slots();
     std::string gerr;
-    if (!xc.grow(xc.mapped_bytes() + room, gerr) && repro_budget(sd.idx)) {
+    if (room > 0 && !xc.grow(xc.mapped_bytes() + room, gerr) && repro_budget(sd.idx)) {
         static std::atomic<bool> noted{false};
         if (!noted.exchange(true, std::memory_order_relaxed))
             aether::log::warn("aether serve", "reproducible elastic KV: expert-cache regrow limited by driver: %s", gerr.c_str());
@@ -354,41 +360,43 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         const int64_t cap = xc.bytes_of((int64_t) sl + 1) - xc.bytes_of((int64_t) sl);
         return (int64_t) lay.blob_size(l, ex) <= cap;
     };
-    auto usable = [&](int64_t j) {
-        const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex));
-    };
     // what a slot of the main card gains from an expert: its routing, less where a peer already serves it
     auto gain = [&](int64_t j) {
         const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
         return peer.valid() && peer.has(j / g.n_expert, j % g.n_expert) ? u * kPeerHeldWeight : u;
     };
-    std::vector<std::pair<int32_t, int32_t>> keep_out;
-    std::string ferr;
-    for (const auto& [i, slot] : *sd.evicted) {
-        if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
+    auto choose = [&](int32_t i, int32_t slot, const std::vector<char>& queued) -> int64_t {
+        // no GPU holds it, no refill of this pass takes it already, and RAM has it
+        auto usable = [&](int64_t j) {
+            const int64_t l = j / g.n_expert, ex = j % g.n_expert;
+            return host_res[(size_t) j] < 0 && !queued[(size_t) j] && (!src.complement_ready() || src.has_resident(l, ex));
+        };
         const int64_t layer = i / g.n_expert;
-        int64_t pick = (usable(i) && fits_slot(slot, layer, i % g.n_expert)) ? i : -1;
-        if (pick < 0) {
-            float best = -1.0f;
-            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                const int64_t j = layer * g.n_expert + ex;
-                if (!usable(j) || !fits_slot(slot, layer, ex)) continue;
-                const float u = gain(j);
-                if (u > best) { best = u; pick = j; }
-            }
+        if (usable(i) && fits_slot(slot, layer, i % g.n_expert)) return i;
+        int64_t pick = kRefillDrop;
+        float best = -1.0f;
+        for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+            const int64_t j = layer * g.n_expert + ex;
+            if (!usable(j) || !fits_slot(slot, layer, ex)) continue;
+            const float u = gain(j);
+            if (u > best) { best = u; pick = j; }
         }
-        if (pick < 0) continue;
-        const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-        if (b == nullptr || !xc.fill_slot_queued(slot, b, ferr,
-                (int64_t) lay.blob_size(layer, pick % g.n_expert))) {
-            e = "elastic KV: refilling the cache failed: " + ferr;
-            return false;
-        }
-        host_res[(size_t) pick] = slot;
-    }
-    sd.evicted->swap(keep_out);
-    if (!xc.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
+        return pick;
+    };
+    auto queue = [&](int64_t pick, int32_t slot, std::string& ferr) {
+        const int64_t layer = pick / g.n_expert, ex = pick % g.n_expert;
+        const uint8_t* b = srcp->blob(layer, ex);
+        if (b == nullptr) { ferr = "an expert has no host copy"; return false; }
+        return xc.fill_slot_queued(slot, b, ferr, (int64_t) lay.blob_size(layer, ex));
+    };
+    auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr); };
+    std::vector<RegrowFill> refilled;
+    // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
+    // grown by then, `owed` above) refills the same slots
+    if (!regrow_refill(*sd.evicted, host_res, live, choose, queue, sync, refilled, e)) return false;
+    if (live == before && refilled.empty()) return true;   // nothing mapped, nothing refilled: no table moved
+    // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
+    for (const RegrowFill& f : refilled) xc.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);
     {   // res_upload() and relend() work on CUDA0
         const aether::core::OnDevice on0(home_dev());
         res_upload();
@@ -706,8 +714,9 @@ bool Engine::kv_fit_side(const KvSide& sd, aether::core::SessionState& s, int64_
         if (cand >= 0 && keep > cand && xc.slots_after_shrink(cand) >= floor) keep = cand;
         if (keep >= cache_before) return fail_room();
         if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), "elastic KV", e)) return false;
-        if (!xc.shrink(keep, e)) return false;
-        if (xc.mapped_bytes() >= cache_before) return fail_room();
+        // a refused shrink may have released part of the tail: the experts it took are evicted before the error returns
+        const bool shrunk = xc.shrink(keep, e);
+        if (shrunk && xc.mapped_bytes() >= cache_before) return fail_room();
         const int64_t live = xc.slots();
         std::vector<int32_t> off;
         for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
@@ -721,6 +730,7 @@ bool Engine::kv_fit_side(const KvSide& sd, aether::core::SessionState& s, int64_
             res_upload();
             relend();
         }
+        if (!shrunk) return false;
         // the experts the cells took from CUDA0's cache stay on the peer: the copies already there cost nothing, the rest
         // swap in for less-routed ones
         if (sd.idx == 0 && !peer_take(off, e)) return false;
@@ -832,7 +842,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     }
     // the routed experts live on CUDA0 only: a stage's side has none to move
     if (sd.idx == 0 && kv_keep_routed && !move_routed_below(xc.slots_after_shrink(keep), what, e)) return false;
-    if (!xc.shrink(keep, e)) return false;
+    const bool shrunk = xc.shrink(keep, e);   // as in kv_fit_side: what a refused shrink took is evicted too
     const int64_t live = xc.slots();
     std::vector<int32_t> off;
     for (size_t i = (size_t) (sd.lb * g.n_expert), hi = std::min<size_t>((size_t) (sd.le * g.n_expert), host_res.size()); i < hi; ++i)
@@ -846,6 +856,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         res_upload();
         relend();
     }
+    if (!shrunk) return false;
     if (sd.idx == 0 && !peer_take(off, e)) return false;
     aether::log::info("aether serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
                       (double) add / 1048576.0, (long long) before, (long long) xc.slots(),

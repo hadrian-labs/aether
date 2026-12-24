@@ -331,8 +331,11 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         if (!ok || !rt_.mtp_on) break;
         std::vector<int32_t> nxt((size_t) rl.n);
         for (int64_t t = 0; t < rl.n; ++t) nxt[(size_t) t] = (int32_t) ids[(size_t) (rl.cell0 + t + 1)];
-        const bool batched = rt_.sp.draft_kv(rt_.mtp, rl.rows, nxt.data(), rl.n, rl.cell0, e);
-        ok = e.empty() && (batched || rt_.mtp.prefill(rl.rows, nxt.data(), rl.n, rl.cell0, e));
+        // into the store the slot decodes from, as the kept chunk's rows go (PromptRead::on_chunk)
+        const int owner = rt_.mtp_store_for_slot(slot_);
+        const int64_t first_needed = rt_.mtp.prompt_first_needed(this->last + 1);
+        const bool batched = rt_.sp.draft_kv(rt_.mtp, owner, first_needed, rl.rows, nxt.data(), rl.n, rl.cell0, e);
+        ok = e.empty() && (batched || rt_.mtp.prefill_store(owner, rl.rows, nxt.data(), rl.n, rl.cell0, e, first_needed));
     }
     relays.clear();
     const double ms_draft = std::chrono::duration<double, std::milli>(Clock::now() - td).count();

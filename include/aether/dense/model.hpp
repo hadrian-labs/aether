@@ -250,6 +250,9 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing
 /// residuals. The rooms are the caller's.
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights, int n_cards = 2);
+                            uint64_t main_weights, int n_cards = 2, bool stq = false);
+/// Device bytes a split card's prompt workspaces take past what shared_bytes counts: every card of a split reads whole
+/// chunks, shared_bytes the smallest. `stq`: the pack has STQ-PAIR1 layers.
+uint64_t split_chunk_bytes(const Geometry& g, const BlockDrafter& bd, bool stq);
 
 }  // namespace aether::dense

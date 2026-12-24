@@ -1564,24 +1564,33 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
 }
 
 bool PeerExperts::sleep(std::string& err) {
-    if (!asleep_.empty()) return true;
+    if (!asleep_.empty()) {   // asleep already; a wake that failed may have mapped segments again: they go back too
+        On on(device_);
+        return cache_.shrink(0, err);
+    }
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to come back from"; return false; }
     if (!cache_.segmented()) { err = "peer experts: the tier is one allocation"; return false; }
     apply_pending(true);
     if (!lend(0, asleep_, err)) return false;
     On on(device_);
     if (cache_.shrink(0, err)) return true;
-    std::string e2;   // the slots kept their bytes: they are the tier again
-    give_back_wait(asleep_, e2);
+    // a refused release may have unmapped the tail's segments before it: the memory mapped again holds nothing, so every
+    // expert is copied back. A failure here leaves the tier asleep (nothing resident) until the next wake.
+    std::string e2;
+    if (!cache_.grow(std::numeric_limits<int64_t>::max(), e2) || !give_back(asleep_, e2) || !give_back_wait(asleep_, e2)) {
+        (void) cudaStreamSynchronize(refill_);   // copies already queued still read the RAM the caller unregisters next
+        (void) cudaGetLastError();
+        err += "; the tier stays asleep: " + e2;
+    }
     return false;
 }
 
 bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_t)> ready) {
-    if (asleep_.empty()) return true;
     {
         On on(device_);
         if (!cache_.grow(std::numeric_limits<int64_t>::max(), err)) return false;   // every segment, the last one too
     }
+    if (asleep_.empty()) return true;   // a sleep that lent nothing left the cache shrunk; the grow above put its size back
     if (!ready) return give_back(asleep_, err);
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };
