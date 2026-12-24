@@ -66,6 +66,18 @@ On machines with **48-64 GB+ RAM**, add `--ple-io ram` to lock the per-layer N-g
   --vision dynamic --host 127.0.0.1 --port 8090
 ```
 
+### Muse-Glimmer-1.5-30B (Dense, Single 16 GB GPU, `v1.0.4+`)
+
+```bash
+./bin/aether serve Muse-Glimmer-1.5-30B.aether \
+  --alias Muse-Glimmer-1.5-30B \
+  --gpu 0 \
+  --kv int8 \
+  --max-context 65536 \
+  --max-running 1 \
+  --host 127.0.0.1 --port 8090
+```
+
 ### DeepSeek-V4.1-Flash-1214 (Multi-GPU Peer + NVMe Engram, 96 GB+ RAM)
 
 ```bash

@@ -39,7 +39,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES=120 \
-            -DAETHER_MODELS="qwen4exp;inkling2;deepseek41" \
+            -DAETHER_MODELS="qwen4exp;inkling2;deepseek41;museglimmer" \
             -DBUILD_TESTING=OFF
           cmake --build build --target aether -j
 
@@ -186,13 +186,17 @@ jobs:
           body: |
             ## Hadrian Aether `${{ github.ref_name }}` (Blackwell `sm_120`)
 
-            Prebuilt binaries compiled with **CUDA 13.3** (`qwen4exp;inkling2;deepseek41`, `sm_120`).
+            Prebuilt binaries compiled with **CUDA 13.3** (`qwen4exp;inkling2;deepseek41;museglimmer`, `sm_120`).
 
             ### Highlights
-            - **Lossless DeepSeek-V4.1 `STQ` Prefill/Decode Speedups & Multi-Mode Tiering:** Hybrid compact+dynamic warm-RAM packing, peer-in-place `STQ` prefill with concurrent CPU AVX-512 small-expert offload (`5.1x–10.2x` faster prefill / TTFT), device-resident `v8` descriptors, automatic asymmetric PCIe link peer-fetch guard (`+10%` decode throughput), and a Windows WDDM multi-GPU peer deadlock fix (`0` aborts across long-CoT runs).
-            - **Zero-CLI Model Library & Pre-Load VRAM Fit Estimator:** Run `aether serve --open` (or `aether serve ./my-models`) with no `--model` flag to scan `.aether` packs in milliseconds, check live 1-GPU / Peer / Split / Tensor / Pool VRAM fit, tweak context/KV/drafter/vision/Engram settings, copy the exact CLI command, and load or swap models straight from the Web Console (now displaying clear `--api-key` guidance for remote LAN browsers).
-            - **Upgraded Chat Studio & External Tool Setup:** Vision image paste & drag-and-drop, code/text file drop chips, code-block Copy buttons, Copy MD / Regenerate / non-destructive Edit & Resend, persistent local chat history drawer, Markdown export, compact Tune presets + System Prompt popover, VRAM Sleep/Wake controls, and a Connect popover with ready-to-paste Claude Code (PowerShell/Bash), Cursor/Cline, Python, and `curl` snippets.
-            - **Blackwell `sm_120` Engine (`qwen4exp`, `inkling2`, `deepseek41`):** Warp-parallel `split_tile_plan` (`2.8 us` in CUDA Graph), register-fused Block-16 Hadamard inside both `gate_up_tma` and `down_tma` (`0` register spill, `90.5%` GDDR7 peak), full mixed-`v8` PDL chaining (`85.5%` peak in CUDA Graph + PDL), and standalone `aether-kernel-bench` (`docs/kernel-benchmarks.md`).
+            - **Muse-Glimmer-1.5-30B (`museglimmer`, new):** Dense model support on one 16 GB card from an `STQ` pack, with its `dflash2` drafter, thinking and tool calls; text only for now. On one RTX 5060 Ti (`INT8` KV, 70,000 context, one request): about 1,900 tok/s reading prompts of 6,700 and 13,300 tokens, and 43-128 tok/s writing, depending on the text. The model pack follows separately.
+            - **Qwen4 reads long prompts at 8 bits by default:** On packs with `NVFP4` experts, answers after long prompts drifted about 14% less from the full-precision model in our test of 7 long conversations, and prompts took about 3-7% longer. `--prefill-act-bits 4` gives the earlier behaviour.
+            - **Two GPUs:** The second card now gets its `INT8` KV scales, failed sleeps and wakes no longer leave a card half loaded, and the Models page has a GPU picker.
+            - **Reliability:** More than 30 fixes taken over from Basalt, for requests that hung, drafts mixed up between simultaneous requests, prompt memory handed back too early, and tool calls that were cut short, refused or mistyped.
+
+            **Known issue:** in one of 8 overload runs (five 40,000-token chats at once on one 16 GB card), Inkling-2-Mini stopped making progress and the watchdog ended the engine. The cause is not known yet.
+
+            **Upgrading:** replace `bin` and `serve` together. This program does not work with the `serve` folder of an earlier release.
 
             ### Quick Start (Prebuilt Archive)
             1. Extract the archive and keep `bin/aether` (or `bin\aether.exe`) inside the extracted folder.

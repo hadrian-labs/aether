@@ -6,13 +6,13 @@
 
 [![Build & Release (CUDA 13.3)](https://github.com/hadrian-labs/aether/actions/workflows/release.yml/badge.svg)](https://github.com/hadrian-labs/aether/actions/workflows/release.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A Blackwell-native (`sm_120` / `sm_121`) local inference engine for large Mixture-of-Experts models on consumer NVIDIA GPUs, maintained by [Hadrian Labs](https://github.com/hadrian-labs).
+A Blackwell-native (`sm_120` / `sm_121`) local inference engine for large Mixture-of-Experts models, and dense ones that fit the GPU, on consumer NVIDIA GPUs, maintained by [Hadrian Labs](https://github.com/hadrian-labs).
 
 Aether pairs native Blackwell tensor-core execution with mixed-precision per-expert MoE kernels, fused register-level Block-16 Hadamard transforms, optional per-head Q/K channel scaling, multi-GPU peer offloading with elastic KV growth, and a built-in Web Console plus OpenAI/Anthropic-compatible API server via `aether serve`.
 
 > **Blackwell-only (`sm_120` / `sm_121`):** Aether targets NVIDIA RTX 50-series and RTX PRO Blackwell GPUs (older architectures such as RTX 40-series are rejected at configure time). For universal `llama.cpp` / Ollama / LM Studio inference on any GPU, see [`Hadrian-Qwen4-35B-A3B-Compact-IQ4` (GGUF)](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Hadrian-Compact-IQ4-GGUF).
 >
-> **Upstream Lineage:** Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3`.
+> **Upstream Lineage:** Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3` as a whole. `v1.0.4` takes over single changes made there since: a set of fixes and the dense `STQ` kernels (see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
 
 ---
 
@@ -24,6 +24,7 @@ Aether pairs native Blackwell tensor-core execution with mixed-precision per-exp
 - **Balanced 2-GPU Peer Striping & Elastic KV:** Slot-exact per-layer MoE striping, two-GPU `int8` bit-plane vocabulary screening for equal- or lower-bandwidth peer cards, and verified mixed-`v8` elastic KV growth out to `128K+` context.
 - **CUDA 13.2 `IQ{1..3}_S` Safety Fix:** Explicit shift-and-mask byte extraction (`packed_byte`) avoids the CUDA 13.2 `cicc` miscompilation bug on `IQ{1..3}_S` kernels for users compiling on CUDA 13.2.
 - **DeepSeek-V4.1 `STQ` Peer-in-Place Prefill & Hybrid Warm-RAM Tiering:** Compact variable-size warm-RAM packing alongside dynamic LRU slots, peer-in-place `STQ` prefill with concurrent CPU AVX-512 small-expert offload, device-resident `v8` descriptors, automatic asymmetric PCIe link guards, and WDDM-safe multi-GPU peer synchronization.
+- **Muse-Glimmer-1.5-30B (dense, new in `v1.0.4`):** The whole model runs on one 16 GB card from an `STQ` pack, with its `dflash2` drafter, thinking and tool calls. Text only for now.
 - **Self-Contained Serving & Web Console:** Single OpenAI & Anthropic API server (`aether serve`) with zero-CLI local `.aether` folder discovery, live pre-load VRAM fit estimation, guided load settings, Chat Studio (vision/code drop, saved history, Markdown export, sampling presets), one-click Claude Code / Cursor / Python connect snippets, and real-time VRAM/slot/TPS telemetry.
 
 ---
@@ -35,6 +36,8 @@ Aether pairs native Blackwell tensor-core execution with mixed-precision per-exp
 </p>
 
 Measured on **Qwen4-35B-A3B** ([`Qwen4-35B-A3B.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether), `32.81 GiB` incl. embedded BF16 vision; measured on bit-identical text/expert weights prior to appending the vision tower) via [`hadrian-labs/evals`](https://github.com/hadrian-labs/evals) (`eval.py speed` + `eval.py run`, `temperature=0`, `seed=42`, `thinking=off`, `INT8` KV, `dflash2` speculative drafter, `--ple-io ram`, verified `0%` cached cold prefill):
+
+> **Changed since these runs:** from `v1.0.4`, Qwen4 packs with `NVFP4` experts read long prompts with 8-bit activations by default. Answers stay closer to the full-precision model and prompts take about 3-7% longer. The prefill speeds below were measured at 4 bits: `--prefill-act-bits 4`.
 
 ### Standardized Decode & Cold-Prefill Scaling (RTX 5060 Ti 16 GB)
 
@@ -64,7 +67,7 @@ Measured on **Qwen4-35B-A3B** ([`Qwen4-35B-A3B.aether`](https://huggingface.co/H
 
 ## Prebuilt Releases (Recommended)
 
-Prebuilt **Windows x64** and **Linux x86_64** archives compiled with **CUDA 13.3** (`qwen4exp;inkling2;deepseek41`, `sm_120`) are published on the [Releases page](https://github.com/hadrian-labs/aether/releases) with `SHA256SUMS.txt`.
+Prebuilt **Windows x64** and **Linux x86_64** archives compiled with **CUDA 13.3** (`qwen4exp;inkling2;deepseek41;museglimmer`, `sm_120`) are published on the [Releases page](https://github.com/hadrian-labs/aether/releases) with `SHA256SUMS.txt`.
 
 1. Extract the release archive and keep `bin/aether` (or `bin\aether.exe`) inside the extracted folder.
 2. Create a local Python 3.12+ virtual environment inside that folder:
@@ -86,7 +89,7 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements.txt
 ```
 
-This builds `bin\aether.exe` (default models: `qwen4exp;inkling2;deepseek41`; override via `set AETHER_MODELS=...` before running `build.bat`). Ensure your CUDA `bin\x64` folder is on `PATH` when running `bin\aether.exe`.
+This builds `bin\aether.exe` (default models: `qwen4exp;inkling2;deepseek41;museglimmer`; override via `set AETHER_MODELS=...` before running `build.bat`). Ensure your CUDA `bin\x64` folder is on `PATH` when running `bin\aether.exe`.
 
 ### Linux
 
@@ -96,7 +99,7 @@ cd aether
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=120 \
-  -DAETHER_MODELS="qwen4exp;inkling2;deepseek41" \
+  -DAETHER_MODELS="qwen4exp;inkling2;deepseek41;museglimmer" \
   -DBUILD_TESTING=OFF
 cmake --build build --target aether -j
 python3 -m venv .venv
@@ -236,6 +239,22 @@ Start Aether with no `--model` flag (or point it at a folder of `.aether` packs)
 
 > **DeepSeek sizing tip:** Keep `--ple-io direct` (NVMe streaming) for the `97.28 GiB` Engram table unless you have `256 GB+` RAM, and adjust `--gpu` (e.g. `--gpu 0,1 --gpu-mode peer` or `--gpu 0`) to match your installed GPUs.
 
+#### Single 16 GB Blackwell GPU (`Muse-Glimmer-1.5-30B`, dense, `v1.0.4+`)
+
+The pack is not published yet; it will be listed above once it is.
+
+```bash
+./bin/aether serve Muse-Glimmer-1.5-30B.aether \
+  --alias Muse-Glimmer-1.5-30B \
+  --gpu 0 \
+  --kv int8 \
+  --max-context 65536 \
+  --max-running 1 \
+  --host 127.0.0.1 --port 8090
+```
+
+> **Muse sizing tip:** A card that also drives your display has less room, so lower `--max-context` if the server says it does not fit.
+
 ### 3. Smoke Test
 
 ```bash
@@ -260,6 +279,6 @@ Once running, Aether exposes:
 
 ## License & Attributions
 
-Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3`.
+Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3` as a whole. `v1.0.4` takes over single changes made there since: a set of fixes and the dense `STQ` kernels (see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
 
 Aether is open-source under the **MIT License**. Portions of the core runtime incorporate MIT-licensed upstream and third-party components (**MIT**, **Apache License 2.0**, and **SIL Open Font License 1.1**); full copyright notices and attributions are preserved in [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
