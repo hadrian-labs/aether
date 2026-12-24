@@ -1,6 +1,8 @@
 Aether is a fork of Basalt (https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors,
 taken from its main branch shortly after v0.7.3. Version numbers are Aether's own: v1.0.x is not
-newer than Basalt v0.10.0, and does not include Basalt's releases after v0.7.3.
+newer than Basalt v0.10.0, and does not include Basalt's releases after v0.7.3, apart from single changes
+taken from it since: the dense STQ-Trellis kernels (src/kernels/cuda/stq_*, include/aether/kernels/stq_dense.hpp)
+are Basalt's src/models/museglimmer/kernels/stq_* (#3637 by florian862-art), at its commit 3c5d0605, with the prompt tiles of its open pull request #4002 (by dmilewski and giveen).
 Aether includes or is derived from the following projects.
 
 ================================================================================

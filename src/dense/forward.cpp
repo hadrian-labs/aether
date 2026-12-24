@@ -1,6 +1,8 @@
 // src/dense/forward.cpp - the layer loop of a decode window and of a prompt chunk, and the drafter's passes.
 #include "internal.hpp"
 
+#include "aether/kernels/cpu/exl3_cpu.hpp"
+#include "aether/kernels/exl3_kernels.hpp"
 #include "aether/kernels/gdn_prompt.hpp"
 #include "aether/kernels/gqa_attn.hpp"
 #include "aether/kernels/iq_kernels.hpp"
@@ -38,11 +40,16 @@ bool cuda_ok(const char* what, std::string& err) {
     return false;
 }
 
-// a refused product leaves the rows of the part before in place: it ends the engine, as a kernel's refused launch does
-void gemm_ok(cublasStatus_t s, const char* what) {
-    if (s == CUBLAS_STATUS_SUCCESS) return;
-    aether::log::error("aether dense", "the prompt's %s product failed: %s", what, cublasGetStatusString(s));
-    std::exit(1);
+/// An STQ layer's matrices in its blob: gate, up and down's trellises, then the input and output vectors of each.
+struct StqMlp { kernels::stq::StqDenseMat gate, up, down; };
+StqMlp stq_mlp(const Layer& L, int64_t n_embd, int64_t n_ff) {
+    const kernels::NativeExpertLayout lay = kernels::exl3_expert_layout(L.stq_gu_type, L.stq_d_type, n_embd, n_ff);
+    const uint16_t* v = reinterpret_cast<const uint16_t*>(L.stq_blob + lay.bytes - kernels::cpu::exl3_vec_bytes(n_embd, n_ff));
+    const int gu = kernels::cpu::stq_pair_n(L.stq_gu_type), d = kernels::cpu::stq_pair_n(L.stq_d_type);
+    const int64_t s = n_embd + n_ff;
+    return {{L.stq_blob, v, v + n_embd, n_ff, n_embd, gu},
+            {L.stq_blob + lay.up_off, v + s, v + s + n_embd, n_ff, n_embd, gu},
+            {L.stq_blob + lay.down_off, v + 2 * s, v + 2 * s + n_ff, n_embd, n_ff, d}};
 }
 
 namespace wg = kernels::wgemm;
@@ -430,8 +437,10 @@ void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s, int il = -1) {
     const int H = g.n_embd;
     if (L.stq_blob != nullptr && il >= 0) {
         kernels::rms_norm_rows(b.x, L.ffn_norm, b.xn, T, H, g.eps, s);
-        kernels::exl3_expert_grouped_v8_dev(H, g.n_ff, m.stq_descs + il, m.stq_zeros, m.stq_ptrs + il, b.bounds, m.stq_one,
-                                            b.iota, b.iota, 1, T, b.xn, m.stq_dec_scratch, b.tmp, s, 1);
+        const StqMlp w = stq_mlp(L, H, g.n_ff);
+        for (int t = 0; t < T; t += kStqRows)
+            kernels::stq::stq_dense_mlp(w.gate, w.up, w.down, b.xn + (size_t) t * H, false, b.tmp + (size_t) t * H, H,
+                                        std::min(kStqRows, T - t), m.stq_dec, s);
         if (L.post_ffn_norm != nullptr) kernels::rms_norm_add_bf16(b.x, b.tmp, L.post_ffn_norm, T, H, g.post_norm_eps, s);
         else kernels::add_scaled(b.x, b.tmp, nullptr, (int64_t) T * H, s);
         return;
@@ -723,27 +732,12 @@ void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     ChunkScratch& b = m.cs;
     const int H = g.n_embd;
     if (L.stq_blob != nullptr) {
-        const kernels::NativeExpertLayout lay = kernels::exl3_expert_layout(L.stq_gu_type, L.stq_d_type, H, g.n_ff);
+        // the weights unpacked to MXFP8 a strip of rows at a time, each multiplied before the next takes its place
         kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
-        uint16_t* x16 = reinterpret_cast<uint16_t*>(b.xq);
-        uint16_t* gu16 = reinterpret_cast<uint16_t*>(b.g);
-        uint16_t* h16 = reinterpret_cast<uint16_t*>(b.h);
-        kernels::to_f16(b.xn, x16, (int64_t) T * H, s);
-        cublasSetStream(m.cublas, s);
-        const float alpha = 1.0f, beta = 0.0f;
-        const int gu_part = (int) stq_gu_rows(g.n_ff), down_part = (int) stq_down_rows(H, g.n_ff);
-        for (int r = 0; r < g.n_ff; r += gu_part) {
-            const int n = std::min(gu_part, g.n_ff - r);
-            kernels::exl3_dequant_gu_f16(lay, L.stq_blob, b.stq_dq, s, r, n);
-            gemm_ok(cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * n, T, H, &alpha, b.stq_dq, CUDA_R_16F, H, x16, CUDA_R_16F, H,
-                         &beta, gu16 + 2 * r, CUDA_R_16F, 2 * g.n_ff, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "gate and up");
-        }
-        kernels::swiglu_interleaved_f16(gu16, h16, T, g.n_ff, s);
-        for (int r = 0; r < H; r += down_part) {
-            const int n = std::min(down_part, H - r);
-            kernels::exl3_dequant_down_f16(lay, L.stq_blob, b.stq_dq, s, r, n);
-            gemm_ok(cublasGemmEx(m.cublas, CUBLAS_OP_T, CUBLAS_OP_N, n, T, g.n_ff, &alpha, b.stq_dq, CUDA_R_16F, g.n_ff, h16, CUDA_R_16F,
-                         g.n_ff, &beta, b.tmp + r, CUDA_R_32F, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "down");
+        {
+            const kernels::PdlScope pdl(true, true);   // its first kernel follows the norm's
+            const StqMlp w = stq_mlp(L, H, g.n_ff);
+            kernels::stq::stq_prompt_mlp(w.gate, w.up, w.down, b.xn, false, b.tmp, H, T, b.stq, s);
         }
         if (L.post_ffn_norm != nullptr) kernels::rms_norm_add_bf16(residual(b), b.tmp, L.post_ffn_norm, T, H, g.post_norm_eps, s);
         else kernels::add_scaled(residual(b), b.tmp, nullptr, (int64_t) T * H, s);

@@ -168,7 +168,8 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
 }
 
-size_t chunk_bytes(const Geometry& g, size_t T = kChunk, bool has_stq = false, size_t bd_kv = 0) {
+// `stq`: some layers' FFN are STQ blobs; `plain`: some are gate/up/down matrices (or an MTP drafter reads the prompt)
+size_t chunk_bytes(const Geometry& g, size_t T = kChunk, bool stq = false, size_t bd_kv = 0, bool plain = true) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t KV = std::max<size_t>((size_t) g.n_kv * g.head_dim, bd_kv);
@@ -180,7 +181,8 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk, bool has_stq = false, s
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * KV + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
                                         : 0;
-    const size_t ffn = 3 * T * g.n_ff * 4 + (has_stq ? stq_part_values(g.n_embd, g.n_ff) * 2 + 256 : 0);
+    const size_t ffn = std::max(plain ? 3 * T * g.n_ff * 4 : 0,
+                                stq ? kernels::stq::stq_prompt_scratch_bytes((int) T, g.n_embd, g.n_ff) : 0);
     return keep + std::max({gdn, attn, ffn}) + T * 4 * 6 + 32 * 256;
 }
 
@@ -451,7 +453,6 @@ Model::~Model() {
     if (stage_free) cudaEventDestroy(stage_free);
     if (stage_ready) cudaEventDestroy(stage_ready);
     for (void* p : owned) cudaFree(p);
-    if (cublas) cublasDestroy(cublas);
     vision_detach();
     if (ws_done) cudaEventDestroy(ws_done);
     for (cudaEvent_t e : commit_ev)
@@ -703,7 +704,7 @@ int chunk_rows(const Model& m, uint64_t free_b, uint64_t reserve, int slots) {
     if (m.split || m.prompt_split || m.later_card) return kChunk;   // the cards of a split pass whole chunks on
     const uint64_t want_free = reserve + graph_spare(m, slots) + conversation_bytes(m);
     int rows = kChunk;
-    while (rows > kMinChunk && free_b < chunk_bytes(m.g, (size_t) rows, m.has_stq, drafter_kv(m)) + want_free) rows /= 2;
+    while (rows > kMinChunk && free_b < chunk_bytes(m.g, (size_t) rows, m.has_stq, drafter_kv(m), m.plain_ffn) + want_free) rows /= 2;
     return rows;
 }
 }  // namespace
@@ -720,7 +721,7 @@ bool Model::ensure_chunk(std::string& err, uint64_t reserve) {
     const bool whole = split || prompt_split || later_card;
     int rows = have_mem ? chunk_rows(*this, free_before, reserve, run_slots(*this)) : kChunk;
     for (;;) {
-        const size_t need = chunk_bytes(gg, (size_t) rows, has_stq, bd_kv);
+        const size_t need = chunk_bytes(gg, (size_t) rows, has_stq, bd_kv, plain_ffn);
         const bool fixed = whole || rows <= kMinChunk;
         const bool fits = pre_arena.reserve(need);
         size_t free_b = 0;
@@ -780,11 +781,17 @@ bool Model::ensure_chunk(std::string& err, uint64_t reserve) {
         b.attn_split = pre_arena.take<float>(kernels::gqa_prompt_split_floats((int64_t) T, gg.n_head, kAttnSplits));
         pre_arena.rewind(phase);
     }
-    b.g = pre_arena.take<float>(T * gg.n_ff);
-    b.u = pre_arena.take<float>(T * gg.n_ff);
-    b.h = pre_arena.take<float>(T * gg.n_ff);
-    if (has_stq) b.stq_dq = pre_arena.take<uint16_t>(stq_part_values(gg.n_embd, gg.n_ff));
-    if (!b.h || !b.x || (has_stq && !b.stq_dq)) {
+    if (has_stq) {
+        void* p = pre_arena.take_bytes(kernels::stq::stq_prompt_scratch_bytes(rows, gg.n_embd, gg.n_ff));
+        if (p) kernels::stq::stq_prompt_scratch_init(b.stq, p, rows, gg.n_embd, gg.n_ff);
+        pre_arena.rewind(phase);
+    }
+    if (plain_ffn) {
+        b.g = pre_arena.take<float>(T * gg.n_ff);
+        b.u = pre_arena.take<float>(T * gg.n_ff);
+        b.h = pre_arena.take<float>(T * gg.n_ff);
+    }
+    if (!b.x || !b.hmax || (plain_ffn && !b.h) || (has_stq && !b.stq.hi_in)) {
         err = o.arch + ": the prompt workspaces do not fit their arena";
         return false;
     }
@@ -843,7 +850,7 @@ uint64_t pool_room(const Model& m, uint64_t reserve, int slots) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
     const uint64_t spare = reserve + graph_spare(m, slots) +
-                           (m.chunk_ready ? 0 : chunk_bytes(m.g, (size_t) chunk_rows(m, free_b, reserve, slots), m.has_stq, drafter_kv(m)));
+                           (m.chunk_ready ? 0 : chunk_bytes(m.g, (size_t) chunk_rows(m, free_b, reserve, slots), m.has_stq, drafter_kv(m), m.plain_ffn));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -925,8 +932,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         } else {
             m->attn_index.push_back(-1);
         }
-        if (here && w.layers[(size_t) il].stq_blob != nullptr) m->has_stq = true;
+        if (here) (w.layers[(size_t) il].stq_blob != nullptr ? m->has_stq : m->plain_ffn) = true;
     }
+    if (o.drafter == Drafter::Mtp) m->plain_ffn = true;   // its history reads a chunk through these buffers
     if (o.vision) {   // the projector stays in page-locked RAM; each request's pictures take it to the card
         m->mmproj = std::make_unique<vision::Mmproj>();
         m->encoder = std::make_unique<vision::CudaEncoder>();
@@ -1078,34 +1086,16 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         m->kv8.vs = m->kv8.ks + cells / 64;
     }
     if (m->has_stq) {
-        const size_t sb = kernels::exl3_expert_scratch_bytes(m->rows, g.n_embd, g.n_ff);
-        std::vector<kernels::Exl3ExpertDesc> descs((size_t) g.n_layers);
-        std::vector<unsigned long long> ptrs((size_t) g.n_layers, 0);
-        for (int il = m->lb; il < m->le; ++il) {
-            const Layer& L = w.layers[(size_t) il];
-            if (!L.stq_blob) continue;
-            descs[(size_t) il] = kernels::exl3_expert_desc_pair1(L.stq_gu_type, L.stq_d_type, g.n_embd, g.n_ff);
-            ptrs[(size_t) il] = (unsigned long long) (uintptr_t) L.stq_blob;
-        }
-        const int32_t one = 1;
-        if (cudaMalloc(&m->stq_dec_scratch, sb) != cudaSuccess ||
-            cudaMalloc(&m->stq_descs, descs.size() * sizeof(kernels::Exl3ExpertDesc)) != cudaSuccess ||
-            cudaMalloc(&m->stq_ptrs, ptrs.size() * sizeof(unsigned long long)) != cudaSuccess ||
-            cudaMalloc(&m->stq_zeros, (size_t) m->rows * sizeof(int32_t)) != cudaSuccess ||
-            cudaMalloc(&m->stq_one, sizeof(int32_t)) != cudaSuccess ||
-            cudaMemcpy(m->stq_descs, descs.data(), descs.size() * sizeof(kernels::Exl3ExpertDesc), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(m->stq_ptrs, ptrs.data(), ptrs.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemset(m->stq_zeros, 0, (size_t) m->rows * sizeof(int32_t)) != cudaSuccess ||
-            cudaMemcpy(m->stq_one, &one, sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cublasCreate(&m->cublas) != CUBLAS_STATUS_SUCCESS) {
-            err = o.arch + ": initializing STQ dense FFN scratch failed";
+        const int rows = std::min(m->rows, kStqRows);
+        const int64_t in = std::max<int64_t>(2 * g.n_embd, g.n_ff), out = std::max<int64_t>(g.n_ff, g.n_embd);
+        void* p = nullptr;
+        if (cudaMalloc(&p, kernels::stq::stq_decode_scratch_bytes(rows, in, out)) != cudaSuccess) {
+            err = o.arch + ": out of device memory for the STQ products' workspace";
             return nullptr;
         }
-        m->owned.push_back(m->stq_dec_scratch);
-        m->owned.push_back(m->stq_descs);
-        m->owned.push_back(m->stq_ptrs);
-        m->owned.push_back(m->stq_zeros);
-        m->owned.push_back(m->stq_one);
+        m->owned.push_back(p);
+        kernels::stq::stq_decode_scratch_init(m->stq_dec, p, rows, in, out);
+        kernels::stq::stq_dense_prepare_device();   // before any graph is captured
     }
     if (!decode_drafter(*m, err) || !decode_planes(*m, err)) return nullptr;
     if (!m->ready_products(err) || cudaDeviceSynchronize() != cudaSuccess) {

@@ -1492,64 +1492,49 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     check("exl3_expert_grouped_v8_dev");
 }
 
-namespace {
-// the output rows [row0, row0 + rows) of a matrix of n_out (rows 0: all of them): whole 128-row tiles, stored one row's
-// bytes after another, so a range decodes from its own first tile
-int dequant_rows(int64_t row0, int64_t rows, int n_out) {
-    if (rows <= 0 && row0 == 0) return n_out;
-    if (row0 < 0 || rows <= 0 || row0 % kHad != 0 || rows % kHad != 0 || row0 + rows > n_out) {
-        aether::log::error("aether", "exl3 dequantizer: rows %lld + %lld of %d", (long long) row0, (long long) rows, n_out);
-        std::exit(1);
-    }
-    return (int) rows;
-}
-}  // namespace
-
-void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream, int64_t row0,
-                         int64_t rows) {
-    exl3_dequant_gu_f16_multi(L, &blob, &dst, 1, stream, row0, rows);
+void exl3_dequant_gu_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {
+    exl3_dequant_gu_f16_multi(L, &blob, &dst, 1, stream);
 }
 
 void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
-                               void* stream, int64_t row0, int64_t rows) {
+                               void* stream) {
     if (n <= 0) return;
     n = std::min(n, kDqBatch);
-    const int ne = (int) L.n_embd, nf = (int) L.n_ff, nr = dequant_rows(row0, rows, nf);
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     DqArgs a{};
     for (int i = 0; i < n; ++i) {
         const uint8_t* b = (const uint8_t*) blobs[i];
         const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
         for (int mat = 0; mat < 2; ++mat) {   // row 2 r = gate r, row 2 r + 1 = up r
             DqMat& M = a.m[2 * i + mat];
-            M.w = (const uint32_t*) (b + (mat ? L.up_off : 0) + (size_t) row0 * L.gu_row);
+            M.w = (const uint32_t*) (b + (mat ? L.up_off : 0));
             M.suh = vec + (mat ? ne + nf : 0);
-            M.svh = vec + ne + (mat ? ne + nf : 0) + row0;
+            M.svh = vec + ne + (mat ? ne + nf : 0);
             M.dst = dst[i];
-            M.n_in = ne; M.n_out = nr; M.row_mul = 2; M.row_add = mat;
+            M.n_in = ne; M.n_out = nf; M.row_mul = 2; M.row_add = mat;
         }
     }
     dequant_matrices(L.gu_type, a, 2 * n, (cudaStream_t) stream);
 }
 
-void exl3_dequant_down_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream, int64_t row0,
-                           int64_t rows) {
-    exl3_dequant_down_f16_multi(L, &blob, &dst, 1, stream, row0, rows);
+void exl3_dequant_down_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst, void* stream) {
+    exl3_dequant_down_f16_multi(L, &blob, &dst, 1, stream);
 }
 
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
-                                 void* stream, int64_t row0, int64_t rows) {
+                                 void* stream) {
     if (n <= 0) return;
     n = std::min(n, kDqBatch);
-    const int ne = (int) L.n_embd, nf = (int) L.n_ff, nr = dequant_rows(row0, rows, ne);
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     DqArgs a{};
     for (int i = 0; i < n; ++i) {
         const uint8_t* b = (const uint8_t*) blobs[i];
         const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf)) + 2 * (ne + nf);
         DqMat& M = a.m[i];
-        M.w = (const uint32_t*) (b + L.down_off + (size_t) row0 * L.d_row);
-        M.suh = vec; M.svh = vec + nf + row0;
+        M.w = (const uint32_t*) (b + L.down_off);
+        M.suh = vec; M.svh = vec + nf;
         M.dst = dst[i];
-        M.n_in = nf; M.n_out = nr; M.row_mul = 1; M.row_add = 0;
+        M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
 }

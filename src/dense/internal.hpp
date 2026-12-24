@@ -3,12 +3,11 @@
 
 #include "aether/core/pooled_kv.hpp"
 #include "aether/dense/model.hpp"
-#include "aether/kernels/exl3_kernels.hpp"
+#include "aether/kernels/stq_dense.hpp"
 #include "aether/kernels/window_gemm.hpp"
 #include "aether/model/batch_driver.hpp"
 #include "aether/prefill/moe_mmq.hpp"
 
-#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <functional>
@@ -32,17 +31,7 @@ constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks ar
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
-/// A prompt chunk unpacks an STQ layer's feed-forward matrices to FP16 in parts of their output rows, whole 128-row
-/// tiles, each multiplied before the next takes its place: a quarter of gate and up at a time, and as many of down's rows
-/// as the same buffer holds.
-constexpr int64_t kStqTile = 128, kStqParts = 4;
-constexpr int64_t stq_gu_rows(int64_t n_ff) { return (n_ff / kStqTile + kStqParts - 1) / kStqParts * kStqTile; }
-constexpr size_t stq_part_values(int64_t n_embd, int64_t n_ff) {
-    return (size_t) std::max(2 * stq_gu_rows(n_ff) * n_embd, kStqTile * n_ff);
-}
-constexpr int64_t stq_down_rows(int64_t n_embd, int64_t n_ff) {
-    return (int64_t) stq_part_values(n_embd, n_ff) / n_ff / kStqTile * kStqTile;
-}
+constexpr int kStqRows = 64;      // the rows one call of the STQ window products takes at most
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
@@ -154,7 +143,7 @@ struct ChunkScratch {
     void* a4 = nullptr;                           // the FP4 activations (fp4_dense), their token scales
     float* gs = nullptr;
     float* hmax = nullptr;                        // each row's largest |H| (the SwiGLU product's), for its FP4 rounding
-    uint16_t* stq_dq = nullptr;                   // STQ-PAIR1 prefill: one part of a matrix as FP16 (stq_part_values)
+    kernels::stq::StqPromptScratch stq;           // an STQ layer's FFN (its weights unpacked strip by strip in here)
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
 };
 
@@ -217,12 +206,8 @@ public:
     std::vector<int> attn_layer;                 // per local attention index ai: its global layer index il
     // optional STQ-PAIR1 dense FFN state (allocated only when any local layer has stq_blob != nullptr)
     bool has_stq = false;
-    void* stq_dec_scratch = nullptr;
-    kernels::Exl3ExpertDesc* stq_descs = nullptr;
-    unsigned long long* stq_ptrs = nullptr;
-    int32_t* stq_zeros = nullptr;
-    int32_t* stq_one = nullptr;
-    cublasHandle_t cublas = nullptr;
+    bool plain_ffn = false;                      // a prompt chunk reads some FFN from gate/up/down matrices
+    kernels::stq::StqDecodeScratch stq_dec;      // the decode windows' (kStqRows rows)
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
     // forward_batch keeps each card's here itself)
     model::BatchShared batch;

@@ -1004,8 +1004,11 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/ngram/ple_reader.cpp)
-# the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
-add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
+# the dense stack's decode-window experts and STQ-Trellis FFN on tensor cores (the E2M1 codes convert, and the block-scaled
+# FP8 products run, with sm_120a instructions)
+add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu
+                                src/kernels/cuda/stq_dense.cu src/kernels/cuda/stq_dense_ws.cu src/kernels/cuda/stq_prompt.cu
+                                src/kernels/cuda/stq_prompt_mxfp8.cu)
 set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${AETHER_CUDA_ARCH_A})
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
