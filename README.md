@@ -73,7 +73,7 @@ Prebuilt **Windows x64** and **Linux x86_64** archives compiled with **CUDA 13.3
 2. Create a local Python 3.12+ virtual environment inside that folder:
    - **Windows:** `python -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`
    - **Linux:** `python3 -m venv .venv` then `.venv/bin/pip install -r requirements.txt`
-3. Make sure CUDA 13.x cuBLAS (`cublas64_13.dll` on Windows / `libcublas.so.13` on Linux) is available via your CUDA Toolkit 13.x `PATH` / `LD_LIBRARY_PATH` (or `pip install nvidia-cublas`).
+3. Make sure CUDA 13.x cuBLAS (`cublas64_13.dll` on Windows / `libcublas.so.13` on Linux) is available via your CUDA Toolkit 13.x `PATH` / `LD_LIBRARY_PATH` (or `pip install nvidia-cublas`, then add the folder that holds the library to that path).
 
 ---
 
@@ -120,6 +120,7 @@ The built binary is written to `bin/aether`.
 - **Qwen4-35B-A3B (Single-16 GB Zero-Spill):** [`HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether) (`27.38 GiB`, `STQ-PAIR1 v8` Trellis, `100%` VRAM on one 16 GB card + embedded BF16 vision + `dflash2`).
 - **Inkling-2-Mini (NVFP4 & Compact):** [`HadrianLabs/Inkling-2-Mini-Hadrian-Aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether) (`NVFP4` & `Compact` packs with vision + `dflash2`).
 - **DeepSeek-V4.1-Flash-1214 (`1.75 bpw` Variable-Rate `STQ-PAIR1`):** [`HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether`](https://huggingface.co/HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether) (`225.46 GiB`, `STQ-PAIR1 v8` routed experts + native MXFP4 Engram + `dspark` drafter + embedded vision).
+- **Muse-Glimmer-1.5-30B (Dense, Single 16 GB):** [`HadrianLabs/Muse-Glimmer-1.5-30B-Aether`](https://huggingface.co/HadrianLabs/Muse-Glimmer-1.5-30B-Aether) (`14.81 GiB`, `STQ-PAIR1` + `NVFP4` + built-in `dflash2` drafter, text only, needs `v1.0.4+`).
 
 ### 1. Download a Model
 
@@ -241,19 +242,23 @@ Start Aether with no `--model` flag (or point it at a folder of `.aether` packs)
 
 #### Single 16 GB Blackwell GPU (`Muse-Glimmer-1.5-30B`, dense, `v1.0.4+`)
 
-The pack is not published yet; it will be listed above once it is.
+```bash
+hf download HadrianLabs/Muse-Glimmer-1.5-30B-Aether \
+  Muse-Glimmer-1.5-30B.aether --local-dir .
+```
 
 ```bash
 ./bin/aether serve Muse-Glimmer-1.5-30B.aether \
   --alias Muse-Glimmer-1.5-30B \
   --gpu 0 \
   --kv int8 \
-  --max-context 65536 \
+  --max-context 32768 \
   --max-running 1 \
+  --temperature 1.0 --top-p 0.95 --top-k 64 \
   --host 127.0.0.1 --port 8090
 ```
 
-> **Muse sizing tip:** A card that also drives your display has less room, so lower `--max-context` if the server says it does not fit.
+> **Muse sizing tip:** `32768` fits a 16 GB card that also drives your display. With no display on the card, `--max-context 131072` fits too.
 
 ### 3. Smoke Test
 
