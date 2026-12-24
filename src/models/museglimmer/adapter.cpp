@@ -699,6 +699,9 @@ public:
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
         f.trigger = f.call_open + f.fn_open;
+        // several calls are messages of one reply: <|eom|>, then the next one to its tool; the last ends on <|eot|>
+        f.call_join = "<|eom|><|start|>assistant to=";
+        f.call_join_end = "<|message|>";
         return f;
     }
     program::grammar::ReplyForm reply_form() const override {

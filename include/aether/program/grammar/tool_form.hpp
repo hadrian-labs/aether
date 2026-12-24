@@ -13,6 +13,10 @@ struct ToolForm {
     std::string param_sep;                            ///< optional separator between parameters (e.g. "," for Gemma 4)
     std::string text_end;                             ///< what ends a parameter's free text
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
+    /// For a model that writes each call as a message of its own: what ends one call's message and opens the next up to
+    /// the tool's name (call_join NAME call_join_end, then the call). The first call's header is no part of the grammar,
+    /// which starts at the trigger.
+    std::string call_join, call_join_end;
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the
     /// grammar then runs from where the match starts.

@@ -206,8 +206,18 @@ class _Renderer:
         kw.setdefault("bos_token", BOS)
         kw.setdefault("strftime_now", lambda fmt: time.strftime(fmt))
         # Ensure tool_call.function.arguments is a dict as required by Muse-Glimmer's Jinja template.
+        # The template also names each tool result after its call. The server orders a turn's results by their calls and
+        # drops the ids, so the n-th result of a run answers the turn's n-th call.
         norm_msgs = []
+        calls: list[dict] = []
+        n = 0
         for m in messages:
+            if m.get("role") == "tool":
+                if not m.get("name"):
+                    m = dict(m, name=calls[n]["function"].get("name") or "tool" if n < len(calls) else "tool")
+                n += 1
+            else:
+                calls, n = [], 0
             if m.get("role") == "assistant" and m.get("tool_calls"):
                 m = dict(m)
                 new_tcs = []
@@ -225,7 +235,7 @@ class _Renderer:
                     fn["arguments"] = args
                     tc["function"] = fn
                     new_tcs.append(tc)
-                m["tool_calls"] = new_tcs
+                m["tool_calls"] = calls = new_tcs
             norm_msgs.append(m)
         rendered = self.inner.render(norm_msgs, tools=tools, add_generation_prompt=add_generation_prompt, **kw)
         if add_generation_prompt and enable_thinking is False and not tools:
@@ -238,6 +248,7 @@ class MuseGlimmer(Dialect):
     stop_texts = (EOT, EOS)
     reasoning_close = EOM
     answer_lead = START + "assistant to=user" + MSG
+    call_header = START + "assistant"
     call_newlines = 0
     image_pad = IMAGE_PAD
     video_pad = VIDEO_PAD

@@ -496,7 +496,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     SchemaConverter c;
     if (!form.json_args) c.set_excluded_string_tag(form.text_end);
     std::string text_rule, text_rule_strict, object_text_rule, object_text_rule_strict;
-    std::vector<std::string> fns;
+    std::vector<std::string> fns, fn_names;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {
         const JsonValue* tool = &tools.items[ti];
         if (const JsonValue* f = tool->is(Type::Object) ? tool->get("function") : nullptr) tool = f;
@@ -806,12 +806,20 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         }
         }
         fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
+        fn_names.push_back(nm->s);
     }
     const std::string one = "(" + join(fns, " | ") + ")";
     const bool shared_block = form.calls_share_block && opt.multiple_calls;
     const std::string call_rule =
         c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
     std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
+    if (opt.multiple_calls && !form.call_join.empty()) {   // a later call's message names its tool, so each tool has its own rule
+        std::vector<std::string> later;
+        for (size_t i = 0; i < fns.size(); ++i)
+            later.push_back(c.add_rule("next" + std::to_string(i), literal(form.call_join + fn_names[i] + form.call_join_end + form.call_open) + " " +
+                                                                       fns[i] + " " + literal(form.call_close)));
+        root = call_rule + " (" + join(later, " | ") + ")*";
+    }
     if (!opt.answer_schema.empty()) {
         c.set_excluded_string_tag("");   // answer JSON is not wrapped in a tool parameter closing tag
         JsonValue answer;

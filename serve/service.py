@@ -1793,12 +1793,16 @@ class Service:
         opening_text = (self.dialect.nothink_lead + force) if forced_now else ""
         if forced_now:                                  # the parser reads it as if the model had written it
             opening, force = parser.feed(self.as_written(opening_text)), None
+        elif force:
+            force = self.dialect.call_header + force
         reopen_force = None                             # the opening that forces a call when thinking reopens (force_call_on_reopen)
         left_thinking = False                           # a thinking block closed with no answer or call after it
         was_thinking = False                            # the model has thought in this reply
         if self.force_call_on_reopen and thinking and tools and force is None and self.dialect.thinks_in_blocks:
             try:
                 reopen_force = forced_call("required", tools, self.dialect.forced_opening)[1]
+                if reopen_force:
+                    reopen_force = self.dialect.call_header + reopen_force
             except ValueError:
                 reopen_force = None
         tail = ""                                       # the last characters written (the newlines before a call)

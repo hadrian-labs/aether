@@ -44,7 +44,7 @@ bool in_tool_form(const ToolForm& tf, const std::string& key) {
     if (key.size() < 2) return false;
     for (const std::string* s : {&tf.call_open, &tf.call_close, &tf.fn_open, &tf.fn_mid, &tf.fn_close,
                                  &tf.param_open, &tf.param_mid_text, &tf.param_mid_value, &tf.param_close,
-                                 &tf.text_end, &tf.trigger}) {
+                                 &tf.text_end, &tf.trigger, &tf.call_join, &tf.call_join_end}) {
         if (!s->empty() && s->find(key) != std::string::npos) return true;
     }
     return false;
@@ -78,6 +78,8 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
     }
     bytes.assign(n_vocab, std::string());
     out.think_open = out.think_close = out.block_header = out.answer_open = -1;
+    out.join_tokens.clear();
+    out.join_open = out.join_close = -1;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
     const bool blocks = !form.header.empty();
@@ -103,6 +105,11 @@ bool decode_pack_bytes(std::string_view vocab_json, std::string_view types_json,
                 // Control tokens referenced by the active tool form keep their literal text so tool grammars and
                 // triggers can match them; turn-ending control tokens stay non-text.
                 if (!is_end_id[(size_t) id] && in_tool_form(tform, key)) b = key;
+                if (!b.empty() && (tform.call_join.find(key) != std::string::npos || tform.call_join_end.find(key) != std::string::npos)) {
+                    out.join_tokens.push_back((int32_t) id);
+                    if (tform.call_join.starts_with(key)) out.join_open = (int32_t) id;
+                    if (tform.call_join_end.ends_with(key)) out.join_close = (int32_t) id;
+                }
                 continue;
             }
             if (ty == 4) {
@@ -219,6 +226,11 @@ bool Guard::opens_block(int32_t token) const {
     return false;
 }
 
+bool Guard::join_ok(const State& s, int32_t token) const {
+    if (!s.st.active() || std::find(pv_.join_tokens.begin(), pv_.join_tokens.end(), token) == pv_.join_tokens.end()) return true;
+    return token == pv_.join_open ? s.st.allows_end() : s.joining;
+}
+
 bool Guard::feed_state(State& s, int32_t token) const {
     const bool next_after = token == pv_.block_header;
     if (ban_think_) {
@@ -280,7 +292,10 @@ bool Guard::feed_state(State& s, int32_t token) const {
         s.st.reset();
         return accept_ok();
     }
+    if (!join_ok(s, token)) return false;
+    const bool joins = s.st.active() && (token == pv_.join_open || token == pv_.join_close);
     if (s.st.accept(b, token)) {
+        if (joins) s.joining = token == pv_.join_open;
         if (s.blocks) s.phase = Phase::answer;
         return accept_ok();
     }
@@ -502,6 +517,12 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
                 if (allow_think_) allow(pv_.think_open);
             }
         }
+        bits = mask_bits_.data();
+    }
+    if (!std::all_of(pv_.join_tokens.begin(), pv_.join_tokens.end(), [&](int32_t t) { return join_ok(state_, t); })) {
+        if (bits != mask_bits_.data()) mask_bits_.assign(bits, bits + n_words);
+        for (const int32_t t : pv_.join_tokens)
+            if (!join_ok(state_, t)) forbid(t);
         bits = mask_bits_.data();
     }
 

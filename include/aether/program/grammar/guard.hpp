@@ -26,6 +26,10 @@ struct PackVocab {
     int32_t think_close = -1;   ///< the token that closes it (a reply of blocks: that ends any block), or -1
     int32_t block_header = -1;  ///< a reply of blocks: the token that opens a block, else -1
     int32_t answer_open = -1;   ///< a reply of blocks: the tag of the answer block, or -1
+    /// The control tokens of ToolForm::call_join and call_join_end, its first (join_open) and last (join_close) among them.
+    /// They have text, so a grammar's strings would take them too: the Guard allows them between two calls only.
+    std::vector<int32_t> join_tokens;
+    int32_t join_open = -1, join_close = -1;
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -115,6 +119,7 @@ private:
         bool blocks = false;              // this request's reply is read as blocks
         bool after_header = false;        // the last token opened a block
         bool header_starts_call = false;  // a grammar of blocks also allows tool calls opening with block_header
+        bool joining = false;             // between two calls: after join_open, up to join_close
         Phase phase = Phase::answer;
     };
 
@@ -124,6 +129,7 @@ private:
     int propose_from(State& cur, int max_add, int32_t* out) const;
     void build_first_mask();
     bool opens_block(int32_t token) const;
+    bool join_ok(const State& s, int32_t token) const;   // false for a join token anywhere but between two calls
     bool mask_bits(const std::vector<float>& user_bias, bool use_cache, const uint32_t*& bits, size_t& n_words);
     std::string describe() const;
     bool is_end(int32_t token) const;   // a token that ends the reply (not the block end)
