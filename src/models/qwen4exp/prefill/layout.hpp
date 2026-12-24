@@ -74,17 +74,23 @@ constexpr int64_t kPeerSlowRows = 2559;
 // x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
 constexpr int64_t kPeerNoFp4Rows = 767;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
+// The FP4 terms an NVFP4 expert's activations are read in: one, or two (Prefill::set_act_bits)
+extern int g_fp4_terms;
+inline int64_t fp4_terms() { return g_fp4_terms; }
 
 struct Fp4Ptrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     int32_t *toh, *rel;
+    int32_t* blk;                // two terms: a run's block table and a group's blob addresses
+    unsigned long long* blobs;
 };
 struct Fp4FusedPtrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     void* grp;
     int32_t *tile_off, *blk_off, *blk_gate;
+    unsigned long long* blobs;   // two terms: a batch's blob addresses
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
 

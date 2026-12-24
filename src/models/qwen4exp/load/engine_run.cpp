@@ -13,6 +13,7 @@
 #include "aether/kernels/exl3_kernels.hpp"
 #include "aether/models/qwen4exp/kernels/kv_cal.hpp"
 #include "aether/models/qwen4exp/shared_names.hpp"
+#include "aether/ggml/ggml.h"
 #include "aether/platform/compiler.hpp"
 #include "aether/platform/file.hpp"
 #include "aether/platform/system.hpp"
@@ -197,6 +198,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     aether::core::PeerExperts::set_min_scratch((size_t) aether::kernels::moe_hit_grouped_scratch_bytes(aether::kernels::cpu::MAXT * 10, aether::kernels::cpu::H, aether::kernels::cpu::FF));
     aether::core::PeerExperts::set_capacity(64 * 10);   // a wide window's peer entries (64 rows of 10 routed experts)
     aether::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    aether::prefill::Prefill::set_act_bits(o.prefill_act_bits);
     // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks
     aether::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode ? aether::prefill::Prefill::kStreamAllMinPeer
                                                                                   : aether::prefill::Prefill::kStreamAllMinDefault);
@@ -345,6 +347,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
         const auto& lay = aether::kernels::cpu::expert_layout();
+        if (o.prefill_act_bits == 8) {
+            bool nvfp4 = false;
+            for (int64_t l = 0; l < (int64_t) lay.fmt.size() && !nvfp4; ++l)
+                for (int64_t e = 0; e < lay.n_expert && !nvfp4; ++e) nvfp4 = lay.gu_type(l, e) == GGML_TYPE_NVFP4;
+            if (nvfp4) aether::log::info("aether generate", "NVFP4 experts read prompts at 8 bits");
+            else aether::log::warn("aether generate", "--prefill-act-bits 8 has no effect: this model has no NVFP4 experts");
+        }
         auto is_exl3_fam = [](int t) {
             return aether::kernels::cpu::exl3_supported(t) || aether::kernels::cpu::stq_pair_supported(t);
         };

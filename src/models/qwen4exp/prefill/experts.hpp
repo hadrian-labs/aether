@@ -27,6 +27,8 @@ struct Prefill::Run::Chunk::Experts {
     bool execute();
     bool fused();
     bool fp4_fused();
+    /// The device addresses of a batch's or group's n blobs, written to `table`, for two-term activations (else null)
+    const unsigned long long* fp4_blobs(const uint8_t* const* blob, int n, unsigned long long* table);
     bool mx8_flat();
     bool mixed_v8_flat();
     bool finish();

@@ -3,10 +3,12 @@
 
 #include "aether/core/pooled_kv.hpp"
 #include "aether/dense/model.hpp"
+#include "aether/kernels/exl3_kernels.hpp"
 #include "aether/kernels/window_gemm.hpp"
 #include "aether/model/batch_driver.hpp"
 #include "aether/prefill/moe_mmq.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <functional>
@@ -141,6 +143,7 @@ struct ChunkScratch {
     void* a4 = nullptr;                           // the FP4 activations (fp4_dense), their token scales
     float* gs = nullptr;
     float* hmax = nullptr;                        // each row's largest |H| (the SwiGLU product's), for its FP4 rounding
+    uint16_t* stq_dq = nullptr;                   // dequantized FP16 [2*n_ff][n_embd] buffer for STQ-PAIR1 prefill
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
 };
 
@@ -199,6 +202,15 @@ public:
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
+    std::vector<int> attn_layer;                 // per local attention index ai: its global layer index il
+    // optional STQ-PAIR1 dense FFN state (allocated only when any local layer has stq_blob != nullptr)
+    bool has_stq = false;
+    void* stq_dec_scratch = nullptr;
+    kernels::Exl3ExpertDesc* stq_descs = nullptr;
+    unsigned long long* stq_ptrs = nullptr;
+    int32_t* stq_zeros = nullptr;
+    int32_t* stq_one = nullptr;
+    cublasHandle_t cublas = nullptr;
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
     // forward_batch keeps each card's here itself)
     model::BatchShared batch;
@@ -230,7 +242,7 @@ public:
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     ~Model();
-    bool ensure_chunk(std::string& err);
+    bool ensure_chunk(std::string& err, uint64_t reserve = 0);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
     bool ready_products(std::string& err);
     /// The image encoder placed in device memory for pictures of up to `tokens` merged tokens.

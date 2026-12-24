@@ -6,11 +6,22 @@
 #include "aether/models/qwen4exp/decode/native_head.hpp"
 #include "aether/models/qwen4exp/prefill/moe_fused.hpp"
 #include "aether/prefill/moe_fp4.hpp"
+#include "aether/prefill/moe_mxfp8.hpp"
 #include "aether/log.hpp"
 #include <algorithm>
 
 namespace aether::prefill {
 using namespace detail;
+
+const unsigned long long* Prefill::Run::Chunk::Experts::fp4_blobs(const uint8_t* const* blob, int n, unsigned long long* table) {
+    static_assert(fp4::kMaxBatch <= mxfp8::kTableMax && fp4::kMaxExperts <= mxfp8::kTableMax);
+    if (fp4_terms() != 2) return nullptr;
+    mxfp8::BlobTable t;
+    t.n = n;
+    std::copy_n(blob, n, t.blob);
+    mxfp8::write_table(t, table, m.cs);
+    return table;
+}
 
 bool Prefill::Run::Chunk::Experts::fp4_fused() {
     if (static bool said = false; !said) {
@@ -20,8 +31,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const int E = (int) m.g->n_expert;
     const bool had16 = (lay.nvfp4_hadamard == 16);
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs, false, had16);
-    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs, had16);
+    m.fp4_tokens(T, fp.a4x, fp.gsx, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
@@ -75,6 +85,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
         }
         core::progress_beat();
+        b.blobs = fp4_blobs(b.blob, b.n, fp.blobs);
+        b.two = b.blobs != nullptr;
         fp4::run_batch(b, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
@@ -113,7 +125,9 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.h = m.H; fg.dm = m.Dm;
     fg.n_embd = (int) N; fg.ff = (int) FF;
     fg.had16 = (lay.nvfp4_hadamard == 16);
-    fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
+    fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel; fg.blk = fp.blk;
+    fg.blobs = experts.fp4_blobs(fg.blob, fg.n, fp.blobs);
+    fg.two = fg.blobs != nullptr;
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];

@@ -51,8 +51,10 @@ struct Linear {
 
 struct Layer {
     Mixer kind = Mixer::Gdn;
-    const float* attn_norm = nullptr;   ///< the mixer's input norm, offset folded (1 + w)
-    const float* ffn_norm = nullptr;    ///< the FFN's
+    const float* attn_norm = nullptr;      ///< the mixer's input norm, offset folded (1 + w)
+    const float* post_attn_norm = nullptr; ///< optional sandwich post-attention norm (1 + w)
+    const float* ffn_norm = nullptr;       ///< the FFN's input norm, offset folded (1 + w)
+    const float* post_ffn_norm = nullptr;  ///< optional sandwich post-FFN norm (1 + w)
     // gated delta-net: value heads in the order where value head h meets key head h % k_heads
     Linear qkv, z, out;
     const uint16_t* w_ab = nullptr;     ///< bf16 [2 v_heads][n_embd]: the alpha rows, then the beta rows
@@ -62,6 +64,9 @@ struct Layer {
     const float *q_norm = nullptr, *k_norm = nullptr;
     // FFN (for a routed-expert layer, Geometry::moe_experts > 0, the shared expert: n_ff wide)
     Linear gate, up, down;
+    // optional STQ-PAIR1 dense FFN blob ([gate | up | down | suh/svh]), null when gate/up/down are used
+    const uint8_t* stq_blob = nullptr;
+    int stq_gu_type = 0, stq_d_type = 0;
     // routed experts: the router's rows then the shared expert's gate row (bf16 [moe_experts + 1][n_embd]), and the experts'
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
@@ -107,10 +112,26 @@ struct Geometry {
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
+    float post_norm_eps = 1e-8f;         ///< epsilon for sandwich post_attn_norm / post_ffn_norm
+    bool embed_norm = false;             ///< apply unweighted RMSNorm(eps) to target token embeddings (not drafter)
+    float logit_scale = 1.0f;            ///< multiplier on lm_head logits before softcap
+    float logit_softcap = 0.0f;          ///< tanh softcap on lm_head logits (0: off)
+    bool dflash_logit_transform = false; ///< also apply logit_scale / logit_softcap inside block drafter
     std::vector<Mixer> kinds;
+    std::vector<int> layer_window;       ///< per layer: >0 sliding window, 0 global (empty: all global)
+    std::vector<bool> layer_nope;        ///< per layer: true = NoPE (rot=0), false = rope (empty: all rope)
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
     int attn_layers() const;
+    int layer_win(int il) const { return il >= 0 && il < (int) layer_window.size() ? layer_window[(size_t) il] : 0; }
+    bool is_nope(int il) const { return il >= 0 && il < (int) layer_nope.size() && layer_nope[(size_t) il]; }
+    kernels::RopeSpec layer_rope(int il) const {
+        kernels::RopeSpec r = rope;
+        if (is_nope(il)) r.rot = 0;
+        return r;
+    }
+    int64_t layer_cap(int il, int64_t max_context) const;
+    bool layer_swa(int il, int64_t max_context) const { return layer_win(il) > 0 && layer_cap(il, max_context) < max_context; }
     int conv_channels() const { return 2 * gdn_k_heads * gdn_state + gdn_v_heads * gdn_state; }
     int value_width() const { return gdn_v_heads * gdn_state; }
     /// Empty when the shared kernels take this geometry, else why not.
@@ -119,7 +140,8 @@ struct Geometry {
 
 struct Weights {
     std::vector<Layer> layers;
-    const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
+    const void* embd = nullptr;         ///< [n_vocab][n_embd] in embd_type, device-visible (may be mapped host memory)
+    int embd_type = 30;                 ///< the table's ggml type (BF16; or one of kernels::embed_type_supported's)
     const float* out_norm = nullptr;
     Linear head;
     Mtp mtp;

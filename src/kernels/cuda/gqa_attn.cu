@@ -81,6 +81,7 @@ struct DevDecSegs {
     const AttnSegKv* kv = nullptr;
     int kv_stride = 1;
     int64_t cap = 0;
+    int64_t window = 0;
 };
 __device__ __forceinline__ int seg_of(const int* first, int n, int i) {
     int k = 0;
@@ -97,6 +98,7 @@ __device__ __forceinline__ Range seg_range(const DecSegs& s, int k) { return s.r
 __device__ __forceinline__ Range seg_range(const DevDecSegs& s, int k) {
     Range r;
     r.cap = s.cap;
+    r.window = s.window;
     r.pos_dev = s.meta->pos0 + k;
     r.tree_mask = s.meta->tree_mask[k];
     return r;
@@ -1002,6 +1004,201 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
     }
 }
 
+// ---------------------------------------------------------------- prompt, head_dim = 128 (fp16 or int8 KV, optional SWA + cap)
+constexpr int HD128 = 128;
+constexpr int LDH128 = HD128 + 8;
+constexpr float kScaleLog2_128 = 0.08838834764831844f * 1.4426950408889634f;   // 1/sqrt(128) * log2(e)
+
+struct PromptSmem128 {
+    __half q[PROWS][LDH128];
+    __half k[PBN][LDH128];
+    __half v[PBN][LDH128];
+};
+
+template <bool I8, class IO>
+__global__ void __launch_bounds__(PNW * 32) prompt_hd128_kernel(const IO* __restrict__ q, const __half* __restrict__ kc,
+                                                                const __half* __restrict__ vc, KvInt8 q8, int n_head, int n_kv,
+                                                                int64_t pos0, int64_t T, IO* __restrict__ out, KvFar far_kv,
+                                                                int64_t window, int64_t cap) {
+    __shared__ __align__(16) PromptSmem128 sm;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int G = n_head / n_kv, PB = PROWS / G;
+    const int kvh = blockIdx.y;
+    const int64_t q0 = (int64_t) (gridDim.x - 1 - blockIdx.x) * PB;
+    const int64_t first_pos = pos0 + q0;
+    const int64_t last_pos = pos0 + min(T, q0 + PB) - 1;
+    const int64_t cells = last_pos + 1;
+    const int64_t min_cell = window > 0 ? max((int64_t) 0, first_pos - window + 1) : 0;
+    const int g = lane >> 2, tq = lane & 3;
+    const int ra = warp * 16 + g, rb = ra + 8;
+    const int64_t pos_a = q0 + ra / G, pos_b = q0 + rb / G;
+    const int head_a = kvh * G + ra % G, head_b = kvh * G + rb % G;
+
+    for (int i = tid; i < PROWS * HD128 / 4; i += PNW * 32) {
+        const int r = i / (HD128 / 4), c = (i % (HD128 / 4)) * 4;
+        const int64_t pos = q0 + r / G;
+        const int head = kvh * G + r % G;
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        if (pos < T) {
+            const IO* src = q + (pos * n_head + head) * HD128 + c;
+            if constexpr (std::is_same_v<IO, float>) {
+                const float4 t = *reinterpret_cast<const float4*>(src);
+                v[0] = t.x; v[1] = t.y; v[2] = t.z; v[3] = t.w;
+            } else {
+                const uint2 raw = *reinterpret_cast<const uint2*>(src);
+                const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                v[0] = __low2float(h[0]); v[1] = __high2float(h[0]);
+                v[2] = __low2float(h[1]); v[3] = __high2float(h[1]);
+            }
+        }
+        *reinterpret_cast<__half2*>(&sm.q[r][c]) = __floats2half2_rn(v[0], v[1]);
+        *reinterpret_cast<__half2*>(&sm.q[r][c + 2]) = __floats2half2_rn(v[2], v[3]);
+    }
+
+    float o[HD128 / 8][4];
+#pragma unroll
+    for (int n = 0; n < HD128 / 8; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.0f;
+    float m_a = kNeg, m_b = kNeg, l_a = 0.0f, l_b = 0.0f;
+    const int ti_begin = (int) (min_cell / PBN);
+    const int ti_end = (int) ((cells + PBN - 1) / PBN);
+
+    for (int ti = ti_begin; ti < ti_end; ++ti) {
+        const int64_t c0 = (int64_t) ti * PBN;
+        __syncthreads();
+        for (int i = tid; i < PBN * HD128 / 8; i += PNW * 32) {
+            const int r = i / (HD128 / 8), c = (i % (HD128 / 8)) * 8;
+            const int64_t p = c0 + r;
+            const bool ok = p >= min_cell && p < cells;
+            if constexpr (I8) {
+                uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
+                if (ok) {
+                    int64_t cell = cap > 0 ? p % cap : p;
+                    const bool fa = kv_far(far_kv, cell);
+                    const KvInt8& c8 = fa ? far_kv.q8 : q8;
+                    const float sk = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.ks, fa ? 0 : c8.cs, cell, n_kv, kvh, HD128 / 64)[c / 64]));
+                    const float sv = __half2float(__ushort_as_half(kv_head((const uint16_t*) c8.vs, fa ? 0 : c8.cs, cell, n_kv, kvh, HD128 / 64)[c / 64]));
+                    int8_t kb[8], vb[8];
+                    *reinterpret_cast<int2*>(kb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.k, fa ? 0 : c8.cs, cell, n_kv, kvh, HD128) + c);
+                    *reinterpret_cast<int2*>(vb) = *reinterpret_cast<const int2*>(kv_head((const int8_t*) c8.v, fa ? 0 : c8.cs, cell, n_kv, kvh, HD128) + c);
+                    __half2 kh[4], vh[4];
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        kh[e] = __floats2half2_rn((float) kb[2 * e] * sk, (float) kb[2 * e + 1] * sk);
+                        vh[e] = __floats2half2_rn((float) vb[2 * e] * sv, (float) vb[2 * e + 1] * sv);
+                    }
+                    kw = *reinterpret_cast<uint4*>(kh);
+                    vw = *reinterpret_cast<uint4*>(vh);
+                }
+                *reinterpret_cast<uint4*>(&sm.k[r][c]) = kw;
+                *reinterpret_cast<uint4*>(&sm.v[r][c]) = vw;
+            } else {
+                int64_t cell = ok ? (cap > 0 ? p % cap : p) : 0;
+                const bool fa = kv_far(far_kv, cell);
+                cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD128) + c, ok);
+                cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : q8.cs, cell, n_kv, kvh, HD128) + c, ok);
+            }
+        }
+        if constexpr (!I8) asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        float s[PBN / 8][4];
+#pragma unroll
+        for (int n = 0; n < PBN / 8; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < HD128; k += 16) {
+            unsigned a0, a1, a2, a3;
+            ldsm_x4(a0, a1, a2, a3, &sm.q[warp * 16 + (lane & 15)][k + (lane >> 4) * 8]);
+#pragma unroll
+            for (int n = 0; n < PBN / 8; n += 2) {
+                unsigned b0, b1, b2, b3;
+                ldsm_x4(b0, b1, b2, b3, &sm.k[n * 8 + (lane & 7) + ((lane >> 4) << 3)][k + ((lane >> 3) & 1) * 8]);
+                mma16816(s[n], a0, a1, a2, a3, b0, b1);
+                mma16816(s[n + 1], a0, a1, a2, a3, b2, b3);
+            }
+        }
+        float mx_a = m_a, mx_b = m_b;
+#pragma unroll
+        for (int n = 0; n < PBN / 8; ++n)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int64_t cell = c0 + n * 8 + tq * 2 + (i & 1);
+                const int64_t qpos = pos0 + (i < 2 ? pos_a : pos_b);
+                const int64_t lo = window > 0 ? max((int64_t) 0, qpos - window + 1) : 0;
+                const bool vis = cell >= lo && cell <= qpos && cell < cells;
+                s[n][i] = vis ? s[n][i] * kScaleLog2_128 : kNeg;
+                if (i < 2) mx_a = fmaxf(mx_a, s[n][i]);
+                else mx_b = fmaxf(mx_b, s[n][i]);
+            }
+        mx_a = quad_max(mx_a);
+        mx_b = quad_max(mx_b);
+        const float sc_a = exp2f(m_a - mx_a), sc_b = exp2f(m_b - mx_b);
+        m_a = mx_a;
+        m_b = mx_b;
+        float ps_a = 0.0f, ps_b = 0.0f;
+#pragma unroll
+        for (int n = 0; n < PBN / 8; ++n) {
+            s[n][0] = s[n][0] <= kNeg ? 0.0f : exp2f(s[n][0] - m_a);
+            s[n][1] = s[n][1] <= kNeg ? 0.0f : exp2f(s[n][1] - m_a);
+            s[n][2] = s[n][2] <= kNeg ? 0.0f : exp2f(s[n][2] - m_b);
+            s[n][3] = s[n][3] <= kNeg ? 0.0f : exp2f(s[n][3] - m_b);
+            ps_a += s[n][0] + s[n][1];
+            ps_b += s[n][2] + s[n][3];
+        }
+        l_a = l_a * sc_a + ps_a;
+        l_b = l_b * sc_b + ps_b;
+        unsigned pa[PBN / 16][4];
+#pragma unroll
+        for (int j = 0; j < PBN / 16; ++j) {
+            pa[j][0] = pack_h2(s[2 * j][0], s[2 * j][1]);
+            pa[j][1] = pack_h2(s[2 * j][2], s[2 * j][3]);
+            pa[j][2] = pack_h2(s[2 * j + 1][0], s[2 * j + 1][1]);
+            pa[j][3] = pack_h2(s[2 * j + 1][2], s[2 * j + 1][3]);
+        }
+#pragma unroll
+        for (int n = 0; n < HD128 / 8; n += 2) {
+            unsigned d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
+#pragma unroll
+            for (int j = 0; j < PBN / 16; ++j) {
+                unsigned b0, b1, b2, b3;
+                ldsm_x4_t(b0, b1, b2, b3, &sm.v[j * 16 + (lane & 15)][n * 8 + (lane >> 4) * 8]);
+                mma16816_h(d0, pa[j][0], pa[j][1], pa[j][2], pa[j][3], b0, b1);
+                mma16816_h(d1, pa[j][0], pa[j][1], pa[j][2], pa[j][3], b2, b3);
+            }
+            const float2 e0 = __half22float2(*reinterpret_cast<const __half2*>(&d0[0]));
+            const float2 e1 = __half22float2(*reinterpret_cast<const __half2*>(&d0[1]));
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d1[0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d1[1]));
+            o[n][0] = fmaf(o[n][0], sc_a, e0.x); o[n][1] = fmaf(o[n][1], sc_a, e0.y);
+            o[n][2] = fmaf(o[n][2], sc_b, e1.x); o[n][3] = fmaf(o[n][3], sc_b, e1.y);
+            o[n + 1][0] = fmaf(o[n + 1][0], sc_a, f0.x); o[n + 1][1] = fmaf(o[n + 1][1], sc_a, f0.y);
+            o[n + 1][2] = fmaf(o[n + 1][2], sc_b, f1.x); o[n + 1][3] = fmaf(o[n + 1][3], sc_b, f1.y);
+        }
+    }
+    l_a = quad_sum(l_a);
+    l_b = quad_sum(l_b);
+    const float ia = l_a > 0.0f ? 1.0f / l_a : 0.0f, ib = l_b > 0.0f ? 1.0f / l_b : 0.0f;
+#pragma unroll
+    for (int n = 0; n < HD128 / 8; ++n) {
+        const int col = n * 8 + tq * 2;
+        if (pos_a < T) {
+            const float2 v = make_float2(o[n][0] * ia, o[n][1] * ia);
+            if constexpr (std::is_same_v<IO, float>) *reinterpret_cast<float2*>(out + (pos_a * n_head + head_a) * HD128 + col) = v;
+            else {
+                const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
+                *reinterpret_cast<unsigned*>(out + (pos_a * n_head + head_a) * HD128 + col) = *reinterpret_cast<const unsigned*>(&h);
+            }
+        }
+        if (pos_b < T) {
+            const float2 v = make_float2(o[n][2] * ib, o[n][3] * ib);
+            if constexpr (std::is_same_v<IO, float>) *reinterpret_cast<float2*>(out + (pos_b * n_head + head_b) * HD128 + col) = v;
+            else {
+                const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
+                *reinterpret_cast<unsigned*>(out + (pos_b * n_head + head_b) * HD128 + col) = *reinterpret_cast<const unsigned*>(&h);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- prompt, int8 cache
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.  The structure follows
 // Infernix's fast int8 prompt kernel (src/ops/softmax_attention/dense/causal_cache/int8/fast_tiled_mma.cuh); Aether's
@@ -1705,19 +1902,27 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev, KvInt8 q8, const float* gate_q, uint16_t* gated16, KvFar far_kv,
-                     const uint32_t* tree_mask) {
-    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || pos0 + T > max_cells) {
+                     const uint32_t* tree_mask, int head_dim, int64_t window, int64_t cap) {
+    const int64_t use_cap = cap > 0 ? cap : max_cells;
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX ||
+        (head_dim != 128 && head_dim != 256) || use_cap < 1 || (window <= 0 && pos0 + T > use_cap)) {
         aether::log::error("aether", "gqa_decode_attn: invalid arguments");
         std::exit(1);
     }
     Range r;
     r.pos0 = pos0;
-    r.cap = max_cells;
+    r.window = window;
+    r.cap = use_cap;
     r.pos_dev = pos_dev;
     r.tree_mask = tree_mask;
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
-    launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q, gated16,
-                       far_kv);
+    if (window > 0 && !pos_dev) r.base = (int) (std::max<int64_t>(0, pos0 - window + 1) / CHUNK);
+    const int n_chunks = (int) ((use_cap + CHUNK - 1) / CHUNK) + (window > 0 ? 1 : 0);
+    if (head_dim == 128)
+        launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
+                           gated16, far_kv);
+    else
+        launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8, gate_q,
+                           gated16, far_kv);
 }
 
 void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* segs, int n_seg, float* scratch,
@@ -1748,13 +1953,14 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     launch_segs<256>(q, n_head, n_kv, d, scratch, n_chunks, out, (cudaStream_t) stream, gate_q, gated16);
 }
 
-int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4) {
+int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4, int head_dim) {
     // Two-tile CTAs pay extra per-CTA work, so only switch when NTL=2 cuts total batch tiles by more than a quarter
     // (4 * tiles2 < 3 * tiles1: always true for a single wide segment, while keeping narrow-dominated mixed batches on NTL=1).
     if (tiles1 < 1 || tiles2 < 1 || 4 * tiles2 >= 3 * tiles1 || max_cells < 1) return 1;
     const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
     const int gx = decode_splits(n_chunks);
     if (n_chunks < 4 * gx) return 1;
+    if (head_dim == 128) return 2;
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
     bool ok = false;
     if (i8 && f4) ok = ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2);
@@ -1765,18 +1971,38 @@ int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, 
 
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
-                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl) {
+                              float* out, void* stream, const float* gate_q, uint16_t* gated16, int ntl, int head_dim,
+                              int64_t window, int64_t cap) {
+    const int64_t use_cap = cap > 0 ? cap : max_cells;
     if (rows < 1 || rows > kGqaMaxWindow || total_tiles < 1 || !meta || !kv || kv_stride < 1 || n_kv < 1 ||
-        n_head % n_kv || n_head / n_kv > GMAX || max_cells < 1 || (ntl != 1 && ntl != 2)) {
+        n_head % n_kv || n_head / n_kv > GMAX || use_cap < 1 || (ntl != 1 && ntl != 2) ||
+        (head_dim != 128 && head_dim != 256)) {
         aether::log::error("aether", "gqa_decode_attn_segs_dev: invalid arguments");
         std::exit(1);
     }
-    const int n_chunks = (int) ((max_cells + CHUNK - 1) / CHUNK);
+    const int n_chunks = (int) ((use_cap + CHUNK - 1) / CHUNK) + (window > 0 ? 1 : 0);
     const int gx = decode_splits(n_chunks);
-    const float scale = 1.4426950408889634f / sqrtf(256.0f);
-    const DevDecSegs segs{meta, kv, kv_stride, max_cells};
+    const float scale = 1.4426950408889634f / sqrtf((float) head_dim);
+    const DevDecSegs segs{meta, kv, kv_stride, use_cap, window};
     const dim3 grid((unsigned) gx, (unsigned) n_kv, (unsigned) total_tiles);
     const cudaStream_t s = (cudaStream_t) stream;
+    if (head_dim == 128) {
+        const auto run128 = [&](auto kernel) {
+            launch_pdl(kernel, grid, dim3(128), 0, s, q, n_head, n_kv, segs, n_chunks, scale, scratch);
+        };
+        if (ntl == 2) {
+            if (i8) run128(decode_mma_kernel<128, true, false, 2, DevDecSegs>);
+            else run128(decode_mma_kernel<128, false, false, 2, DevDecSegs>);
+        } else {
+            if (i8) run128(decode_mma_kernel<128, true, false, 1, DevDecSegs>);
+            else run128(decode_mma_kernel<128, false, false, 1, DevDecSegs>);
+        }
+        check("gqa decode attention dev");
+        launch_pdl(decode_merge_kernel<128, DevDecSegs>, dim3((unsigned) n_head, (unsigned) rows), dim3(128), 0, s,
+                   (const float*) scratch, n_head, gx, out, gate_q, gated16, segs);
+        check("gqa decode attention/merge dev");
+        return;
+    }
     constexpr size_t smem2 = decode_mma_dyn_smem<256, 2>();
     if (ntl == 2) {
         const bool ok = (i8 && f4) ? ensure_decode_dyn_smem<256, true, true, DevDecSegs>(smem2)
@@ -1949,6 +2175,48 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                                                                          n_head, n_kv, pos0, T, out, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");
+}
+
+void gqa_prompt_attn_hd128(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                           int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8, KvFar far_kv,
+                           int64_t window, int64_t cap) {
+    if (T <= 0) return;
+    if (n_kv < 1 || n_head % n_kv || PROWS % (n_head / n_kv) || q8.fp4 || q8.k8v5) {
+        aether::log::error("aether", "gqa_prompt_attn_hd128: unsupported head layout or cache format");
+        std::exit(1);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (q8.k)
+        prompt_hd128_kernel<true, float><<<grid, PNW * 32, 0, st>>>(q, nullptr, nullptr, q8, n_head, n_kv, pos0, T, out, far_kv,
+                                                                    window, cap);
+    else
+        prompt_hd128_kernel<false, float><<<grid, PNW * 32, 0, st>>>(q, (const __half*) k_cache, (const __half*) v_cache, q8,
+                                                                     n_head, n_kv, pos0, T, out, far_kv, window, cap);
+    check("gqa_prompt_attn_hd128");
+}
+
+void gqa_prompt_attn_hd128_bf16(const uint16_t* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                                int64_t pos0, int64_t T, uint16_t* out, void* stream, KvInt8 q8, KvFar far_kv,
+                                int64_t window, int64_t cap) {
+    if (T <= 0) return;
+    if (n_kv < 1 || n_head % n_kv || PROWS % (n_head / n_kv) || q8.fp4 || q8.k8v5) {
+        aether::log::error("aether", "gqa_prompt_attn_hd128_bf16: unsupported head layout or cache format");
+        std::exit(1);
+    }
+    const int pb = PROWS / (n_head / n_kv);
+    const dim3 grid((unsigned) ((T + pb - 1) / pb), (unsigned) n_kv);
+    const cudaStream_t st = (cudaStream_t) stream;
+    const auto* qb = reinterpret_cast<const __nv_bfloat16*>(q);
+    auto* ob = reinterpret_cast<__nv_bfloat16*>(out);
+    if (q8.k)
+        prompt_hd128_kernel<true, __nv_bfloat16><<<grid, PNW * 32, 0, st>>>(qb, nullptr, nullptr, q8, n_head, n_kv, pos0, T, ob,
+                                                                            far_kv, window, cap);
+    else
+        prompt_hd128_kernel<false, __nv_bfloat16><<<grid, PNW * 32, 0, st>>>(qb, (const __half*) k_cache, (const __half*) v_cache,
+                                                                             q8, n_head, n_kv, pos0, T, ob, far_kv, window, cap);
+    check("gqa_prompt_attn_hd128_bf16");
 }
 
 void kv8_rotate_rows(float* x, int64_t rows, void* stream) {

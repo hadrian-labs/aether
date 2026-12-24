@@ -94,6 +94,55 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __res
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2bfloat16_rn(x[i]);
 }
+__global__ void rms_norm_unweighted_bf16_kernel(__nv_bfloat16* x, int64_t cols, float eps) {
+    __shared__ float red[32];
+    __nv_bfloat16* xr = x + (int64_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = __bfloat162float(xr[c]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) xr[c] = __float2bfloat16_rn(__bfloat162float(xr[c]) * inv);
+}
+__global__ void rms_norm_add_bf16_kernel(__nv_bfloat16* resid, const float* y, const float* __restrict__ w, int64_t cols,
+                                         float eps) {
+    pdl_launch_dependents();
+    pdl_wait();
+    __shared__ float red[32];
+    __nv_bfloat16* xr = resid + (int64_t) blockIdx.x * cols;
+    const float* yr = y + (int64_t) blockIdx.x * cols;
+    float ss = 0.0f;
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        const float v = yr[c];
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
+    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x)
+        xr[c] = __float2bfloat16_rn(__bfloat162float(xr[c]) + yr[c] * inv * w[c]);
+}
+__global__ void logit_scale_softcap_kernel(const float* src, int64_t ld_src, float* dst, int64_t ld_dst, int64_t rows,
+                                           int64_t cols, float scale, float softcap) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * cols) return;
+    const int64_t r = i / cols, c = i % cols;
+    float v = src[r * ld_src + c] * scale;
+    if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+    dst[r * ld_dst + c] = v;
+}
+__global__ void to_f16_kernel(const float* __restrict__ x, __half* __restrict__ y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half_rn(x[i]);
+}
+__global__ void swiglu_interleaved_f16_kernel(const __half* __restrict__ gu, __half* __restrict__ h, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = __half2float(gu[2 * i]);
+    const float u = __half2float(gu[2 * i + 1]);
+    h[i] = __float2half_rn(g / (1.0f + expf(-g)) * u);
+}
 __global__ void to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __bfloat162float(x[i]);
@@ -918,34 +967,35 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
     }
 }
 
+template <int HDW>
 __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, float* __restrict__ out,
                                  int64_t n, int n_head) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t th = i / HD, d = i % HD;
-    const float g = q_full[th * 2 * HD + HD + d];
+    const int64_t th = i / HDW, d = i % HDW;
+    const float g = q_full[th * 2 * HDW + HDW + d];
     out[i] = attn[i] / (1.0f + expf(-g));
 }
 
 // attn_gate_kernel's values of one token's row (block per token) for the out projection.  E4M3: rounded with scale
 // amax / 448 as prefill::fp8::quantize rounds them (bitwise).  Else rounded to BF16 (out16) with the token's largest
 // |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).
-template <class Q, class A = float, bool E4M3 = true>
+template <int HDW, class Q, class A = float, bool E4M3 = true>
 __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restrict__ attn, const Q* __restrict__ q_full,
                                                               int n_head, uint8_t* __restrict__ codes, float* __restrict__ scales,
                                                               __nv_bfloat16* __restrict__ out16 = nullptr,
                                                               float* __restrict__ rowmax = nullptr) {
-    constexpr int kPer = 8;   // values a thread keeps: n_head * HD <= 256 * 4 * kPer
+    constexpr int kPer = 8;   // values a thread keeps: n_head * HDW <= 256 * 4 * kPer
     __shared__ float red[8];
     const int64_t t = blockIdx.x;
-    const int cols = n_head * HD;
+    const int cols = n_head * HDW;
     float4 v[kPer];
     float m = 0.0f;
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
         const int i = (j * 256 + (int) threadIdx.x) * 4;
         if (i >= cols) break;
-        const int h = i / HD, d = i % HD;
+        const int h = i / HDW, d = i % HDW;
         float4 a;
         if constexpr (sizeof(A) == 4) {
             a = *reinterpret_cast<const float4*>(attn + t * cols + i);
@@ -957,9 +1007,9 @@ __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restric
         }
         float4 g;
         if constexpr (sizeof(Q) == 4) {
-            g = *reinterpret_cast<const float4*>(q_full + (t * n_head + h) * 2 * HD + HD + d);
+            g = *reinterpret_cast<const float4*>(q_full + (t * n_head + h) * 2 * HDW + HDW + d);
         } else {
-            const uint2 u = *reinterpret_cast<const uint2*>(q_full + (t * n_head + h) * 2 * HD + HD + d);
+            const uint2 u = *reinterpret_cast<const uint2*>(q_full + (t * n_head + h) * 2 * HDW + HDW + d);
             const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
             const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
             g = make_float4(a.x, a.y, b.x, b.y);
@@ -1023,6 +1073,36 @@ void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, 
     rms_norm_rows_bf16_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), w, out,
                                                                                   cols, eps);
     check("rms_norm_rows");
+}
+void rms_norm_unweighted_bf16(uint16_t* x, int64_t rows, int64_t cols, float eps, void* stream) {
+    if (rows <= 0) return;
+    rms_norm_unweighted_bf16_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(reinterpret_cast<__nv_bfloat16*>(x), cols, eps);
+    check("rms_norm_unweighted_bf16");
+}
+void rms_norm_add_bf16(uint16_t* resid, const float* y, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
+    if (rows <= 0) return;
+    launch_pdl(rms_norm_add_bf16_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream,
+               reinterpret_cast<__nv_bfloat16*>(resid), y, w, cols, eps);
+    check("rms_norm_add_bf16");
+}
+void logit_scale_softcap(const float* src, int64_t ld_src, float* dst, int64_t ld_dst, int64_t rows, int64_t cols,
+                         float scale, float softcap, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    launch_pdl(logit_scale_softcap_kernel, blocks_for(rows * cols), dim3(256), 0, (cudaStream_t) stream, src, ld_src, dst, ld_dst,
+               rows, cols, scale, softcap);
+    check("logit_scale_softcap");
+}
+void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    to_f16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(x, reinterpret_cast<__half*>(y), n);
+    check("to_f16");
+}
+void swiglu_interleaved_f16(const uint16_t* gu, uint16_t* h, int64_t rows, int64_t n_ff, void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    swiglu_interleaved_f16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __half*>(gu),
+                                                                                    reinterpret_cast<__half*>(h), n);
+    check("swiglu_interleaved_f16");
 }
 void add_scaled(uint16_t* x, const float* y, const float* scale, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -1138,6 +1218,7 @@ namespace {
 // ext_factor; cos and sin times mscale.
 RopeSpec rope_tables(const RopeSpec& rope) {
     RopeSpec r = rope;
+    if (rope.rot <= 0) return r;
     const RopeScaling& sc = rope.scaling;
     if (sc.type == RopeScalingType::None) {
         for (int i = 0; i < rope.rot / 2; ++i) r.inv_freq[i] = (float) std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
@@ -1161,7 +1242,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
                      int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+    if (rope.rot < 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
         aether::log::error("aether", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
@@ -1181,24 +1262,31 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
 
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
-                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream) {
-    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+                              float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream,
+                              int hd, int64_t cap) {
+    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot < 0 || rope.rot > hd || rope.rot % 2 ||
+        (hd != 128 && hd != 256)) {
         aether::log::error("aether", "attn_qk_prepare_segs_dev: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) rows, (unsigned) (n_head + n_kv));
     const RopeSpec r = rope_tables(rope);
     const DevPrepSegs segs{meta, kv, kv_stride};
-    launch_pdl(attn_qk_prepare_kernel<256, float, float, DevPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
-               q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 512,
-               (int64_t) 0, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, float, float, DevPrepSegs>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 512,
+                   cap, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, float, float, DevPrepSegs>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, q_out, (__half*) nullptr, (__half*) nullptr, (int64_t) 0, 256,
+                   cap, (const int32_t*) nullptr, KvInt8{}, KvFar{}, segs);
     check("attn_qk_prepare_segs_dev");
 }
 
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
                           const PrepSegs& segs, void* stream, int hd, bool gated, int64_t cap) {
-    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
+    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot < 0 || rope.rot > hd || rope.rot % 2 ||
         (hd != 128 && hd != 256)) {
         aether::log::error("aether", "attn_qk_prepare_segs: invalid arguments");
         std::exit(1);
@@ -1219,10 +1307,11 @@ void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, c
 
 void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
-                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
+                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv,
+                          int hd, int64_t cap) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        aether::log::error("aether", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
+    if (rope.rot < 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+        aether::log::error("aether", "attn_qk_prepare_bf16: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
     const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
@@ -1230,9 +1319,14 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
     const __nv_bfloat16* qf = reinterpret_cast<const __nv_bfloat16*>(q_full);
     const __nv_bfloat16* kk = reinterpret_cast<const __nv_bfloat16*>(k);
     const __nv_bfloat16* vv = reinterpret_cast<const __nv_bfloat16*>(v);
-    launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
-               q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache, (__half*) v_cache, cell0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
+    if (hd == 256)
+        launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache,
+                   (__half*) v_cache, cell0, 512, cap, (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
+    else
+        launch_pdl(attn_qk_prepare_kernel<128, __nv_bfloat16, __nv_bfloat16>, grid, dim3(128), 0, (cudaStream_t) stream, qf, kk, vv,
+                   q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache,
+                   (__half*) v_cache, cell0, 256, cap, (const int32_t*) nullptr, q8, far_kv, NoPrepSegs{});
     check("attn_qk_prepare_bf16");
 }
 
@@ -1701,65 +1795,87 @@ void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree
     check("tree_verify_sample");
 }
 
-void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {
-    const int64_t n = T * n_head * HD;
+void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream, int hd) {
+    const int64_t n = T * n_head * hd;
     if (n <= 0) return;
-    attn_gate_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head);
+    if (hd == 128) attn_gate_kernel<128><<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head);
+    else attn_gate_kernel<256><<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head);
     check("attn_gate");
 }
 
-void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
+void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream,
+                    int hd) {
     if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        aether::log::error("aether", "attn_gate_e4m3: %d heads", n_head);
+    if ((hd != 128 && hd != 256) || n_head * hd > 256 * 4 * 8) {
+        aether::log::error("aether", "attn_gate_e4m3: %d heads of %d", n_head, hd);
         std::abort();
     }
-    attn_gate_token_kernel<float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(attn, q_full, n_head, codes, scales);
+    if (hd == 128) attn_gate_token_kernel<128, float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(attn, q_full, n_head, codes, scales);
+    else attn_gate_token_kernel<256, float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(attn, q_full, n_head, codes, scales);
     check("attn_gate_e4m3");
 }
 void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales,
-                    void* stream) {
+                    void* stream, int hd) {
     if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        aether::log::error("aether", "attn_gate_e4m3: %d heads", n_head);
+    if ((hd != 128 && hd != 256) || n_head * hd > 256 * 4 * 8) {
+        aether::log::error("aether", "attn_gate_e4m3: %d heads of %d", n_head, hd);
         std::abort();
     }
-    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
+    if (hd == 128)
+        attn_gate_token_kernel<128, __nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
+    else
+        attn_gate_token_kernel<256, __nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
     check("attn_gate_e4m3");
 }
-void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
+void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream,
+                    int hd) {
     if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        aether::log::error("aether", "attn_gate_e4m3: %d heads", n_head);
+    if ((hd != 128 && hd != 256) || n_head * hd > 256 * 4 * 8) {
+        aether::log::error("aether", "attn_gate_e4m3: %d heads of %d", n_head, hd);
         std::abort();
     }
-    attn_gate_token_kernel<__nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
+    if (hd == 128)
+        attn_gate_token_kernel<128, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
+    else
+        attn_gate_token_kernel<256, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
     check("attn_gate_e4m3");
 }
 void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream) {
+                    void* stream, int hd) {
     if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        aether::log::error("aether", "attn_gate_bf16: %d heads", n_head);
+    if ((hd != 128 && hd != 256) || n_head * hd > 256 * 4 * 8) {
+        aether::log::error("aether", "attn_gate_bf16: %d heads of %d", n_head, hd);
         std::abort();
     }
-    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr,
-        nullptr, reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+    if (hd == 128)
+        attn_gate_token_kernel<128, __nv_bfloat16, __nv_bfloat16, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr,
+            nullptr, reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+    else
+        attn_gate_token_kernel<256, __nv_bfloat16, __nv_bfloat16, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr,
+            nullptr, reinterpret_cast<__nv_bfloat16*>(out), rowmax);
     check("attn_gate_bf16");
 }
 void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream) {
+                    void* stream, int hd) {
     if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        aether::log::error("aether", "attn_gate_bf16: %d heads", n_head);
+    if ((hd != 128 && hd != 256) || n_head * hd > 256 * 4 * 8) {
+        aether::log::error("aether", "attn_gate_bf16: %d heads of %d", n_head, hd);
         std::abort();
     }
-    attn_gate_token_kernel<__nv_bfloat16, float, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
-        reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+    if (hd == 128)
+        attn_gate_token_kernel<128, __nv_bfloat16, float, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
+            reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+    else
+        attn_gate_token_kernel<256, __nv_bfloat16, float, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+            attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
+            reinterpret_cast<__nv_bfloat16*>(out), rowmax);
     check("attn_gate_bf16");
 }
 

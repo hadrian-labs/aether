@@ -121,8 +121,7 @@ bool Prefill::Run::Chunk::Experts::mixed_v8_flat() {
     const size_t xq_mx8_off = al256(fp4_x_bytes((size_t) m.T, E));
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
     const Mx8Ptrs mp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T, xq_mx8_off);
-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs, false, had16);
-    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs, had16);
+    m.fp4_tokens(T, fp.a4x, fp.gsx, m.cs);
     mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, mp.xa, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
@@ -208,6 +207,8 @@ bool Prefill::Run::Chunk::Experts::mixed_v8_flat() {
                 cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
             }
             core::progress_beat();
+            b.blobs = fp4_blobs(b.blob, b.n, fp.blobs);
+            b.two = b.blobs != nullptr;
             fp4::run_batch(b, m.cs);
         }
         if (k > k0) {

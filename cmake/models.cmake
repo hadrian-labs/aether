@@ -3,7 +3,7 @@
 # `if(AETHER_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(AETHER_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe hy4flash inkling2 ernie55 gemma4 glm5next)
+set(AETHER_BUILTIN_MODELS qwen4exp deepseek41 qwen35 qwen35moe museglimmer hy4flash inkling2 ernie55 gemma4 glm5next)
 
 # AETHER_MODELS: defaults to "qwen4exp;deepseek41" when unset.
 set(AETHER_MODELS "" CACHE STRING

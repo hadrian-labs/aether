@@ -67,7 +67,8 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 void gqa_decode_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
                      int64_t pos0, int T, float* scratch, int64_t max_cells, float* out, void* stream,
                      const int32_t* pos_dev = nullptr, KvInt8 q8 = {}, const float* gate_q = nullptr,
-                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr);
+                     uint16_t* gated16 = nullptr, KvFar far_kv = {}, const uint32_t* tree_mask = nullptr,
+                     int head_dim = 256, int64_t window = 0, int64_t cap = 0);
 /// (gate_q, gated16: also each head's output times sigmoid of its gate, q_full [T][n_head][512]'s second half, as bf16
 /// rows [T][n_head * 256] into gated16 (bitwise attn_gate, then rounded); `out` may then be null.)
 /// One window of each of several sequences (a batch window's segments) in one launch: segment k's rows follow segment
@@ -104,13 +105,13 @@ struct AttnSegKv {
 /// Number of 16-row tiles per CTA (`1` or `2`) for `gqa_decode_attn_segs_dev` given the batch's total tile counts at
 /// `NTL=1` (`tiles1`) and `NTL=2` (`tiles2`), KV capacity (`max_cells`), and cache format (`i8`, `f4`). Callers pack
 /// `AttnBatchMeta::tile0` in `16 * ntl`-row tiles and pass the same `ntl` to `gqa_decode_attn_segs_dev`.
-int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4);
+int gqa_decode_segs_dev_ntl(int tiles1, int tiles2, int64_t max_cells, bool i8, bool f4, int head_dim = 256);
 /// gqa_decode_attn_segs reading segment bounds, positions and cache addresses from device memory (`meta`, `kv[k * kv_stride]`),
 /// so captured graphs depend only on `(rows, total_tiles, ntl)` rather than session composition. Bitwise gqa_decode_attn_segs.
 void gqa_decode_attn_segs_dev(const float* q, int n_head, int n_kv, int rows, int total_tiles, const AttnBatchMeta* meta,
                               const AttnSegKv* kv, int kv_stride, bool i8, bool f4, float* scratch, int64_t max_cells,
                               float* out, void* stream, const float* gate_q = nullptr, uint16_t* gated16 = nullptr,
-                              int ntl = 1);
+                              int ntl = 1, int head_dim = 256, int64_t window = 0, int64_t cap = 0);
 /// gqa_decode_attn for a block drafter's rows: head width 128 or 256, row t at position pos0 + t sees positions
 /// [max(min_pos, pos0 + t - window + 1), hi) (not causal), position p in cache cell p % cap. `block`: every row sees the
 /// first row's window, [max(min_pos, pos0 - window + 1), hi) (a drafter whose block shares its anchor's window). `q8`: the
@@ -160,6 +161,13 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
 /// The prompt chunk's form on an int8 cache: BF16 queries and BF16 output rows (the same arithmetic; the output rounded once).
 void gqa_prompt_attn_bf16(const uint16_t* q, int n_head, int n_kv, int64_t pos0, int64_t T, uint16_t* out, void* stream,
                           KvInt8 q8, float* split_scratch = nullptr, size_t split_floats = 0, KvFar far_kv = {});
+/// Prompt chunk attention for head_dim = 128 (fp16 or int8 KV cache, optional sliding window and cyclic cap).
+void gqa_prompt_attn_hd128(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                           int64_t pos0, int64_t T, float* out, void* stream, KvInt8 q8 = {}, KvFar far_kv = {},
+                           int64_t window = 0, int64_t cap = 0);
+void gqa_prompt_attn_hd128_bf16(const uint16_t* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                                int64_t pos0, int64_t T, uint16_t* out, void* stream, KvInt8 q8 = {}, KvFar far_kv = {},
+                                int64_t window = 0, int64_t cap = 0);
 /// The normalized 256-point Hadamard transform of each row of a K8V5 attention output (rows of head_dim 256), applied
 /// once after attention: the values were stored rotated, so the mixed output is rotated back. Its own inverse.
 void kv8_rotate_rows(float* x, int64_t rows, void* stream);

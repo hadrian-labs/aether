@@ -61,8 +61,13 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
     const size_t ng = (size_t) m.n_gdn;
-    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
-                               (alt ? 0 : ng * st.gdn_floats * 4);
+    uint64_t swa_bytes = 0;
+    if (pooled)
+        for (int il : m.attn_layer)
+            if (g.layer_swa(il, m.o.max_context))
+                swa_bytes += session_layer_bytes(g, il, m.o.max_context, m.o.kv_format(), 0);
+    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) +
+                               swa_bytes - (alt ? 0 : ng * st.gdn_floats * 4);
     // with the KV pool the session's own buffers are a fixed region of the pool too, mapped while the slot holds a
     // conversation (kv_back), so an idle slot costs nothing
     if (pooled) {
@@ -117,6 +122,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     if (pooled) {
         std::vector<uint64_t> per;
         for (int i = 0; i < m.n_attn; ++i) {
+            if (g.layer_swa(m.attn_layer[(size_t) i], m.o.max_context)) continue;   // SWA ring buffers live in the fixed arena
             if (m.o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
             else if (m.o.kv_quantized())
                 per.insert(per.end(), {kernels::kv_code_bytes(kv_row, m.o.kv_fp4), kernels::kv_code_bytes(kv_row, m.o.kv_fp4),
@@ -127,26 +133,31 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         if (!per.empty() && st.pooled.add_cells(per, m.o.max_context, cells_at, err) == 0) return false;
     }
     // a per-position cache of `per_cell` bytes a cell: from the arena (its first n_near cells), or the pool range's next
-    const auto cache = [&](uint64_t per_cell, uint64_t n_cells) -> void* {
-        if (!pooled) return st.arena.take_bytes((size_t) (per_cell * n_cells));
+    const auto cache = [&](uint64_t per_cell, uint64_t n_cells, bool use_pool) -> void* {
+        if (!use_pool) return st.arena.take_bytes((size_t) (per_cell * n_cells));
         return cells_at[cell_next++];
     };
     for (int i = 0; i < m.n_attn; ++i) {
+        const int il = m.attn_layer[(size_t) i];
+        const bool is_swa = g.layer_swa(il, m.o.max_context);
+        const bool use_pool = pooled && !is_swa;
+        const int64_t cap = g.layer_cap(il, m.o.max_context);
+        const int64_t l_near = is_swa ? cap : near_cells;
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
-        if (n_far > 0) far_view(st.far_kv.back());
+        if (n_far > 0 && !is_swa) far_view(st.far_kv.back());
         if (m.o.kv_quantized()) {
             const bool f4 = m.o.kv_fp4;
             q8.fp4 = f4;
             q8.k8v5 = m.o.kv_k8v5;
             if (m.o.kv_k8v5) {
-                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) near_cells);
+                q8.k = (int8_t*) cache(kernels::kv8_key_bytes(kv_row), (uint64_t) l_near, use_pool);
+                q8.v = (int8_t*) cache(kernels::kv8_value_bytes(kv_row), (uint64_t) l_near, use_pool);
             } else {
-                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
-                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) near_cells);
+                q8.k = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) l_near, use_pool);
+                q8.v = (int8_t*) cache(kernels::kv_code_bytes(kv_row, f4), (uint64_t) l_near, use_pool);
+                q8.ks = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) l_near, use_pool);
+                q8.vs = (uint16_t*) cache(kernels::kv_scale_bytes(kv_row, f4), (uint64_t) l_near, use_pool);
             }
             st.kc.push_back(nullptr);
             st.vc.push_back(nullptr);
@@ -155,15 +166,15 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
                 return false;
             }
         } else {
-            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
-            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) near_cells));
+            st.kc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) l_near, use_pool));
+            st.vc.push_back((uint16_t*) cache(kv_row * 2, (uint64_t) l_near, use_pool));
         }
-        q8.cs = st.pooled.stride();   // (the fp16 caches' too)
+        q8.cs = use_pool ? st.pooled.stride() : 0;   // SWA ring buffers in arena are contiguous (stride 0)
         st.kq.push_back(q8);
     }
     if (mtp) {
-        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
+        st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context, pooled);
+        st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context, pooled);
         st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
@@ -868,7 +879,12 @@ protected:
             cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
         if (st_.hid)
             cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
-        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+        const size_t hl_cols = (size_t) m_.w.head.rows;
+        if (hl_cols == (size_t) g_.n_vocab)
+            cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+        else
+            cudaMemcpy2DAsync(st_.logits, (size_t) g_.n_vocab * sizeof(float), b.hl + row * hl_cols, hl_cols * sizeof(float),
+                              (size_t) g_.n_vocab * sizeof(float), T, cudaMemcpyDeviceToDevice, v.stream);
         pend_pos_ = r.pos;
         pend_T_ = r.n_tokens;
         if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -1231,21 +1247,35 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
-            cs_now = ls.pooled.stride();
+            const bool is_swa = !mtp && ls.kq[j].cs == 0 && !ls.pooled.empty();
+            cs_now = mtp ? ls.pooled.stride() : ls.kq[j].cs;
+            int64_t save_pos = positions;
+            if (!mtp && i < (size_t) g_.attn_layers()) {
+                int ai_cnt = 0;
+                for (int il = 0; il < g_.n_layers; ++il)
+                    if (g_.kinds[(size_t) il] == Mixer::Attention) {
+                        if ((size_t) ai_cnt++ == i) {
+                            const int64_t cap = g_.layer_cap(il, m_.o.max_context);
+                            if (cap < m_.o.max_context) save_pos = std::min<int64_t>(positions, cap);
+                            break;
+                        }
+                    }
+            }
+            (void) is_swa;
             const bool quant = !mtp && m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
             core::ConversationKv k;
             k.format = quant ? (k5 ? 4 : q_format()) : 1;
-            k.cells = positions;
+            k.cells = save_pos;
             k.heads = g_.n_kv;
             k.head_dim = g_.head_dim;
             k.page_size = 1;
-            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+            const size_t rows = (size_t) save_pos * (quant ? q_row() : row_bytes(false));
+            const size_t vrows = (size_t) save_pos * (quant ? v_row() : row_bytes(false));
             const size_t row_one = quant ? q_row() : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+            const size_t split = (size_t) std::min<int64_t>(f.at, save_pos) * row_one;
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, save_pos) * (quant ? v_row() : row_bytes(false));
             bool ok;
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];
@@ -1281,18 +1311,30 @@ public:
             size_t j = i;
             const SessionState& ls = mtp ? st_ : kv_state(j);
             const core::OnDevice on(ls.dev);
-            cs_now = ls.pooled.stride();
+            cs_now = mtp ? ls.pooled.stride() : ls.kq[j].cs;
+            int64_t load_pos = positions;
+            if (!mtp && i < (size_t) g_.attn_layers()) {
+                int ai_cnt = 0;
+                for (int il = 0; il < g_.n_layers; ++il)
+                    if (g_.kinds[(size_t) il] == Mixer::Attention) {
+                        if ((size_t) ai_cnt++ == i) {
+                            const int64_t cap = g_.layer_cap(il, m_.o.max_context);
+                            if (cap < m_.o.max_context) load_pos = std::min<int64_t>(positions, cap);
+                            break;
+                        }
+                    }
+            }
             const bool quant = !mtp && m_.o.kv_quantized();
             const bool k5 = !mtp && m_.o.kv_k8v5;
             const core::ConversationKv& k = kv[i];
             if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
                 return fail(m_.o.arch + ": a parked conversation has other caches");
-            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
+            const size_t rows = (size_t) load_pos * (quant ? q_row() : row_bytes(false));
+            const size_t vrows = (size_t) load_pos * (quant ? v_row() : row_bytes(false));
             const size_t row_one = quant ? q_row() : row_bytes(false);
             const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
+            const size_t split = (size_t) std::min<int64_t>(f.at, load_pos) * row_one;
+            const size_t vsplit = (size_t) std::min<int64_t>(f.at, load_pos) * (quant ? v_row() : row_bytes(false));
             bool ok;
             if (quant) {
                 const kernels::KvInt8& q = ls.kq[j];

@@ -112,6 +112,10 @@ public:
     static constexpr int64_t kStreamAllMinCap = 16384;
     static void set_stream_all_min(int64_t tokens);
 
+    /// The bits the NVFP4 experts' activations are read at on the FP4 tensor cores: 4 (one FP4 term) or 8 (two); before
+    /// init, which sizes the buffers by it.
+    static void set_act_bits(int bits);
+
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
     /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
     static void set_ring_depth(int slots);

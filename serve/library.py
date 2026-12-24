@@ -22,7 +22,7 @@ from serve.engine.pack_reader import ModelFile
 from serve.util.telemetry import _Nvml, _load_nvml
 
 KNOWN_ARCHES = frozenset({
-    "qwen4exp", "qwen35", "qwen35moe", "inkling2", "deepseek41",
+    "qwen4exp", "qwen35", "qwen35moe", "museglimmer", "inkling2", "deepseek41",
     "gemma4", "ernie55", "glm5next", "glm5-next", "hy4flash", "hy_v4_flash",
 })
 
@@ -37,6 +37,7 @@ SCAN_BUDGET_S = 2.5                     # cap wall time of a single library scan
 ARCH_LABELS = {
     "qwen4exp": "Qwen4 MoE",
     "qwen35": "Qwen3.5",
+    "museglimmer": "Muse-Glimmer",
     "inkling2": "Inkling-2",
     "deepseek41": "DeepSeek-V4.1",
     "gemma4": "Gemma 4",

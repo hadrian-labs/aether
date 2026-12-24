@@ -417,6 +417,7 @@ struct GemmArgs {
     float cg, cu;             // FLAT SWIGLU: the softcaps (each applied when > 0)
     float swiglu_limit;       // FLAT SWIGLU: optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit])
     int gelu;                 // FLAT SWIGLU: the tail-scaled GELU gate in place of the SwiGLU
+    int bf16;                 // the 256-row tiles: dst_f16 takes BF16 rows
 };
 
 // The weight row behind B tile row sr of block rb: 128 consecutive rows, or (SWIGLU) the block's 64 gate rows and the
@@ -759,11 +760,21 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
     }
 }
 
+// Two values as BF16 or FP16 bits
+__device__ __forceinline__ uint32_t pack16(float x, float y, bool bf16) {
+    if (bf16) {
+        const __nv_bfloat162 v = __floats2bfloat162_rn(x, y);
+        return *reinterpret_cast<const uint32_t*>(&v);
+    }
+    const __half2 v = __floats2half2_rn(x, y);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
-    const int rb = blockIdx.x, y = blockIdx.y;
+    const int rb = blockIdx.x, y = a.blk_off[0] + (int) blockIdx.y;
     if (y >= a.blk_off[a.n]) return;
     int lo = 0, hi = a.n;
     while (hi - lo > 1) {
@@ -890,12 +901,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
             if (SWIGLU && a.dst_f16) {
                 uint16_t* out = a.dst_f16 + (row0 + t) * a.ld_dst + rb * 128 + warp_n * 32 + 2 * tig;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const __half2 h2 = __floats2half2_rn(
+                for (int r = 0; r < 4; ++r)
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = pack16(
                         flat_gate(a, acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, inv_cg, inv_cu),
-                        flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu));
-                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&h2);
-                }
+                        flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu), a.bf16 != 0);
             } else if (SWIGLU) {
                 float* out = a.dst + (row0 + t) * a.ld_dst + rb * 128 + warp_n * 32 + 2 * tig;
 #pragma unroll
@@ -907,10 +916,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                 const int64_t orow = a.dst_ids ? a.dst_ids[row0 + t] : row0 + t;
                 uint16_t* out = a.dst_f16 + orow * a.ld_dst + rb * kRows256 + warp_n * 64 + 2 * tig;
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const __half2 h2 = __floats2half2_rn(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
-                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&h2);
-                }
+                for (int r = 0; r < 8; ++r)
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = pack16(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g, a.bf16 != 0);
             } else {
                 const int64_t orow = a.dst_ids ? a.dst_ids[row0 + t] : row0 + t;
                 float* out = a.dst + orow * a.ld_dst + rb * kRows256 + warp_n * 64 + 2 * tig;
@@ -1081,12 +1088,13 @@ __global__ __launch_bounds__(kThreads, 1) void batch_gemm_kernel(const BatchGemm
 }
 
 // Single-pass BF16 -> FP4 quantizer for cols = 640 or 512 (NBL = 2 or 1): reads each row once into registers (half the traffic of FP32
-// and no second global load), placing tiles directly at tile_off[lo] for rows [bounds[0], bounds[n]).
-template <int kCols, bool HAD = false>
+// and no second global load), placing tiles directly at tile_off[lo] for rows [bounds[0], bounds[n]).  TWO: quantize's two terms,
+// where a scale too small to invert reads as zero.
+template <int kCols, bool HAD = false, bool TWO = false>
 __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ bounds,
                                          const int32_t* __restrict__ tile_off, int n, uint8_t* __restrict__ a4,
                                          float* __restrict__ gs) {
-    constexpr int kNb = kCols / 16, kNkt = kCols / kKTile, kNbl = (kNb + 31) / 32;
+    constexpr int kNb = kCols / 16, kTerms = TWO ? 2 : 1, kNkt = kCols / kKTile * kTerms, kNbl = (kNb + 31) / 32;
     const int64_t r0 = bounds[0], r1 = bounds[n];
     const int lane = threadIdx.x & 31;
     const int64_t warp_id = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1130,7 +1138,11 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
         for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
         const float g = amax * (1.0f / (6.0f * 448.0f));
         if (lane == 0) gs[pos] = g;
-        const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+        const auto inverse = [](float v) {
+            const float i = v > 0.0f ? 1.0f / v : 0.0f;
+            return TWO && !isfinite(i) ? 0.0f : i;
+        };
+        const float inv_g = amax > 0.0f ? inverse(g) : 0.0f;
         uint8_t* tbase = a4 + tile * ((int64_t) kNkt * kAStage);
 #pragma unroll
         for (int i = 0; i < kNbl; ++i) {
@@ -1138,13 +1150,22 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
             if (b >= kNb) continue;
             const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(bm[i] * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
             const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-            const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+            const float inv = sd > 0.0f ? inverse(sd * g) : 0.0f;
             uint32_t w[2];
             e2m1_block(xv[i], inv, w);
-            const int kt = b / 8, lb = (b % 8) * 8;
+            const int kt = b / 8 * kTerms, lb = (b % 8) * 8;
             uint8_t* ktp = tbase + (int64_t) kt * kAStage;
             *(uint2*) (ktp + rr * 64 + swz(rr, lb)) = make_uint2(w[0], w[1]);
             ktp[kACodeBytes + rr * 8 + (b % 8)] = (uint8_t) sb;
+            if constexpr (TWO) {
+                const float m2 = e2m1_residual(xv[i], w, sd * g);
+                const __nv_fp8_storage_t sb2 = __nv_cvt_float_to_fp8(m2 * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+                const float sd2_g = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb2, __NV_E4M3))) * g;
+                e2m1_block(xv[i], inverse(sd2_g), w);
+                ktp += kAStage;
+                *(uint2*) (ktp + rr * 64 + swz(rr, lb)) = make_uint2(w[0], w[1]);
+                ktp[kACodeBytes + rr * 8 + (b % 8)] = (uint8_t) sb2;
+            }
         }
     }
 }
@@ -1662,8 +1683,12 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
     if (tokens <= 0) return;
     const unsigned grid = (unsigned) ((tokens + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (two) {
-        if (cols == 2304) quantize_kernel<5, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    if (two && had16) {
+        if (cols == 2560) quantize_kernel<5, true, true, float, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+        else if (cols == 2048) quantize_kernel<4, true, true, float, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+        else { aether::log::error("aether", "prefill fp4 had16: %lld token columns (two terms)", (long long) cols); std::exit(1); }
+    } else if (two) {
+        if (cols == 2560 || cols == 2304) quantize_kernel<5, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2048) quantize_kernel<4, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2816) quantize_kernel<6, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 1536) quantize_kernel<3, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
@@ -1724,6 +1749,10 @@ void run(const Product& p, void* stream) {
             std::exit(1);
         }
         const bool wide = p.two && p.w_rows % kRows256 == 0;
+        if (p.dst_bf16 && !wide) {
+            aether::log::error("aether", "prefill fp4: BF16 rows come from the 256-row two-term tiles only");
+            std::exit(1);
+        }
         if (p.w_cols % 64 || (!wide && (p.w_cols / 64 * 36) % 8)) {
             aether::log::error("aether", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
                                (long long) p.w_cols);
@@ -1731,7 +1760,8 @@ void run(const Product& p, void* stream) {
         }
         GemmArgs a{};
         a.w_off = p.w_off; a.w_cols = (int) p.w_cols; a.half = (int) (p.w_rows / 2); a.a4 = (const uint8_t*) p.a4;
-        a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.dst_f16 = p.dst_f16; a.ld_dst = p.ld_dst;
+        a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.ld_dst = p.ld_dst;
+        a.dst_f16 = p.dst_bf16 ? p.dst_bf16 : p.dst_f16; a.bf16 = p.dst_bf16 != nullptr;
         a.tail_off = p.tail_off;
         a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) ((p.two ? 2 : 1) * p.w_cols / 2) : nullptr;
         a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
@@ -1783,6 +1813,19 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     if (kN <= 0 || kFF <= 0) { aether::log::error("aether", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0], nr = bh[n] - r0;
+    if (g.two) {
+        Batch b;
+        b.n = n;
+        b.bounds = g.bounds_dev + i0; b.tile_off = g.toh; b.blk_off = g.blk; b.ids = g.ids;
+        b.a4x = g.a4x; b.gsx = g.gsx; b.tokens = g.tokens; b.total_rows = nr;
+        b.down_off = g.down_off; b.tail_off = g.tail_off;
+        b.h_bf16 = reinterpret_cast<uint16_t*>(g.h) - r0 * kFF; b.a4h = g.a4h; b.gsh = g.gsh; b.dm = g.dm;
+        b.n_embd = kN; b.ff = kFF; b.had16 = g.had16;
+        b.two = true; b.blobs = g.blobs + i0;
+        plan_blocks(b.bounds, n, g.toh, g.blk, stream);   // the run's own tiles and blocks
+        run_batch(b, stream);
+        return;
+    }
     int64_t maxr = 0;
     for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
     Product gu;   // gate/up from the token planes, straight to this run's H rows
@@ -1814,6 +1857,17 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
     return runs;
 }
 
+// The batch's BF16 H to its FP4 planes
+static void quantize_batch(const Batch& b, unsigned grid, cudaStream_t s) {
+    const auto go = [&](auto* kernel) { kernel<<<grid, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh); };
+    if (b.two) {
+        if (b.ff == 512) go(b.had16 ? quantize_bf16_kernel<512, true, true> : quantize_bf16_kernel<512, false, true>);
+        else go(b.had16 ? quantize_bf16_kernel<640, true, true> : quantize_bf16_kernel<640, false, true>);
+    } else if (b.ff == 512) go(b.had16 ? quantize_bf16_kernel<512, true> : quantize_bf16_kernel<512>);
+    else go(b.had16 ? quantize_bf16_kernel<640, true> : quantize_bf16_kernel<640>);
+    ck(cudaGetLastError(), "quantize_bf16");
+}
+
 void run_batch(const Batch& b, void* stream) {
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (b.n > kMaxBatch) {
@@ -1826,6 +1880,22 @@ void run_batch(const Batch& b, void* stream) {
     const int64_t blocks = max_blocks(b.total_rows, b.n);
     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
 
+    if (b.two) {
+        if (!b.blobs) { aether::log::error("aether", "prefill fp4: a two-term batch needs its blob table"); std::exit(1); }
+        Product p;
+        p.n = b.n; p.blobs = b.blobs; p.bounds = b.bounds; p.blk_off = b.blk_off; p.blocks = blocks; p.two = true;
+        Product gu = p;
+        gu.w_rows = 2 * kFF; gu.w_cols = kN; gu.a4 = b.a4x; gu.gs = b.gsx; gu.ids = b.ids; gu.tokens = b.tokens;
+        gu.swiglu = true; gu.tail_off = b.tail_off; gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF;
+        run(gu, stream);
+        quantize_batch(b, qblocks, s);
+        Product dn = p;
+        dn.w_off = b.down_off; dn.w_rows = kN; dn.w_cols = kFF; dn.a4 = b.a4h; dn.gs = b.gsh; dn.tile_off = b.tile_off;
+        dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN;
+        run(dn, stream);
+        return;
+    }
+
     if (tma_fits(kN, kFF)) {
         tma::Args a{};
         for (int j = 0; j < b.n; ++j) a.blob[j] = b.blob[j];
@@ -1835,14 +1905,7 @@ void run_batch(const Batch& b, void* stream) {
         a.a4s = (const uint8_t*) b.a4x + (size_t) b.tokens * (size_t) (kN / 2);
         a.gs = b.gsx; a.h = b.h_bf16; a.ld = kFF; a.tail_off = b.tail_off;
         tma::launch<true>(a, 2 * kFF, 0, b.total_rows, s);
-        if (b.had16) {
-            if (kFF == 512) quantize_bf16_kernel<512, true><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-            else quantize_bf16_kernel<640, true><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-        } else {
-            if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-            else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-        }
-        ck(cudaGetLastError(), "quantize_bf16");
+        quantize_batch(b, qblocks, s);
         a.rows = kN; a.half = 0; a.k = kFF;
         a.a4 = (const uint8_t*) b.a4h; a.a4s = nullptr; a.gs = b.gsh; a.h = nullptr; a.dm = b.dm; a.ld = kN;
         a.dm16 = b.dm16;
@@ -1861,14 +1924,7 @@ void run_batch(const Batch& b, void* stream) {
     gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF; gu.tail_off = b.tail_off;
     launch_batch<true, true>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
 
-    if (b.had16) {
-        if (kFF == 512) quantize_bf16_kernel<512, true><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-        else quantize_bf16_kernel<640, true><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-    } else {
-        if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-        else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-    }
-    ck(cudaGetLastError(), "quantize_bf16");
+    quantize_batch(b, qblocks, s);
 
     BatchGemmArgs dn{};
     for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];

@@ -40,6 +40,7 @@ using namespace detail;
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
+int g_fp4_terms = 1;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
@@ -252,11 +253,13 @@ bool fp4_pack() {
     return any;
 }
 size_t fp4_x_bytes(size_t tokens, int64_t /*ne*/) {
-    return al256(fp4::token_bytes((int64_t) tokens, N)) + al256(tokens * sizeof(float));
+    return al256(fp4::token_bytes((int64_t) tokens, fp4_terms() * N)) + al256(tokens * sizeof(float));
 }
 size_t fp4_h_bytes(size_t rows) {
-    return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
-           al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
+    const size_t tables = fp4_terms() == 2 ? al256((size_t) 3 * (MMQ_GROUP + 1) * 4) + al256(MMQ_GROUP * sizeof(unsigned long long))
+                                           : al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
+    return al256(fp4::a4_bytes((int64_t) rows, fp4_terms() * FF, MMQ_GROUP)) +
+           al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) + tables;
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
@@ -330,8 +333,9 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t gu_f = std::max<size_t>(qt * K * 2 * FF, (grp_b + 3) / 4);
         const size_t h_f = std::max({qt * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
         const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert));
-        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), FF, (int) n_expert)) +
-                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float));
+        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), fp4_terms() * FF, (int) n_expert)) +
+                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float)) +
+                                (fp4_terms() == 2 ? al256(fp4::kMaxBatch * sizeof(unsigned long long)) : 0);
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
     }
@@ -383,23 +387,26 @@ Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t /*n_expert*/) {
     Fp4Ptrs p;
     uint8_t* x = (uint8_t*) xq;
     p.a4x = x;
-    p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
+    p.gsx = (float*) (x + al256(fp4::token_bytes(T, fp4_terms() * N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
     const size_t hrows = group_rows_cap((size_t) T);
-    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, FF, MMQ_GROUP)));
+    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, fp4_terms() * FF, MMQ_GROUP)));
     p.toh = (int32_t*) ((uint8_t*) p.gsh + al256(fp4::scale_count((int64_t) hrows, MMQ_GROUP) * 4));
     p.rel = p.toh + (MMQ_GROUP + 1);
+    p.blk = p.rel + (MMQ_GROUP + 1);
+    p.blobs = (unsigned long long*) ((uint8_t*) p.toh + al256((size_t) 3 * (MMQ_GROUP + 1) * 4));
     return p;
 }
 Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert) {
     Fp4FusedPtrs p;
     uint8_t* x = (uint8_t*) xq;
     p.a4x = x;
-    p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
+    p.gsx = (float*) (x + al256(fp4::token_bytes(T, fp4_terms() * N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
-    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, FF, (int) n_expert)));
+    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, fp4_terms() * FF, (int) n_expert)));
+    p.blobs = (unsigned long long*) ((uint8_t*) p.gsh + al256(fp4::scale_count(T * K, (int) n_expert) * sizeof(float)));
     p.grp = gu;
     uint8_t* g = (uint8_t*) gu + al256(fused::group_bytes(T * K, (int) n_expert));
     p.tile_off = (int32_t*) g;
@@ -592,7 +599,15 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
     return mixed;
 }
 
+void Prefill::Impl::fp4_tokens(int64_t T, void* a4, float* gs, void* stream) {
+    const bool had16 = aether::kernels::cpu::expert_layout().nvfp4_hadamard == 16;
+    if (fp4_terms() == 2) fp4::quantize_tokens(mixed32(T, stream), T, N, N, a4, gs, stream, true, had16);
+    else if (mixed32_ok) fp4::quantize_tokens(mixed, T, N, N, a4, gs, stream, false, had16);
+    else fp4::quantize_tokens_f16(mixed_h, T, N, N, a4, gs, stream, had16);
+}
+
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_act_bits(int bits) { g_fp4_terms = bits == 8 ? 2 : 1; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
