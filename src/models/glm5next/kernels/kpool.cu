@@ -8,7 +8,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
 __global__ void kpool_compress_kernel(const float* __restrict__ key, const float* __restrict__ gate,
@@ -105,4 +105,4 @@ void kpool_compress(const float* key, const float* gate, const float* ape, float
                                                                               head_dim);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

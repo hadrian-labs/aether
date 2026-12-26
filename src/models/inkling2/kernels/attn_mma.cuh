@@ -2,7 +2,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::inkling2::attn_mma {
+namespace basalt::models::inkling2::attn_mma {
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x2(unsigned& r0, unsigned& r1, const void* p) {
@@ -22,4 +22,4 @@ __device__ __forceinline__ void mma16816(float (&c)[4], unsigned a0, unsigned a1
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-}  // namespace aether::models::inkling2::attn_mma
+}  // namespace basalt::models::inkling2::attn_mma

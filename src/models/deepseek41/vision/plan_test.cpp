@@ -1,13 +1,13 @@
 // src/models/deepseek41/vision/plan_test.cpp - CPU unit tests for DeepSeek-V4.1 vision plan_image and image_patches
 // bounds clamping (merge <= 0, max_tokens < 4, extreme aspect ratios, degenerate inputs).
-#include "aether/models/deepseek41/vision.hpp"
+#include "basalt/models/deepseek41/vision.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <tuple>
 #include <vector>
 
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 
@@ -90,7 +90,7 @@ int main() {
 
     // 6. image_patches on a valid image and on degenerate inputs.
     {
-        aether::vision::Image img;
+        basalt::vision::Image img;
         img.w = 64;
         img.h = 48;
         img.rgb.assign((size_t) img.w * (size_t) img.h * 3, 127);
@@ -102,7 +102,7 @@ int main() {
         check(all_finite, "image_patches produces finite [-1, 1] patch rows");
 
         // Degenerate image / plan clears rows safely.
-        aether::vision::Image empty;
+        basalt::vision::Image empty;
         image_patches(empty, pl, rows);
         check(rows.empty(), "empty image clears rows");
 

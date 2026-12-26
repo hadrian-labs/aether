@@ -3,7 +3,7 @@
 
 #include <cstdio>
 
-using namespace aether::models::deepseek41::prefillp;
+using namespace basalt::models::deepseek41::prefillp;
 
 static int g_fail = 0;
 #define CHECK(c)                                                          \
@@ -14,8 +14,104 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+static void early_experts() {
+    using Plan = EarlyExperts;
+    constexpr int n = Plan::kSlots;
+    CHECK(Plan::limit(-32, false) == 0 && Plan::limit(0, false) == 0 && Plan::limit(31, false) == 0);
+    CHECK(Plan::limit(32, false) == 1 && Plan::limit(32 * n - 1, false) == n - 1);
+    CHECK(Plan::limit(32 * n, false) == n && Plan::limit(kHomeChunk, false) == n);
+    CHECK(Plan::limit(32, true) == 0 && Plan::limit(kHomeChunk, true) == 0);
+    // A repeated prediction can claim only one destination, even with a partially filled buffer.
+    uint8_t src[2 * n] = {}, dst[n] = {};
+    Plan partial;
+    for (int i = 0; i < n; ++i) partial.slots[i].dst = dst + i;
+    partial.slots[0] = {7, src + 7, dst};
+    partial.slots[1] = {7, src + 7, dst + 1};
+    partial.slots[2] = {4, src + 4, dst + 2};
+    partial.match({1, 7, 9}, 3);
+    CHECK(partial.slots[1].ready(0, 7, src + 7));
+    CHECK(partial.slots[1].dst == dst);
+    for (int i = 0; i < n; ++i) {
+        if (i != 1) CHECK(!partial.slots[i].src);
+        for (int j = 0; j < i; ++j) CHECK(partial.slots[i].dst != partial.slots[j].dst);
+    }
+    // The row budget can end the first launch before the expert limit. The next launch uses the other buffer.
+    for (int first : {1, 4, kStageExperts - 1, kStageExperts}) {
+        Plan plan;
+        std::vector<int> used;
+        for (int i = 0; i < n; ++i) {
+            used.push_back(i);
+            plan.slots[i] = {n - i - 1, src + n - i - 1, dst + i};
+        }
+        plan.match(used, first);
+        for (int i = 0; i < n; ++i) {
+            const auto& slot = plan.slots[i];
+            const int e = i < first ? i : i - kStageExperts + first;
+            if (i < first || i >= kStageExperts) {
+                CHECK(slot.ready(i / kStageExperts, e, src + e));
+                CHECK(slot.dst == dst + n - 1 - e);
+            } else {
+                CHECK(!slot.src && slot.dst);
+            }
+            for (int j = 0; j < i; ++j) CHECK(slot.dst != plan.slots[j].dst);
+        }
+    }
+    // Even IDs are predicted in reverse order. Odd IDs need their own free slots.
+    for (int count : {0, 1, kStageExperts - 1, kStageExperts, kStageExperts + 1, n - 1, n, n + 1}) {
+        std::vector<int> used;
+        for (int e = 0; e < count; ++e) used.push_back(e);
+        Plan plan;
+        for (int i = 0; i < n; ++i) {
+            const int e = 2 * (n - i - 1);
+            plan.slots[i] = {e, src + e, dst + i};
+        }
+        plan.match(used, std::min(count, kStageExperts));
+        bool taken[n] = {};
+        for (int i = 0; i < n; ++i) {
+            const auto& slot = plan.slots[i];
+            CHECK(slot.dst != nullptr);
+            if (!slot.dst) continue;
+            const auto at = slot.dst - dst;
+            CHECK(at >= 0 && at < n && !taken[at]);
+            if (at >= 0 && at < n) taken[at] = true;
+            const int group = i / kStageExperts;
+            const bool hit = i < count && i % 2 == 0;
+            CHECK(slot.ready(group, i, src + i) == hit);
+            if (hit) CHECK(at == n - 1 - i / 2);
+            CHECK(!slot.ready(group, i, src + i + 1));  // changed RAM backing
+            CHECK(!slot.ready(group, i + 1, src + i));  // short first launch
+            CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
+        }
+    }
+}
+
 int main() {
+    early_experts();
     constexpr uint64_t GiB = 1ull << 30;
+    // Unaligned mixed-size experts must neither read outside the pack section nor
+    // overwrite a neighbouring slot, even with both ends on different pages.
+    {
+        constexpr uint64_t page = 4096, section = 123, length = 32 * page, largest = 3 * page + 1;
+        for (const uint64_t bytes : {page - 1, page, page + 1, largest}) {
+            for (uint64_t left = 0; left < 2 * page; ++left) {
+                for (uint64_t off : {section + left, section + length - bytes - left}) {
+                    const auto s = file_span(section, length, off, bytes, page);
+                    CHECK(s.offset >= section && s.offset + s.bytes <= section + length);
+                    CHECK(s.offset + s.skip == off && s.skip + bytes <= s.bytes);
+                    CHECK(s.bytes <= file_stride(largest, page));
+                    if (left >= page) CHECK(s.offset % page == 0 && s.bytes % page == 0);
+                }
+            }
+        }
+        for (const uint64_t slot : {page, page + 1, largest, 3792 * page}) {
+            const int pieces = file_pieces(slot, page);
+            const uint64_t need = file_stride(slot, page) * kFileBanks * kFileBatch;
+            CHECK(pieces <= kRingPieces && (uint64_t) pieces * slot >= need);
+            CHECK((uint64_t) (pieces - 1) * slot < need);
+        }
+        CHECK(file_pieces(0, page) == kRingPieces);
+        CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
+    }
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
         constexpr int kLayers = 40, kSkip = 20, kWin = 128;
@@ -91,11 +187,11 @@ int main() {
 
     // give-back: a short context keeps what it has; a long one drops to the kept positions
     const std::vector<int> ratios = {2, 2, 2, 1};
-    CHECK(keep_positions(1000, ratios, aether::models::deepseek41::CacheFormat::Fp8) == 1000);
-    CHECK(keep_positions(kKeepPositions, ratios, aether::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
-    CHECK(keep_positions(kKeepPositions + 4096, ratios, aether::models::deepseek41::CacheFormat::Fp8) == kKeepPositions + 4096);   // too little to free
-    CHECK(keep_positions(700000, ratios, aether::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
-    CHECK(keep_positions(1048576, ratios, aether::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
+    CHECK(keep_positions(1000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == 1000);
+    CHECK(keep_positions(kKeepPositions, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
+    CHECK(keep_positions(kKeepPositions + 4096, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions + 4096);   // too little to free
+    CHECK(keep_positions(700000, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
+    CHECK(keep_positions(1048576, ratios, basalt::models::deepseek41::CacheFormat::Fp8) == kKeepPositions);
 
     // Engram layer ordering: picture rows skip Engram completely (nothing staged or timed); text rows sort & filter by n_run
     {
@@ -123,6 +219,133 @@ int main() {
         CHECK(plan_chunk_tokens(0, 0, 404, false) == 404);
         CHECK(plan_chunk_tokens(0, 0, 4096, true) == 4096);
         CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
+    }
+
+    // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;
+    // main-heavy hands smallest-ne RAM experts to peer; zero/invalid rates safely no-op.
+    {
+        const double link = 63.0e9, rows = 2.1e6;
+        const uint64_t blob = 9500000ull;
+        // 1) Peer holds 200 large experts, main has 0 VRAM / 80 RAM experts -> pulls largest-ne from peer
+        std::vector<StqPeerItem> peer_heavy(200, {300, blob});
+        for (size_t i = 0; i < 40; ++i) peer_heavy[i].rows = 800;
+        std::vector<StqPeerItem> ram_light(80, {150, blob});
+        const StqPeerSplit s1 =
+            plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_heavy, ram_light);
+        CHECK(s1.pull_from_peer > 0);
+        CHECK(s1.give_from_ram == 0);
+        // 2) Main holds 240 RAM experts, peer holds only 40 -> hands smallest-ne RAM experts to peer
+        std::vector<StqPeerItem> peer_small(40, {180, blob});
+        std::vector<StqPeerItem> ram_heavy(240, {220, blob});
+        const StqPeerSplit s2 =
+            plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
+        CHECK(s2.pull_from_peer == 0);
+        CHECK(s2.give_from_ram > 0 && s2.give_from_ram < ram_heavy.size());
+        // 3) Asymmetric weak peer (1/4 compute) receives fewer RAM experts than symmetric peer
+        const StqPeerSplit s3 = plan_stq_peer_split(link, link * 0.5, rows, rows * 0.25, 16384, 5120, 24, true, 0.0,
+                                                    0.0, peer_small, ram_heavy);
+        CHECK(s3.give_from_ram < s2.give_from_ram);
+        // 4) Non-positive rates safely return 0 moves
+        const StqPeerSplit s4 =
+            plan_stq_peer_split(0.0, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, peer_small, ram_heavy);
+        CHECK(s4.pull_from_peer == 0 && s4.give_from_ram == 0);
+        // 5) Peer-side reduction: with VRAM-resident main + peer-heavy experts, pulls fewer than unreduced (P2P capped at [T])
+        const StqPeerSplit s5_unred = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                          0.0, peer_heavy, {}, /*peer_reduce=*/false);
+        const StqPeerSplit s5_red = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 180.0 * 550.0,
+                                                        0.0, peer_heavy, {}, /*peer_reduce=*/true);
+        CHECK(s5_red.pull_from_peer < s5_unred.pull_from_peer);
+        // 6) Split-mode offload (empty peer_items, main-VRAM items with from_ram=false): offloads ~35-50% to idle partner
+        std::vector<StqPeerItem> split_vram(384, {340, blob, /*from_ram=*/false});
+        const StqPeerSplit s6 = plan_stq_peer_split(link, link, rows, rows, 16384, 5120, 24, true, 0.0, 0.0, {},
+                                                    split_vram, /*peer_reduce=*/true);
+        CHECK(s6.pull_from_peer == 0);
+        CHECK(s6.give_from_ram > 100 && s6.give_from_ram < 250);
+        // 7) Split-mode with weaker partner offloads fewer experts than symmetric partner
+        const StqPeerSplit s7 = plan_stq_peer_split(link, link * 0.5, rows, rows * 0.25, 16384, 5120, 24, true, 0.0,
+                                                    0.0, {}, split_vram, /*peer_reduce=*/true);
+        CHECK(s7.give_from_ram < s6.give_from_ram);
+    }
+
+    // STQ peer prefill reserve: covers at least the smallest chunk candidate's footprint + runtime slack + tier slack
+    // across both uniform and mixed-rate v8 packs (issue #2622).
+    {
+        StqPeerDims sp;
+        sp.n_embd = 5120;
+        sp.n_ff = 1536;
+        sp.max_tokens = kMaxChunk;
+        sp.max_rows = (int64_t) kMaxChunk * 8;
+        sp.max_blob_bytes = 10ull << 20;
+        sp.fused_scratch_bytes = 2ull << 20;
+        sp.fused_plan_bytes = 64;
+
+        const uint64_t fp_min = stq_peer_footprint(sp, kStqPeerMinChunkRows);
+        const uint64_t fp_max = stq_peer_footprint(sp, 2048);
+        const uint64_t res = stq_peer_reserve_bytes(sp);
+        CHECK(fp_min > (448ull << 20));   // the old flat 448 MiB constant was already smaller than footprint(512)
+        CHECK(fp_max > fp_min);
+        CHECK(res == fp_min + kStqPeerSlackBytes + kStqPeerTierSlackBytes);
+        // After open_slots/allocator overhead up to kStqPeerTierSlackBytes, open()'s check still passes.
+        CHECK(res - kStqPeerTierSlackBytes >= fp_min + kStqPeerSlackBytes);
+
+        // Larger mixed-rate v8 blob grows the reserve by 2 * delta (double-buffered d_blob_[2]).
+        StqPeerDims v8 = sp;
+        v8.max_blob_bytes = 35ull << 20;
+        CHECK(stq_peer_reserve_bytes(v8) - res == 2 * (v8.max_blob_bytes - sp.max_blob_bytes));
+
+        // Optional peer-side reduction buffers grow footprint(with_acc=true) without changing the required reserve.
+        const uint64_t fp_acc = stq_peer_footprint(sp, kStqPeerMinChunkRows, /*with_acc=*/true);
+        const uint64_t acc_delta = (uint64_t) sp.max_tokens * (uint64_t) sp.n_embd * 4 + 2 * (uint64_t) sp.max_rows * 4;
+        CHECK(fp_acc == fp_min + acc_delta);
+        CHECK(stq_peer_reserve_bytes(sp) == res);
+
+        // FP16-only activation mode halves d_x_ and omits the FP32-only fused scratch/plan buffers.
+        const uint64_t fp_f16 = stq_peer_footprint(sp, kStqPeerMinChunkRows, /*with_acc=*/false, /*fp16_x=*/true);
+        const uint64_t f16_save =
+            (uint64_t) sp.max_tokens * (uint64_t) sp.n_embd * 2 + sp.fused_scratch_bytes + sp.fused_plan_bytes;
+        CHECK(fp_min - fp_f16 == f16_save);
+
+        // Tight peer VRAM geometry: 5120 x 2304, 16384-token chunk, 11 MiB max blob, with available peer VRAM slightly
+        // below the FP32 512-row footprint + slack. Without fp16_x fallback open() declines; with allow_fp16_x=true it
+        // opens at full 2048 chunk_rows without costing any peer decode slots.
+        StqPeerDims ds = sp;
+        ds.n_ff = 2304;
+        ds.max_blob_bytes = 11ull << 20;
+        const uint64_t avail_tight = 562ull << 20;
+        const uint64_t ds_fp32_min = stq_peer_footprint(ds, kStqPeerMinChunkRows, false, false);
+        CHECK(ds_fp32_min + kStqPeerSlackBytes > avail_tight);
+        const StqPeerConfig no_fb = stq_peer_pick_config(ds, avail_tight, /*enable_reduce=*/false, /*allow_fp16_x=*/false);
+        CHECK(no_fb.chunk_rows == 0);
+        const StqPeerConfig with_fb = stq_peer_pick_config(ds, avail_tight, /*enable_reduce=*/false, /*allow_fp16_x=*/true);
+        CHECK(with_fb.chunk_rows == 2048);
+        CHECK(!with_fb.with_acc);
+        CHECK(with_fb.fp16_x);
+
+        // When ample VRAM is free, FP32 d_x_ is still chosen (unchanged behavior).
+        const StqPeerConfig ample = stq_peer_pick_config(ds, 1024ull << 20, /*enable_reduce=*/false, /*allow_fp16_x=*/true);
+        CHECK(ample.chunk_rows == 2048);
+        CHECK(!ample.fp16_x);
+
+        // With enable_reduce=true, keeps peer-side reduction via fp16_x when FP32+acc would spill over avail.
+        const uint64_t fp_acc_f16 = stq_peer_footprint(ds, 512, /*with_acc=*/true, /*fp16_x=*/true);
+        const uint64_t fp_acc_f32 = stq_peer_footprint(ds, 512, /*with_acc=*/true, /*fp16_x=*/false);
+        CHECK(fp_acc_f16 < fp_acc_f32);
+        const StqPeerConfig red_fb =
+            stq_peer_pick_config(ds, fp_acc_f16 + kStqPeerSlackBytes, /*enable_reduce=*/true, /*allow_fp16_x=*/true);
+        CHECK(red_fb.chunk_rows == 512);
+        CHECK(red_fb.with_acc);
+        CHECK(red_fb.fp16_x);
+
+        // Truly insufficient VRAM still declines cleanly.
+        const StqPeerConfig oom = stq_peer_pick_config(ds, 128ull << 20, /*enable_reduce=*/true, /*allow_fp16_x=*/true);
+        CHECK(oom.chunk_rows == 0);
+
+        // Invalid dimensions yield 0.
+        StqPeerDims bad = sp;
+        bad.max_tokens = 0;
+        CHECK(stq_peer_footprint(bad, kStqPeerMinChunkRows) == 0);
+        CHECK(stq_peer_reserve_bytes(bad) == 0);
+        CHECK(stq_peer_pick_config(bad, 1024ull << 20, true, true).chunk_rows == 0);
     }
 
     if (g_fail) return 1;

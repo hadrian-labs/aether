@@ -4,16 +4,16 @@
 
 #include "tap.hpp"
 
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/models/qwen4exp/shape.hpp"
-#include "aether/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include <algorithm>
 #include <chrono>
 #include <string>
 
-namespace aether::prefill::detail {
+namespace basalt::prefill::detail {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
@@ -21,13 +21,19 @@ constexpr float EPS = 1e-6f;
 // `sync_dims` copies them in at each entry (init, bytes_needed, layout_fits), before anything here is read.
 struct Dims {
     int64_t N, D, C, ZV, HV, FF, NH, IDXD, IDXQ, SFF, LR, K, NE;   // SFF: the gated MLP besides the experts (the shared expert's width, a dense model's)
-    constexpr explicit Dims(const aether::models::qwen4exp::Shape& s)
+    constexpr explicit Dims(const basalt::models::qwen4exp::Shape& s)
         : N(s.embd), D(4 * s.embd), C(s.conv()), ZV(s.value()), HV(s.gdn_v), FF(s.ff), NH(s.heads), IDXD(s.idx_dim), IDXQ(s.idx_q()), SFF(s.ff),
           LR(s.lr), K(10), NE(512) {}
 };
-inline Dims g_dims{aether::models::qwen4exp::kFlash};
+inline Dims g_dims{basalt::models::qwen4exp::kFlash};
 inline void sync_dims(const core::ModelGeometry& g) {
-    g_dims = Dims(aether::models::qwen4exp::active_shape());
+    g_dims = Dims(basalt::models::qwen4exp::active_shape());
+    if (g.ssm_v_heads > 0) {
+        g_dims.HV = g.ssm_v_heads;
+        g_dims.C = g.ssm_conv_channels;
+        g_dims.ZV = g.ssm_value_dim;
+    }
+    if (g.n_head > 0) g_dims.NH = g.n_head;
     g_dims.FF = g.n_ff;               // the experts' width (a dense model's gated MLP is read from SFF)
     g_dims.SFF = g.ffn_width();
     g_dims.K = g.n_expert_used;       // experts the router picks per token (0: a dense model)
@@ -38,7 +44,7 @@ inline const int64_t &N = g_dims.N, &D = g_dims.D, &C = g_dims.C, &ZV = g_dims.Z
                      &NE = g_dims.NE;
 constexpr int64_t HC = 4;
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
-inline int64_t MAXBLOB() { return (int64_t) aether::kernels::cpu::expert_layout().max_blob; }
+inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
 // copied into again only once the group that read it has run
 constexpr int STAGE = 32;
@@ -99,4 +105,4 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
 extern double g_pinned_share;
-}  // namespace aether::prefill::detail
+}  // namespace basalt::prefill::detail

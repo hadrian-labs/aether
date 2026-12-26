@@ -1,27 +1,24 @@
-// src/platform/process.cpp - see include/aether/platform/process.hpp.
-#include "aether/platform/process.hpp"
+// src/platform/process.cpp - see include/basalt/platform/process.hpp.
+#include "basalt/platform/process.hpp"
 
-#include "aether/core/progress.hpp"
-#include "aether/platform/file.hpp"
-#include "aether/platform/system.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
-#include <condition_variable>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
-#include "aether/platform/win.hpp"
+#include "basalt/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY, _O_WRONLY, _O_RDONLY
 #include <io.h>      // _open_osfhandle, _read, _write, _close
 #else
@@ -34,7 +31,7 @@
 #include <unistd.h>
 #endif
 
-namespace aether::platform {
+namespace basalt::platform {
 
 std::string quote_arg(const std::string& s) {
     // An argument list is one string here, so an argument that holds a space or a quote has to be quoted and its
@@ -291,100 +288,9 @@ bool pipe_write_all(int fd, const void* data, size_t n) {
     return true;
 }
 
-#if defined(_WIN32)
-namespace {
-// Dedicated blocking ReadFile reader for stdin (fd 0) when it is an anonymous pipe: eliminates PeekNamedPipe + Sleep(10)
-// 15.6 ms timer-tick wakeup latency after idle periods while using 0% CPU while blocked.
-class WinStdinPipeReader {
-public:
-    static WinStdinPipeReader* get_for_fd(int fd) {
-        if (fd != 0) return nullptr;
-        static WinStdinPipeReader reader;
-        return reader.active() ? &reader : nullptr;
-    }
-
-    bool wait_readable(int timeout_ms) {
-        std::unique_lock<std::mutex> lk(mu_);
-        auto ready = [&] { return head_ < tail_ || eof_; };
-        if (ready()) return true;
-        if (timeout_ms < 0) {
-            cv_.wait(lk, ready);
-            return true;
-        }
-        return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
-    }
-
-    int64_t read(void* dst, size_t n) {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return head_ < tail_ || eof_; });
-        const size_t avail = tail_ - head_;
-        if (avail == 0) {
-            if (err_ != 0) { errno = EIO; return -1; }
-            return 0;
-        }
-        const size_t take = std::min(n, avail);
-        std::memcpy(dst, buf_.data() + head_, take);
-        head_ += take;
-        if (head_ == tail_) { head_ = tail_ = 0; }
-        else if (head_ > 65536) {
-            const size_t rem = tail_ - head_;
-            std::memmove(buf_.data(), buf_.data() + head_, rem);
-            head_ = 0;
-            tail_ = rem;
-        }
-        return (int64_t) take;
-    }
-
-private:
-    WinStdinPipeReader() {
-        const HANDLE h = (HANDLE) _get_osfhandle(0);
-        if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE) return;
-        h_ = h;
-        active_ = true;
-        buf_.reserve(65536);
-        std::thread([this] { pump(); }).detach();
-    }
-
-    bool active() const { return active_; }
-
-    void pump() {
-        char tmp[16384];
-        for (;;) {
-            DWORD got = 0;
-            const BOOL ok = ReadFile(h_, tmp, (DWORD) sizeof tmp, &got, nullptr);
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!ok || got == 0) {
-                const DWORD e = ok ? 0 : GetLastError();
-                if (e != 0 && e != ERROR_BROKEN_PIPE && e != ERROR_HANDLE_EOF) err_ = (int) e;
-                eof_ = true;
-                cv_.notify_all();
-                return;
-            }
-            if (tail_ + got > buf_.size()) buf_.resize(tail_ + got);
-            std::memcpy(buf_.data() + tail_, tmp, got);
-            tail_ += got;
-            cv_.notify_all();
-        }
-    }
-
-    HANDLE h_ = INVALID_HANDLE_VALUE;
-    bool active_ = false;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::vector<char> buf_;
-    size_t head_ = 0, tail_ = 0;
-    bool eof_ = false;
-    int err_ = 0;
-};
-}  // namespace
-#endif
-
 int64_t pipe_read(int fd, void* dst, size_t n) {
     if (fd < 0) { errno = EBADF; return -1; }
     if (n == 0) return 0;
-#if defined(_WIN32)
-    if (WinStdinPipeReader* r = WinStdinPipeReader::get_for_fd(fd)) return r->read(dst, n);
-#endif
     for (;;) {
 #if defined(_WIN32)
         const unsigned chunk = (unsigned) std::min<size_t>(n, (size_t) INT_MAX);
@@ -400,9 +306,12 @@ int64_t pipe_read(int fd, void* dst, size_t n) {
 bool pipe_wait_readable(int fd, int timeout_ms) {
     if (fd < 0) return true;
 #if defined(_WIN32)
-    if (WinStdinPipeReader* r = WinStdinPipeReader::get_for_fd(fd)) return r->wait_readable(timeout_ms);
     const HANDLE h = (HANDLE) _get_osfhandle(fd);
     if (h == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_PIPE) return true;
+    // An anonymous pipe cannot be waited on, so it is polled. A plain Sleep rounds up to the system timer's tick (15.6 ms
+    // by default), which each command of a request would wait out. Within 2 s of the last bytes (the rest of a request's
+    // commands) a high-resolution waitable timer polls every millisecond without raising the system's timer rate; an
+    // idle pipe is polled at the plain tick as before.
     constexpr auto kBurst = std::chrono::seconds(2);
     thread_local const HANDLE tick =
         CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -467,6 +376,16 @@ int child_wait(Child& c, int timeout_ms) {
         return -1;   // ECHILD: there is nothing left to wait for
     }
 #endif
+}
+
+std::string child_exit_diagnostic(int status) {
+    if (status == -1) return {};
+#if defined(_WIN32)
+    // The loader can return STATUS_DLL_NOT_FOUND before the child writes any log.
+    if (static_cast<uint32_t>(status) == 0xC0000135u)
+        return "exit status 0xC0000135 (a required DLL was not found). Check the CUDA runtime libraries and PATH.";
+#endif
+    return "exit status " + std::to_string(status);
 }
 
 void child_terminate(Child& c) {
@@ -565,7 +484,7 @@ struct CrashBuf {
 // `with_memory` is false in a POSIX signal handler: the Linux reading opens and parses /proc files, which is not
 // async-signal-safe.
 void append_crash_stage(CrashBuf& b, bool with_memory) noexcept {
-    const auto& p = aether::core::progress();
+    const auto& p = basalt::core::progress();
     const char* where = p.where.load(std::memory_order_relaxed);
     const int64_t detail = p.detail.load(std::memory_order_relaxed);
     const int64_t chunk = p.chunk.load(std::memory_order_relaxed);
@@ -610,7 +529,7 @@ void write_crash_backtrace() noexcept {
     const USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
     if (n > 0) {
         CrashBuf b;
-        b.puts("aether crash: error: backtrace:");
+        b.puts("basalt crash: error: backtrace:");
         for (USHORT i = 0; i < n; ++i) {
             b.putc(' ');
             b.put_hex((uintptr_t) frames[i]);
@@ -627,7 +546,7 @@ void write_crash_backtrace() noexcept {
 void on_terminate() noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
         CrashBuf b;
-        b.puts("aether crash: error: unhandled exception (");
+        b.puts("basalt crash: error: unhandled exception (");
         try {
             if (const std::exception_ptr ep = std::current_exception()) std::rethrow_exception(ep);
             b.puts("unknown exception");
@@ -664,7 +583,7 @@ LONG WINAPI on_win_exception(EXCEPTION_POINTERS* ep) noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed) && ep != nullptr && ep->ExceptionRecord != nullptr) {
         const EXCEPTION_RECORD* r = ep->ExceptionRecord;
         CrashBuf b;
-        b.puts("aether crash: error: ");
+        b.puts("basalt crash: error: ");
         b.puts(win_exception_name(r->ExceptionCode));
         b.puts(" (");
         b.put_hex((uint32_t) r->ExceptionCode, 8);
@@ -688,7 +607,7 @@ LONG WINAPI on_win_exception(EXCEPTION_POINTERS* ep) noexcept {
 void on_win_abort(int) noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
         CrashBuf b;
-        b.puts("aether crash: error: SIGABRT");
+        b.puts("basalt crash: error: SIGABRT");
         append_crash_stage(b, true);
         b.putc('\n');
         write_crash_line(b);
@@ -710,7 +629,7 @@ const char* posix_signal_name(int sig) noexcept {
 void on_crash_signal(int sig, siginfo_t* info, void*) noexcept {
     if (!g_crash_logged.exchange(true, std::memory_order_relaxed)) {
         CrashBuf b;
-        b.puts("aether crash: error: ");
+        b.puts("basalt crash: error: ");
         b.puts(posix_signal_name(sig));
         if (info != nullptr && info->si_code > 0 && info->si_addr != nullptr) {   // a fault, not a sent signal
             b.puts(" at ");
@@ -800,4 +719,4 @@ int exec_replacing(const std::vector<std::string>& argv) {
 #endif
 }
 
-}  // namespace aether::platform
+}  // namespace basalt::platform

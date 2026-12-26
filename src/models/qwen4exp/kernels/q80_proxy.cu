@@ -1,20 +1,20 @@
-// src/models/qwen4exp/kernels/q80_proxy.cu - see include/aether/models/qwen4exp/kernels/q80_proxy.hpp.
+// src/models/qwen4exp/kernels/q80_proxy.cu - see include/basalt/models/qwen4exp/kernels/q80_proxy.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose one-column Q8_0 x q8_1 dot the exact rows repeat.
-#include "aether/models/qwen4exp/kernels/q80_proxy.hpp"
-#include "aether/kernels/dp4a.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/head_proxy.cuh"
-#include "aether/kernels/q80p.cuh"
+#include "basalt/models/qwen4exp/kernels/q80_proxy.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/head_proxy.cuh"
+#include "basalt/kernels/q80p.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int WARP = 32, BPR = 80;   // a row of n_in 2560: 80 blocks of 32
@@ -164,7 +164,7 @@ __global__ void __launch_bounds__(kRowWarps * WARP) q80_rows_kernel(const uint8_
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "%s: %s", what, cudaGetErrorString(e));
+        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -201,7 +201,7 @@ bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1,
 void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                    void* stream) {
     if (n_in != BPR * 32 || n_out <= 0 || !weights || !rows || !x_q8_1 || !y) {
-        aether::log::error("aether", "q80_mmvq_rows: unsupported shape (n_in %d, n_out %d)", n_in, n_out);
+        basalt::log::error("basalt", "q80_mmvq_rows: unsupported shape (n_in %d, n_out %d)", n_in, n_out);
         std::exit(1);
     }
     launch_pdl(q80_rows_kernel, dim3((unsigned) ((n_out + kRowWarps - 1) / kRowWarps)), dim3(kRowWarps * WARP), 0,
@@ -239,4 +239,4 @@ void q80_to_q40(const void* q80, void* q40, int64_t n_blocks, void* stream) {
         (const uint8_t*) q80, (uint8_t*) q40, (long long) n_blocks);
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

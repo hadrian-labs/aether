@@ -1,8 +1,8 @@
 // src/program/serve/request_image.cpp - what every model checks once the prompt's images are placed.
-#include "aether/protocol.hpp"
+#include "basalt/protocol.hpp"
 #include "request.hpp"
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
 Flow Request::begin_quality_gate(const std::string& base, const std::string& out, int most_rows) {
     ppl = nullptr;
@@ -29,20 +29,21 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
 }
 
 Flow Request::prepare_prompt() {
+    runtime_.admit_backed = 0;   // zero first: a missed record refuses every respell instead of trusting the last request's
     if (const Flow flow = prepare_image(); flow != Flow::proceed) return flow;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;   // a slot's request: its own max_new
     if (from_text && req_clip) {
         const int64_t room = ctx - 8 - n;
         if (room < 1) {
-            aether::protocol::emit_text(aether::protocol::context_no_room_line((long long) n, (long long) ctx));
+            basalt::protocol::emit_text(basalt::protocol::context_no_room_line((long long) n, (long long) ctx));
             runtime_.admit_slot = -1;
             return Flow::next;
         }
         want = std::min<long long>(want, (long long) room);
     }
     if (ctx < 8 || n > ctx - 8 || want > ctx - 8 - n) {
-        aether::protocol::emit_text(aether::protocol::context_overflow_line((long long) n, want, (long long) ctx,
+        basalt::protocol::emit_text(basalt::protocol::context_overflow_line((long long) n, want, (long long) ctx,
                                                                             runtime_.admit_slot));
         runtime_.admit_slot = -1;
         return Flow::next;
@@ -54,4 +55,4 @@ Flow Request::prepare_prompt() {
     return admit_room();
 }
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

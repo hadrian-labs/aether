@@ -1,20 +1,21 @@
-// src/model/route_flags.cpp - see aether/model/route_flags.hpp.
-#include "aether/model/route_flags.hpp"
+// src/model/route_flags.cpp - see basalt/model/route_flags.hpp.
+#include "basalt/model/route_flags.hpp"
 
-#include "aether/log.hpp"
-#include "aether/model/flags.hpp"
-#include "aether/program/options.hpp"
+#include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
+#include "basalt/model/flags.hpp"
+#include "basalt/program/options.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 
-namespace aether::model {
+namespace basalt::model {
 namespace {
 constexpr int kRouteTailSkipMaxK = 16;   // the most routed experts per token of any model's router
 }  // namespace
 
-bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& code) {
-    if (a == "--route-tail-skip") {   // the value is optional: an integer when one follows
+void read_route_flag(Flag flag, FlagArgs& args, RouteFlags& r, int& code) {
+    if (flag == Flag::route_tail_skip) {   // the value is optional: an integer when one follows
         r.tail_skip = RouteFlags::kTailSkipBare;
         if (args.peek() != nullptr) {
             char* e = nullptr;
@@ -22,14 +23,14 @@ bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& 
             if (e != args.peek() && *e == '\0') {
                 args.take();
                 if (v < 1 || v >= kRouteTailSkipMaxK) {
-                    aether::log::error("aether", "--route-tail-skip: R must be 1..k-1 (k: the model's routed experts per token)");
+                    basalt::log::error("basalt", "--route-tail-skip: R must be 1..k-1 (k: the model's routed experts per token)");
                     code = 2;
-                    return true;
+                    return;
                 }
                 r.tail_skip = (int) v;
             }
         }
-    } else if (a == "--route-prior") {   // the value is optional: a number in (0, 16] when one follows
+    } else if (flag == Flag::route_prior) {   // the value is optional: a number in (0, 16] when one follows
         r.prior = RouteFlags::kPriorBare;
         if (args.peek() != nullptr) {
             char* e = nullptr;
@@ -37,17 +38,14 @@ bool parse_route_flag(const std::string& a, FlagArgs& args, RouteFlags& r, int& 
             if (e != args.peek() && *e == '\0') {
                 args.take();
                 if (!(v > 0.0f && v <= 16.0f)) {
-                    aether::log::error("aether", "--route-prior: LAMBDA must be in (0, 16]");
+                    basalt::log::error("basalt", "--route-prior: LAMBDA must be in (0, 16]");
                     code = 2;
-                    return true;
+                    return;
                 }
                 r.prior = v;
             }
         }
-    } else {
-        return false;
     }
-    return true;
 }
 
 std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, float prior_bare, const char* area) {
@@ -55,12 +53,12 @@ std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, floa
     if (r.prior == RouteFlags::kPriorBare) r.prior = prior_bare;
     if (r.tail_skip != 0) {
         if (top_k < 2) {
-            aether::log::error(area, "--route-tail-skip needs the model's routed experts per token");
+            basalt::log::error(area, "--route-tail-skip needs the model's routed experts per token");
             return 2;
         }
         if (r.tail_skip == RouteFlags::kTailSkipBare) r.tail_skip = top_k - 1;
         if (r.tail_skip >= top_k) {
-            aether::log::error(area, "--route-tail-skip: R must be 1..%d (the model routes %d experts per token)", top_k - 1, top_k);
+            basalt::log::error(area, "--route-tail-skip: R must be 1..%d (the model routes %d experts per token)", top_k - 1, top_k);
             return 2;
         }
     }
@@ -76,4 +74,4 @@ std::optional<int> finish_route_flags(program::CommonOptions& o, int top_k, floa
     return std::nullopt;
 }
 
-}  // namespace aether::model
+}  // namespace basalt::model

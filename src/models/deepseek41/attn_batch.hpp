@@ -1,15 +1,15 @@
 // src/models/deepseek41/attn_batch.hpp - attention of a chunk of prompt tokens for one layer.
 #pragma once
 
-#include "aether/models/deepseek41/attn.hpp"
-#include "aether/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/attn.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 
 class DsModel;
 
@@ -42,4 +42,4 @@ std::unique_ptr<AttnBatch> make_attn_batch(const DsModel& model, const AttnCache
 uint64_t attn_batch_fixed_bytes(CacheFormat format);
 uint64_t attn_batch_token_bytes();
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

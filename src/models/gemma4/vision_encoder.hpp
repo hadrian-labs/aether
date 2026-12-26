@@ -1,9 +1,9 @@
 // src/models/gemma4/vision_encoder.hpp - the image encoder on the model's card, as the session drives it.
 #pragma once
 
-#include "aether/core/model_file.hpp"
-#include "aether/vision/encoder_cuda.hpp"
-#include "aether/vision/encoder_region.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
+#include "basalt/vision/encoder_region.hpp"
 #include "models/gemma4/vision.hpp"
 
 #include <cstddef>
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 /// --vision (dynamic): the projector of the pack's `vision/mmproj` section staged once in page-locked RAM. It holds no VRAM
 /// at rest: a request's pictures get one device region (the weights before the tower's layers, two layers streamed through
@@ -36,8 +36,9 @@ public:
     /// The device bytes of the region a request's pictures take.
     size_t region_bytes() const;
 
-    /// A picture file's rows [cells][n_embd] (the cells in raster order); opens the region when none is open.
-    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, std::string& err);
+    /// A picture file's rows [cells][n_embd] (the cells in raster order); opens the region when none is open. `w` and
+    /// `h` take the size the processor read the picture at (the plan's), so the server can tell what the encoder kept.
+    bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err);
     /// The region goes back to the driver and its room to the lender.
     void release() { region_.release(); }
 
@@ -50,4 +51,4 @@ private:
     int patch_ = 0, k_ = 0, max_cells_ = 0;
 };
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

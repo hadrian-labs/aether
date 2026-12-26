@@ -33,13 +33,10 @@ class Shared:
         self.health_loading_503 = False               # --health-loading 503: /health answers 503 while a model loads
         self.host_names: set[str] = set(LOOPBACK_NAMES)
         self.telemetry = None
-        self.config_entries: list[dict] = []          # the --config file's "models", as written, for /api/salty/config
-        self.library_dirs: list[str] = []             # --models-dir folders for the web console library
-        self.initial_model_dirs: list[str] = []       # parent folders of CLI --model files for first-run discovery
-        self.bind_host: str = "127.0.0.1"
-        self.bind_port: int = 8080
-        self.engine_bin: str | None = None
-        self.mock_engine: bool = False
+        self.settings_view: dict = {}                 # the --config file and command line, secrets dropped, for /api/salty/config
+        self.config_editor = None                     # the changes the console's Salty may propose to it (config_edit)
+        self.config_text = None                       # the same file as text, for the console's config editor (config_text)
+        self.build: dict | None = None                # the engine binary's {"version", "commit"} (--version); None: unknown
 
 
 @dataclass
@@ -121,7 +118,7 @@ class Registry:
         """A model row of /v1/models for a slot with no Service: straight from the config, with its state. The
         model's own facts (its effort tiers, read from its file) wait for its registration."""
         status = {"value": FAILED, "error": slot.error} if slot.state == FAILED else {"value": STARTING}
-        row = {"id": slot.name, "object": "model", "created": int(created), "owned_by": "aether",
+        row = {"id": slot.name, "object": "model", "created": int(created), "owned_by": "basalt",
                "status": status, "meta": {"n_ctx": slot.max_context}}
         if slot.max_context:
             row["context_length"] = slot.max_context

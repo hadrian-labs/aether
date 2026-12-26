@@ -1,289 +1,188 @@
-<p align="center">
-  <img src="docs/assets/hadrian-labs-banner.png" alt="Hadrian Labs" width="100%">
-</p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-# Aether
+Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
+on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
+(Arm64, sm_121), with what does not fit in VRAM
+(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
 
-[![Build & Release (CUDA 13.3)](https://github.com/hadrian-labs/aether/actions/workflows/release.yml/badge.svg)](https://github.com/hadrian-labs/aether/actions/workflows/release.yml) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+<p align="center"><img src="docs/img/frontend.webp" alt="The Basalt web UI while a reply streams" width="720"></p>
 
-A Blackwell-native (`sm_120` / `sm_121`) local inference engine for large Mixture-of-Experts models, and dense ones that fit the GPU, on consumer NVIDIA GPUs, maintained by [Hadrian Labs](https://github.com/hadrian-labs).
+**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
-Aether pairs native Blackwell tensor-core execution with mixed-precision per-expert MoE kernels, fused register-level Block-16 Hadamard transforms, optional per-head Q/K channel scaling, multi-GPU peer offloading with elastic KV growth, and a built-in Web Console plus OpenAI/Anthropic-compatible API server via `aether serve`.
-
-> **Blackwell-only (`sm_120` / `sm_121`):** Aether targets NVIDIA RTX 50-series and RTX PRO Blackwell GPUs (older architectures such as RTX 40-series are rejected at configure time). For universal `llama.cpp` / Ollama / LM Studio inference on any GPU, see [`Hadrian-Qwen4-35B-A3B-Compact-IQ4` (GGUF)](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Hadrian-Compact-IQ4-GGUF).
->
-> **Upstream Lineage:** Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3` as a whole. `v1.0.4` takes over single changes made there since: a set of fixes and the dense `STQ` kernels (see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
-
----
-
-## Key Capabilities
-
-- **Mixed Per-Expert `NVFP4 + MXFP8` (`v8`) Kernels (1-GPU & Multi-GPU Peer):** Device-side sub-plan splitting executes `NVFP4` and `MXFP8` experts natively on Blackwell tensor cores across both prefill (`W4A8` MMQ + `FP4`/`MXFP8` flat prefill) and decode, including multi-GPU peer offloading.
-- **Online Block-16 Walsh-Hadamard Transform:** Pure-register normalized `H_16 / 4` activation transform fused directly into NVFP4 prefill, decode tile, and peer kernels with zero extra global memory round-trips.
-- **Per-Head Q/K Channel Scaling (`KVC1`):** Optional `kv_scales` pack section applies reciprocal post-RoPE scaling to `Q` and `K` across 1-GPU, peer, and layer-split modes.
-- **Balanced 2-GPU Peer Striping & Elastic KV:** Slot-exact per-layer MoE striping, two-GPU `int8` bit-plane vocabulary screening for equal- or lower-bandwidth peer cards, and verified mixed-`v8` elastic KV growth out to `128K+` context.
-- **CUDA 13.2 `IQ{1..3}_S` Safety Fix:** Explicit shift-and-mask byte extraction (`packed_byte`) avoids the CUDA 13.2 `cicc` miscompilation bug on `IQ{1..3}_S` kernels for users compiling on CUDA 13.2.
-- **DeepSeek-V4.1 `STQ` Peer-in-Place Prefill & Hybrid Warm-RAM Tiering:** Compact variable-size warm-RAM packing alongside dynamic LRU slots, peer-in-place `STQ` prefill with concurrent CPU AVX-512 small-expert offload, device-resident `v8` descriptors, automatic asymmetric PCIe link guards, and WDDM-safe multi-GPU peer synchronization.
-- **Muse-Glimmer-1.5-30B (dense, new in `v1.0.4`):** The whole model runs on one 16 GB card from an `STQ` pack, with its `dflash2` drafter, thinking and tool calls. Text only for now.
-- **Self-Contained Serving & Web Console:** Single OpenAI & Anthropic API server (`aether serve`) with zero-CLI local `.aether` folder discovery, live pre-load VRAM fit estimation, guided load settings, Chat Studio (vision/code drop, saved history, Markdown export, sampling presets), one-click Claude Code / Cursor / Python connect snippets, and real-time VRAM/slot/TPS telemetry.
-
----
-
-## Measured Performance (`Aether v1.0.0`)
+Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
 
 <p align="center">
-  <img src="docs/assets/benchmark-throughput.png" alt="Aether v1.0.0 Decode Throughput and Cold Prefill Context Scaling on Consumer 16 GB Blackwell GPUs" width="100%">
+  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
+  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
+  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
 </p>
 
-Measured on **Qwen4-35B-A3B** ([`Qwen4-35B-A3B.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether), `32.81 GiB` incl. embedded BF16 vision; measured on bit-identical text/expert weights prior to appending the vision tower) via [`hadrian-labs/evals`](https://github.com/hadrian-labs/evals) (`eval.py speed` + `eval.py run`, `temperature=0`, `seed=42`, `thinking=off`, `INT8` KV, `dflash2` speculative drafter, `--ple-io ram`, verified `0%` cached cold prefill):
-
-> **Changed since these runs:** from `v1.0.4`, Qwen4 packs with `NVFP4` experts read long prompts with 8-bit activations by default. Answers stay closer to the full-precision model and prompts take about 3-7% longer. The prefill speeds below were measured at 4 bits: `--prefill-act-bits 4`.
-
-### Standardized Decode & Cold-Prefill Scaling (RTX 5060 Ti 16 GB)
-
-| Setup | Conv TG | Code TG | JSON TG | Prose TG | 2K Cold PP | 8K Cold PP | 16K Cold PP | 32K Cold PP | 64K Cold PP |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **1x 16 GB** (`PCIe Gen 5 x8`) | `145.3 tok/s` | `196.5 tok/s` | **`264.4 tok/s`** | **`119.0 tok/s`** | **`5,336 tok/s`** (`0.38s`) | **`8,147 tok/s`** (`1.02s`) | **`8,190 tok/s`** (`2.05s`) | **`7,231 tok/s`** (`4.67s`) | `7,312 tok/s` (`9.23s`) |
-| **2x 16 GB Peer** (`100%` VRAM) | **`189.9 tok/s`** | **`201.2 tok/s`** | `212.4 tok/s` | `102.4 tok/s` | `4,263 tok/s` (`0.47s`) | `6,743 tok/s` (`1.24s`) | `7,224 tok/s` (`2.33s`) | `7,178 tok/s` (`4.69s`) | **`7,808 tok/s`** (`8.64s`) |
-
-### Long-Context & Reliability Verification (`v1.0.0`, `2x 16 GB Peer`)
-
-- **NIAH Multi-Needle (`4K` to `128K` / `134,220` actual tokens, `INT8` KV):** **`100.0%`** (`45/45` needles across `15/15` trials; `128K` cold prefill at **`7,355 tok/s`** and decode at **`216.1 tok/s`**).
-- **Coding, Instruction Following & Tool Use (`1,138` consecutive requests, `0` errors):** **`85.98%`** HumanEval+ (`363.8 tok/s` med), **`76.19%`** MBPP+ (`277.6 tok/s` med), **`78.19%`** prompt-strict / **`82.62%`** prompt-loose IFEval (`n=541`), and **`92.50%`** (`37/40`) JSON Schema & OpenAI Tool-Calling.
-- **Full Model Quality Benchmarks & Raw Ledger:** See the [`Qwen4-35B-A3B-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) model card and `eval_results.json`.
-- **Blackwell Kernel Roofline & Hardware SASS Counters:** See [docs/kernel-benchmarks.md](docs/kernel-benchmarks.md) (reproducible via `aether-kernel-bench`: `91.5%` GDDR7 peak decode, `90.5%` peak / `+1.1%` delta with fused `H_16 / 4`, `85.5%` peak mixed-`v8` CUDA Graph + PDL, `0` register spill).
-
----
+Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
 
 ## Requirements
 
-- **GPU:** NVIDIA Blackwell (`sm_120` RTX 50-series / RTX PRO Blackwell, or `sm_121`)
-- **CUDA Toolkit:** `13.0` or newer (**`13.3+` recommended**)
-- **Compiler:** Visual Studio 2022+ Build Tools (Windows) or GCC 12+ / Clang 17+ (Linux), CMake `3.24+`, Ninja
-- **Python:** **`3.12+`** (recommended inside a local `.venv`, which `bin/aether serve` detects automatically)
-- **Host RAM:** `32 GB` minimum for 35B MoE models on 16 GB GPUs (default NVMe `--ple-io direct`); `48-64 GB+` if using `--ple-io ram`
+- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
+- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
+- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1) and CUDA 13.4+ ([Arm64](docs/arm64.md#windows-on-arm)).
+- An NVIDIA driver of the R580 branch or newer, and the CUDA 13 toolkit (or its cuBLAS package): Basalt loads cuBLAS at run time.
+- To build: CMake 3.30+ with Ninja and GCC 13+ on Linux, or Visual Studio 2022+ with its C++ workload on Windows.
+- Enough system RAM for the experts that do not fit in VRAM.
+- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
+- For the v0.9.0 Windows archives, install the
+  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+  matching the archive (x64 or Arm64). Without it, even `basalt.exe doctor` can exit silently with `0xC0000135`.
+  Current source builds link the MSVC runtime statically by default.
 
----
+## Quick start
 
-## Prebuilt Releases (Recommended)
+Either unpack a prebuilt archive (Linux and Windows, x64 and Arm64) from a
+[release](https://github.com/jesdga95/basalt/releases) and make the server's Python environment in its folder with
+[uv](https://docs.astral.sh/uv/getting-started/installation/):
 
-Prebuilt **Windows x64** and **Linux x86_64** archives compiled with **CUDA 13.3** (`qwen4exp;inkling2;deepseek41;museglimmer`, `sm_120`) are published on the [Releases page](https://github.com/hadrian-labs/aether/releases) with `SHA256SUMS.txt`.
+Use a **v0.8.0 or newer** prebuilt archive for the commands below. Replace `X.Y.Z` and the platform with the
+folder name you unpacked. Run `uv sync` in the folder containing `pyproject.toml`, `uv.lock` and `serve/`.
+If uv cannot find `pyproject.toml`, check whether you are inside `bin/` or one level above the extracted folder.
 
-1. Extract the release archive and keep `bin/aether` (or `bin\aether.exe`) inside the extracted folder.
-2. Create a local Python 3.12+ virtual environment inside that folder:
-   - **Windows:** `python -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`
-   - **Linux:** `python3 -m venv .venv` then `.venv/bin/pip install -r requirements.txt`
-3. Make sure CUDA 13.x cuBLAS (`cublas64_13.dll` on Windows / `libcublas.so.13` on Linux) is available via your CUDA Toolkit 13.x `PATH` / `LD_LIBRARY_PATH` (or `pip install nvidia-cublas`, then add the folder that holds the library to that path).
+The v0.7.3 archive ships `requirements.txt`. Follow the [v0.7.3 instructions](https://github.com/jesdga95/basalt/blob/v0.7.3/README.md#quick-start)
+for that release or extract the newer archive into a fresh folder. Copying individual files from main mixes versions.
 
----
-
-## Building from Source
-
-### Windows (CUDA 13.x + Ninja)
-
-```cmd
-git clone https://github.com/hadrian-labs/aether.git
-cd aether
-build.bat
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+```sh
+cd basalt-vX.Y.Z-linux-x64
+uv sync                                 # .venv with the packages uv.lock pins, and a Python 3.12-3.14 if the machine has none
 ```
 
-This builds `bin\aether.exe` (default models: `qwen4exp;inkling2;deepseek41;museglimmer`; override via `set AETHER_MODELS=...` before running `build.bat`). Ensure your CUDA `bin\x64` folder is on `PATH` when running `bin\aether.exe`.
+Or build from source, which also makes `.venv` (and fetches uv when it is not installed):
 
-### Linux
-
-```bash
-git clone https://github.com/hadrian-labs/aether.git
-cd aether
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=120 \
-  -DAETHER_MODELS="qwen4exp;inkling2;deepseek41;museglimmer" \
-  -DBUILD_TESTING=OFF
-cmake --build build --target aether -j
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+```sh
+git clone https://github.com/jesdga95/basalt
+cd basalt
+cmake --workflow --preset release       # every model: bin/basalt, bin/basalt-bench, bin/basalt-vision, and .venv
 ```
 
-The built binary is written to `bin/aether`.
+Optional, to build only some models:
 
-> **Keep `bin/aether` inside the repo directory:** `aether serve` resolves `serve/`, `docs/`, and `data/profiles/` relative to the parent directory of `bin/`. Do not copy the binary standalone to `/usr/local/bin` or `C:\Windows`.
-
----
-
-## Quick Start
-
-### Published `.aether` Models (Prebuilt Out of the Box)
-
-- **Qwen4-35B-A3B (Full 4-Bit, 32 GB / 2x 16 GB Peer):** [`HadrianLabs/Qwen4-35B-A3B-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) (`32.81 GiB`, mixed `NVFP4 + MXFP8` + fused Block-16 Hadamard + embedded BF16 vision + `dflash2`).
-- **Qwen4-35B-A3B (Single-16 GB Zero-Spill):** [`HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether) (`27.38 GiB`, `STQ-PAIR1 v8` Trellis, `100%` VRAM on one 16 GB card + embedded BF16 vision + `dflash2`).
-- **Inkling-2-Mini (NVFP4 & Compact):** [`HadrianLabs/Inkling-2-Mini-Hadrian-Aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether) (`NVFP4` & `Compact` packs with vision + `dflash2`).
-- **DeepSeek-V4.1-Flash-1214 (`1.75 bpw` Variable-Rate `STQ-PAIR1`):** [`HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether`](https://huggingface.co/HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether) (`225.46 GiB`, `STQ-PAIR1 v8` routed experts + native MXFP4 Engram + `dspark` drafter + embedded vision).
-- **Muse-Glimmer-1.5-30B (Dense, Single 16 GB):** [`HadrianLabs/Muse-Glimmer-1.5-30B-Aether`](https://huggingface.co/HadrianLabs/Muse-Glimmer-1.5-30B-Aether) (`14.81 GiB`, `STQ-PAIR1` + `NVFP4` + built-in `dflash2` drafter, text only, needs `v1.0.4+`).
-
-### 1. Download a Model
-
-```bash
-# Qwen4-35B-A3B (Full 4-bit)
-hf download HadrianLabs/Qwen4-35B-A3B-Aether \
-  Qwen4-35B-A3B.aether --local-dir .
-
-# Or Qwen4-35B-A3B (Single-16 GB zero-spill)
-hf download HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether \
-  Qwen4-35B-A3B-Single-GPU.aether --local-dir .
-
-# Or DeepSeek-V4.1-Flash-1214 (1.75 bpw STQ-PAIR1, 225.46 GiB + calibrated profile)
-hf download HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether \
-  DeepSeek-V4.1-Flash-1214.aether deepseek41-1214-40x384.prof --local-dir .
-
-# Or Inkling-2-Mini (NVFP4 or Compact)
-hf download HadrianLabs/Inkling-2-Mini-Hadrian-Aether \
-  Hadrian-Inkling-2-Mini-NVFP4.aether --local-dir .
+```sh
+cmake --preset release -DBASALT_MODELS=qwen4exp
+cmake --build --preset release
 ```
 
-### 2. Launch the Server
+The preset builds with Ninja on Linux and with Visual Studio on Windows, so no Developer prompt is needed. A build of
+some models only, the tests, or a generator of your own: [building](docs/building.md).
 
-*(On Windows, replace `./bin/aether` with `.\bin\aether.exe` and `\` line continuations with `^` in Command Prompt or `` ` `` in PowerShell.)*
+Then check the machine. `basalt doctor` names each missing piece (driver, GPU, cuBLAS, Python packages) in one line with
+its fix, and warns when FFmpeg is missing for video; `basalt serve` runs the same checks before it starts. The Windows archive needs the CUDA 13 cuBLAS DLLs at
+run time: download a CUDA 13 `libcublas` zip from NVIDIA's redist folder
+(`https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/`, or `windows-arm64/` on Arm64)
+and copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
+that folder on `PATH`), or install the CUDA 13 toolkit; `doctor` names the cuBLAS DLL it could not load:
 
-#### Zero-CLI Web Console & Model Library (Easiest)
-
-Start Aether with no `--model` flag (or point it at a folder of `.aether` packs) to discover models, check live VRAM fit on your GPUs, tweak context/KV/drafter settings, and load or swap packs straight from the browser:
-
-```bash
-./bin/aether serve --port 8090 --open
-# Or pre-register a folder of .aether packs:
-./bin/aether serve ./my-models --port 8090 --open
+```sh
+bin/basalt doctor
 ```
 
-> **LAN / remote browser access:** Accessing the **Models** library from another machine on your network requires `--api-key` for safety (e.g. `./bin/aether serve ./my-models --host 0.0.0.0 --port 8090 --api-key <secret>`).
+On Windows, run `.\bin\basalt.exe doctor` from PowerShell.
 
-#### Single 16 GB Blackwell GPU (Zero-Spill `Qwen4-35B-A3B-Single-GPU.aether`, `100%` VRAM)
+This example uses one Blackwell card. From the Basalt folder, download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 
-```bash
-./bin/aether serve Qwen4-35B-A3B-Single-GPU.aether \
-  --alias Qwen4-35B-A3B-Single-GPU \
-  --gpu 0 \
-  --drafter dflash2 \
-  --kv int8 \
-  --spec 12 \
-  --max-context 65536 \
-  --ple-io direct \
-  --prefill-cpu-share 0.2 \
-  --max-running 1 \
-  --vram-reserve-mib 256 \
-  --resident-experts \
-  --vision dynamic \
-  --host 127.0.0.1 --port 8090
+```sh
+uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
 ```
 
-#### Single 16 GB Blackwell GPU (Full 4-Bit `Qwen4-35B-A3B.aether`, `32 GB+` RAM safe)
+`uv tool run` runs the Hugging Face CLI in a separate Python environment. If CMake fetched `uv` during a source build,
+replace `uv` in the command with the executable path printed after `made by` in the configure output. Quote the path if it
+contains spaces. In PowerShell, use `& "<path-to-uv.exe>" tool run ...`.
 
-```bash
-./bin/aether serve Qwen4-35B-A3B.aether \
-  --alias Qwen4-35B-A3B \
-  --gpu 0 \
-  --drafter dflash2 \
-  --kv int8 \
-  --max-context 32768 \
-  --vram-reserve-mib 256 \
-  --prefill-cpu-share 0.2 \
-  --vision dynamic \
-  --host 127.0.0.1 --port 8090
+Put the settings in `basalt_config.json`:
+
+```json
+{
+  "version": 2,
+  "models": [{ "model": "models/Qwen4-35B-A3B-NVFP4.basalt", "alias": "qwen4", "gpu": 0, "kv": "int8", "max-context": 8192 }],
+  "server": { "port": 8080 }
+}
 ```
 
-> **48-64 GB+ RAM speed tip:** Add `--ple-io ram` to lock the `10.73 GiB` N-gram/Engram table in host RAM instead of streaming from NVMe (`--ple-io direct`, the default).
-
-#### Single 32 GB Blackwell GPU (e.g., RTX 5090, `100%` VRAM)
-
-```bash
-./bin/aether serve Qwen4-35B-A3B.aether \
-  --alias Qwen4-35B-A3B \
-  --gpu 0 \
-  --drafter dflash2 \
-  --kv int8 \
-  --max-context 131072 \
-  --vram-reserve-mib 512 \
-  --spec 12 \
-  --vision dynamic \
-  --host 127.0.0.1 --port 8090
+```sh
+bin/basalt serve --config basalt_config.json
 ```
 
-#### Dual 16 GB Blackwell GPUs (Peer Mode, `100%` VRAM Expert Residency)
+On Windows, start it with `.\bin\basalt.exe serve --config basalt_config.json`. The console logs `loaded` when the weights are ready. A client can check the `loaded` field at `http://127.0.0.1:8080/health`.
 
-```bash
-./bin/aether serve Qwen4-35B-A3B.aether \
-  --alias Qwen4-35B-A3B \
-  --gpu 0,1 --gpu-mode peer \
-  --drafter dflash2 \
-  --kv int8 \
-  --max-context 131072 \
-  --vram-reserve-mib 256 \
-  --peer-reserve-mib 768 \
-  --spec 12 \
-  --vision dynamic \
-  --host 127.0.0.1 --port 8090
+Send the first message with the OpenAI-compatible API:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
 ```
 
-#### DeepSeek-V4.1-Flash-1214 (Multi-GPU Peer + NVMe Engram, `96 GB+` RAM)
+In PowerShell:
 
-```bash
-./bin/aether serve DeepSeek-V4.1-Flash-1214.aether \
-  --alias DeepSeek-V4.1-Flash-1214 \
-  --expert-profile deepseek41-1214-40x384.prof \
-  --gpu 0,1,2 --gpu-mode peer \
-  --kv fp8 \
-  --ple-io direct \
-  --max-context 16384 \
-  --host 127.0.0.1 --port 8090
+```powershell
+$body = '{"model":"qwen4","messages":[{"role":"user","content":"Reply with the word ready."}],"max_tokens":32,"reasoning_effort":"none"}'
+(Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/chat/completions' -Method Post -ContentType 'application/json' -Body $body).choices[0].message.content
 ```
 
-> **DeepSeek sizing tip:** Keep `--ple-io direct` (NVMe streaming) for the `97.28 GiB` Engram table unless you have `256 GB+` RAM, and adjust `--gpu` (e.g. `--gpu 0,1 --gpu-mode peer` or `--gpu 0`) to match your installed GPUs.
+See [configuration](docs/configuration/index.md) and [example configurations](docs/configuration/examples.md) for other context sizes and multi-GPU setups.
+The server's own API reference is at `/openapi.json`, rendered as Swagger UI at `/docs` and ReDoc at `/redoc` ([api](docs/api.md)).
 
-#### Single 16 GB Blackwell GPU (`Muse-Glimmer-1.5-30B`, dense, `v1.0.4+`)
+## Models
 
-```bash
-hf download HadrianLabs/Muse-Glimmer-1.5-30B-Aether \
-  Muse-Glimmer-1.5-30B.aether --local-dir .
-```
+| Model | Context | Drafter | Images | Pack | Precision |
+|---|---|---|---|---|---|
+| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) ([STQ](docs/models/deepseek41.md#community-stq-packs)) | [precision](docs/precision/deepseek41.md) |
+| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) ([STQ](docs/models/qwen4-35b-a3b.md#community-stq-packs)) | [precision](docs/precision/qwen4-35b-a3b.md) |
+| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
+| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
+| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
+| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
+| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
+| [Mistral 5 Nano](docs/models/mistral5.md) | 1M | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) | [precision](docs/precision/mistral5.md) |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt) ([STQ](docs/models/museglimmer.md#stq-packs)) | [precision](docs/precision/museglimmer.md) |
+| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
 
-```bash
-./bin/aether serve Muse-Glimmer-1.5-30B.aether \
-  --alias Muse-Glimmer-1.5-30B \
-  --gpu 0 \
-  --kv int8 \
-  --max-context 32768 \
-  --max-running 1 \
-  --temperature 1.0 --top-p 0.95 --top-k 64 \
-  --host 127.0.0.1 --port 8090
-```
+Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
 
-> **Muse sizing tip:** `32768` fits a 16 GB card that also drives your display. With no display on the card, `--max-context 131072` fits too.
+STQ-Trellis packs use Hadamard-rotated trellis coding with mixed-bitrate allocation (1.50 to 4.00 bpw) for smaller VRAM/RAM footprints (measured weights, sizes, and BF16 KLD comparisons in [precision](docs/precision/index.md)): per-expert (`v8`) for [DeepSeek-V4.1-Flash](docs/precision/deepseek41.md#1214-stq-packs) (`1214` 1.75 to 3.25 bpw and `1017`; single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer`) and [Qwen4-35B-A3B](docs/precision/qwen4-35b-a3b.md#stq-packs) (`v3` 2.00 to 4.00 bpw for 6 to 24 GB single GPUs), and dense per-projection (`PAIR1`) for [Muse Glimmer 1.5](docs/precision/museglimmer.md#stq-packs) (2.00 to 3.50 bpw MLP / 2.50 to 4.00 bpw attention for 12 to 24 GB single GPUs and multi-GPU `--gpu-mode split`), with further models to follow.
 
-### 3. Smoke Test
+All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
 
-```bash
-curl http://127.0.0.1:8090/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"What is 35 * 46?"}],"temperature":0,"max_tokens":64}'
-```
+## Video
 
-Once running, Aether exposes:
-- **Web Console & Live Telemetry:** `http://127.0.0.1:8090/`
-- **OpenAI API:** `http://127.0.0.1:8090/v1/chat/completions`
-- **Anthropic API:** `http://127.0.0.1:8090/v1/messages`
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4, GLM-5.3-Flash and Mistral 5 Nano do not. A video is named like an image in a chat message, and needs
+`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
+How a request names a video, and the limits: [video](docs/running.md#video).
 
-### Key Tuning Flags
+## Documentation
 
-- `--vram-reserve-mib N` / `--peer-reserve-mib N`: VRAM kept free for CUDA graphs, scratch buffers, and desktop display overhead (increase to `512` or `1024` if that GPU drives a monitor).
-- `--prefill-cpu-share 0.2`: Keeps `80%` of streamed prompt experts on Blackwell tensor cores rather than CPU.
-- `--spec 12`: Enables up to 12-token DFlash2 speculative verify windows when experts fit in VRAM (`0` disables speculation).
-- `--vision dynamic`: Loads an embedded BF16 vision tower (`vision/mmproj`) into pinned host RAM (`0 GiB` standing vision weights in VRAM) and transiently borrows expert-cache slots only while encoding an image. Drop the flag for text-only startup.
+- **About:** [what Basalt is and who makes it](docs/about.md).
+- **Run:** [running](docs/running.md), [metrics for sizing](docs/metrics.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
+  [documents](docs/configuration/documents.md),
+  [diagnostics](docs/configuration/diagnostics.md), [platforms](docs/platforms.md).
+- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
+  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
+  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md), [Mistral 5 Nano](docs/models/mistral5.md), [Muse Glimmer 1.5](docs/models/museglimmer.md),
+  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
+- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
+- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
+  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
+- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
 
----
+## Credits
 
-## License & Attributions
+- **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
+  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
+  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
+  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Mistral AI](https://huggingface.co/mistralai) (Mistral 5 Nano) and [Meta](https://huggingface.co/meta-models) (Muse Glimmer 1.5), under the licences on their cards;
+  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
+  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
 
-Aether is a fork of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and contributors, taken from its `main` branch shortly after `v0.7.3`. Version numbers are Aether's own: `v1.0.x` is not newer than Basalt `v0.10.0`, and does not include Basalt's releases after `v0.7.3` as a whole. `v1.0.4` takes over single changes made there since: a set of fixes and the dense `STQ` kernels (see [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES)).
+Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
+[sponsored](https://github.com/sponsors/jesdga95) the project.
 
-Aether is open-source under the **MIT License**. Portions of the core runtime incorporate MIT-licensed upstream and third-party components (**MIT**, **Apache License 2.0**, and **SIL Open Font License 1.1**); full copyright notices and attributions are preserved in [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+## License
+
+MIT, see [LICENSE](LICENSE).

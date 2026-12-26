@@ -1,30 +1,30 @@
-// src/models/qwen4exp/kernels/kv_k8v5.cu - see include/aether/models/qwen4exp/kernels/kv_k8v5.hpp.
+// src/models/qwen4exp/kernels/kv_k8v5.cu - see include/basalt/models/qwen4exp/kernels/kv_k8v5.hpp.
 //
 // The packers quantize against the STORED fp16 scales (as kv_q8.cu does), so a kernel and a host reference that
 // dequantizes with the stored bits agree exactly. Ties round to even (`__float2int_rn`), the contract in
 // kv_k8v5.hpp for Q8_0 and the nearest-integer rule for Q5_1's codes.
-#include "aether/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "aether/kernels/f16_bits.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "kv_k8v5: %s: %s", what, cudaGetErrorString(e));
+        basalt::log::error("basalt", "kv_k8v5: %s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
 void validate(const QsaShapes& s, const char* what) {
     if (s.head_dim % K8V5_BLOCK != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
-        aether::log::error("aether", "kv_k8v5: %s: head_dim %lld must be a multiple of %d", what,
+        basalt::log::error("basalt", "kv_k8v5: %s: head_dim %lld must be a multiple of %d", what,
                            (long long) s.head_dim, K8V5_BLOCK);
         std::exit(1);
     }
@@ -191,4 +191,4 @@ void kv_gather_k8v5_step(const uint8_t* k_q80, const uint8_t* v_q51, const int32
     check("kv_gather_k8v5 launch");
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

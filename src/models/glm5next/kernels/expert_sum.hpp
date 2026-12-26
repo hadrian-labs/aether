@@ -10,7 +10,7 @@
 
 #include <cstdint>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 /// Most experts a token routes to, and most experts one block sums: its tokens (GlmModel::kExpertRows, the tier's
 /// window) times that. GlmModel refuses a pack whose n_used exceeds the first at the open.
@@ -51,4 +51,4 @@ constexpr int kPlanWords = (int) (sizeof(ExpertPlan) / 4);
 /// copies, and the host may overwrite `src` as soon as the call returns.
 void put_words(const void* src, void* dst, int n_words, cudaStream_t stream);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

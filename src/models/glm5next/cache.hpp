@@ -21,7 +21,7 @@
 
 #include <cstdint>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 /// An un-pooled token's cached indexer rows: its LayerNormed key and its compressor gate, both idx_dim wide.
 constexpr int kIndexerPendingRows = 2;
@@ -51,4 +51,4 @@ CacheDims cache_dims(const Geometry& g);
 /// The fp32 bytes the three caches take for `context` tokens across `n_seq` sequences (0 when the geometry has none).
 uint64_t cache_bytes(const CacheDims& d, uint64_t context, int n_seq);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

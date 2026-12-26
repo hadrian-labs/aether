@@ -1,28 +1,28 @@
-// src/models/qwen4exp/kernels/kv_q8.cu - see include/aether/models/qwen4exp/kernels/kv_q8.hpp.
-#include "aether/models/qwen4exp/kernels/kv_q8.hpp"
-#include "aether/kernels/f16_bits.hpp"
-#include "aether/kernels/q8_1_finite.hpp"
+// src/models/qwen4exp/kernels/kv_q8.cu - see include/basalt/models/qwen4exp/kernels/kv_q8.hpp.
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "kv_q8: %s: %s", what, cudaGetErrorString(e));
+        basalt::log::error("basalt", "kv_q8: %s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
 void validate(const QsaShapes& s, const char* what) {
     if (s.head_dim % KV_Q8_GROUP != 0 || s.n_head_kv <= 0 || s.page_size <= 0) {
-        aether::log::error("aether", "kv_q8: %s: head_dim %lld must be a multiple of %d", what, (long long) s.head_dim,
+        basalt::log::error("basalt", "kv_q8: %s: head_dim %lld must be a multiple of %d", what, (long long) s.head_dim,
                      KV_Q8_GROUP);
         std::exit(1);
     }
@@ -61,7 +61,8 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         if (t == 0) (is_v ? v_scale : k_scale)[row * groups + g] = gs.sbits;
     }
     if (host.k_q != nullptr) {
-        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        const long long blk = host.ring_blocks > 0 ? ((pos / page_size) % host.ring_blocks) : (pos / page_size);
+        const long long row = (blk * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = gs.sbits;
     }
@@ -135,4 +136,4 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
     check("kv_gather_q8 launch");
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

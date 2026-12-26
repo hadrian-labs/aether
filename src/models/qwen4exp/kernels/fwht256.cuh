@@ -4,7 +4,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::kernels {
+namespace basalt::kernels {
 
 // Fast Walsh-Hadamard Transform for N = 256 in two stages. Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own
 // inverse. Element i of a row has its low five index bits in the lane (i = 32 j + lane).
@@ -46,4 +46,4 @@ __device__ __forceinline__ void fwht256_regs(float (&reg)[8], int lane, float sc
     fwht256_high_bits(reg);
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

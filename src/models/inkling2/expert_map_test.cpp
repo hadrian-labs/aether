@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <utility>
 
-using namespace aether::models::inkling2;
+using namespace basalt::models::inkling2;
 
 namespace {
 int failures = 0;
@@ -31,7 +31,7 @@ int main() {
     expect(homes.size() == 576 && routed.size() == 576, "3072 pairs: 576 cells");
     bool vram = true, zero = true;
     for (size_t i = 0; i < homes.size(); ++i) {
-        vram = vram && homes[i] == (uint8_t) aether::core::ExpertHome::Vram;
+        vram = vram && homes[i] == (uint8_t) basalt::core::ExpertHome::Vram;
         zero = zero && routed[i] == 0;
     }
     expect(vram, "every cell lives in VRAM");
@@ -45,7 +45,7 @@ int main() {
     bool right = true;
     for (size_t c = 0; c < routed.size(); ++c) {
         uint32_t want = 0;
-        for (int64_t i = aether::core::expert_map_begin(total, (int) c); i < aether::core::expert_map_begin(total, (int) c + 1); ++i)
+        for (int64_t i = basalt::core::expert_map_begin(total, (int) c); i < basalt::core::expert_map_begin(total, (int) c + 1); ++i)
             want += (uint32_t) (i % 5);
         right = right && routed[c] == want + (c == 0 ? 5u : 0u);
     }

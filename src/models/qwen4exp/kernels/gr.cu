@@ -1,6 +1,6 @@
 // src/models/qwen4exp/kernels/gr.cu - the gated residual / hyper-connection, `gr_read` and `gr_write`.
 //
-// See include/aether/models/qwen4exp/kernels/gr.hpp for the semantics and for why the weights are bf16.
+// See include/basalt/models/qwen4exp/kernels/gr.hpp for the semantics and for why the weights are bf16.
 //
 // `gr_read` is a weighted RMSNorm, the down MMVF, SiLU, the up MMVF, the gate + mean and the inject MMVF; the
 // projections are the BF16 MMVF taking FP32 activations, and the norm, nonlinearity and combine live in
@@ -10,12 +10,12 @@
 // `w_down[k][i]` with i contiguous - the reference's (hc_lr, hc*n_embd) row-major.  `hc_attn_up.weight` is
 // [320, 10240] so it holds `w_up[i][k]` with k contiguous - the reference's (hc*n_embd, hc_lr) row-major.  Both index
 // with no permutation at all.
-#include "aether/models/qwen4exp/kernels/gr.hpp"
-#include "aether/kernels/bf16_gemv.hpp"
-#include "aether/models/qwen4exp/kernels/fused_gr.hpp"
-#include "aether/models/qwen4exp/kernels/hc_fp8_mix.hpp"
-#include "aether/models/qwen4exp/kernels/native_gr_norm.hpp"
-#include "aether/models/qwen4exp/kernels/native_gr_postops.hpp"
+#include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
+#include "basalt/models/qwen4exp/kernels/native_gr_postops.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,9 +24,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 
 size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
     const size_t hc_dim = (size_t) s.hc * (size_t) s.n_embd;
@@ -69,11 +69,11 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
              float* inject, void* stream) {
     if (s.n_embd <= 0 || s.hc <= 0 || s.hc_lr <= 0) return;
     if (ws.xn == nullptr || ws.gated == nullptr || ws.lo == nullptr) {
-        aether::log::error("aether", "gr_read: GrWorkspace is not initialised (see gr_workspace_init)");
+        basalt::log::error("basalt", "gr_read: GrWorkspace is not initialised (see gr_workspace_init)");
         std::exit(1);
     }
     if (ws.bytes < gr_workspace_bytes(s)) {
-        aether::log::error("aether", "gr_read: GrWorkspace is %zu bytes but this geometry needs %zu",
+        basalt::log::error("basalt", "gr_read: GrWorkspace is %zu bytes but this geometry needs %zu",
                      ws.bytes, gr_workspace_bytes(s));
         std::exit(1);
     }
@@ -86,7 +86,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         h.w_norm = w_norm; h.w_down = w_down; h.w_up = w_up; h.w_inject = w_inject;
         h.eps = eps; h.inject_out = inject; h.mixed = mixed;
         if (!hc_fp8_mix_read(h, stream)) {
-            aether::log::error("aether", "gr_read: the FP8 read refused its arguments");
+            basalt::log::error("basalt", "gr_read: the FP8 read refused its arguments");
             std::exit(1);
         }
         return;
@@ -97,7 +97,7 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
         fa.eps = eps; fa.lo = ws.lo; fa.rs = ws.gated; fa.inject_out = inject; fa.mixed = mixed;
         if (hc8_gr_read_multi(&fa, 1, s.n_embd, s.hc, stream)) {
             if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) {
-                aether::log::error("aether", "gr_read: the 8-bit read failed");
+                basalt::log::error("basalt", "gr_read: the 8-bit read failed");
                 std::exit(1);
             }
             return;
@@ -120,13 +120,13 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "gr_read launch: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "gr_read launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) {
         const cudaError_t se = cudaDeviceSynchronize();
         if (se != cudaSuccess) {
-            aether::log::error("aether", "gr_read: %s", cudaGetErrorString(se));
+            basalt::log::error("basalt", "gr_read: %s", cudaGetErrorString(se));
             std::exit(1);
         }
     }
@@ -139,10 +139,10 @@ void gr_write(const float* R, const float* block_out, const float* inject, const
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            aether::log::error("aether", "gr_write: %s", cudaGetErrorString(e));
+            basalt::log::error("basalt", "gr_write: %s", cudaGetErrorString(e));
             std::exit(1);
         }
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

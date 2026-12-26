@@ -9,7 +9,7 @@
 
 #include "models/inkling2/spill.hpp"
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 /// One loaned copy's place: `region` index and byte `offset` in it.
 struct LoanSlot {
@@ -28,4 +28,4 @@ inline std::optional<LoanSlot> next_loan_slot(uint64_t stride, std::span<const u
     return std::nullopt;
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

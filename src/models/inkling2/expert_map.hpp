@@ -3,12 +3,12 @@
 // (layer, expert) pair, which the experts' plan adds to on every visit (a looped layer's three visits each count).
 #pragma once
 
-#include "aether/core/expert_map.hpp"
+#include "basalt/core/expert_map.hpp"
 
 #include <cstdint>
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 /// The card's running counts split by where each pair is served: `all` every lookup, `card` those of the experts on the card
 /// (`on_card(layer, expert)`), `peer` those another card computes (`on_peer`, for the experts not on the card); the rest were
@@ -92,4 +92,4 @@ private:
     std::vector<uint32_t> last_;
 };
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

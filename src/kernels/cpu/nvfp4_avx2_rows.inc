@@ -1,17 +1,17 @@
 // src/kernels/cpu/nvfp4_avx2_rows.inc - NVFP4 expert rows against Q8_0 activations, several tokens at once, in 256-bit
 // lanes.
 //
-// Included by nvfp4_avx2.cpp (AETHER_NVFP4_VNNI_INT8 0, AETHER_NVFP4_VNNI 0: `vpsignb` + `vpmaddubsw` + `vpmaddwd`),
-// nvfp4_avx2_dpbusd.cpp (AETHER_NVFP4_VNNI 1: the same products and four-wise sums by AVX-VNNI `vpdpbusd`) and
-// nvfp4_avx2_vnni.cpp (AETHER_NVFP4_VNNI_INT8 1: AVX-VNNI-INT8 `vpdpbssd` directly on the signed bytes), which name
-// the exported functions through AETHER_NVFP4_EXPORT.
+// Included by nvfp4_avx2.cpp (BASALT_NVFP4_VNNI_INT8 0, BASALT_NVFP4_VNNI 0: `vpsignb` + `vpmaddubsw` + `vpmaddwd`),
+// nvfp4_avx2_dpbusd.cpp (BASALT_NVFP4_VNNI 1: the same products and four-wise sums by AVX-VNNI `vpdpbusd`) and
+// nvfp4_avx2_vnni.cpp (BASALT_NVFP4_VNNI_INT8 1: AVX-VNNI-INT8 `vpdpbssd` directly on the signed bytes), which name
+// the exported functions through BASALT_NVFP4_EXPORT.
 //
 // The ggml dot (ggml_vec_dot_nvfp4_q8_0, AVX2 branch) is single-token: every token re-decodes the codes, the sign
 // pattern and the four UE4M3 scales of each block.  Here a block is decoded once and every token applies it.  Per token
 // and row the arithmetic is the ggml dot's: the same int32 sums per sub-block, the same fp32 products d_y * scale, the
 // same two accumulators and the same final reduction, so results are bitwise equal.
 
-namespace aether::kernels::cpu {
+namespace basalt::kernels::cpu {
 namespace {
 
 // UE4M3 scale as ggml's dot decodes it (nvfp4_scale in ggml_cpu_dots.c), one entry per 7-bit code.  Built at compile
@@ -31,8 +31,8 @@ constexpr ScaleLut kLut{};
 
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
-// Signed byte dots need no separate sign and magnitude vectors: share a third token's activations across gate/up.
-constexpr int kFusedGuTokens = AETHER_NVFP4_VNNI_INT8 ? 3 : 2;
+// Signed byte dots need no separate sign and magnitude vectors: share the tokens' activations across gate/up.
+constexpr int kFusedGuTokens = BASALT_NVFP4_VNNI_INT8 ? 8 : 2;
 
 // Pre-unpacked Q8_0 activation pair for one NVFP4 block (64 weights = 2 Q8_0 blocks): sub-blocks (0, 2) in ya,
 // sub-blocks (1, 3) in yb, and Q8_0 scales (d0 on lanes 0..3, d1 on lanes 4..7) in d.
@@ -59,26 +59,39 @@ inline float hsum8(__m256 x) {
 
 // One decoded weight block: sub-blocks (0, 2) and (1, 3) and the matching scales.
 struct Blk {
-#if !AETHER_NVFP4_VNNI_INT8
+#if !BASALT_NVFP4_VNNI_INT8
     __m256i aa, ab;
 #endif
     __m256i wa, wb;
     __m256 sa, sb;
 };
 
+#if !BASALT_NVFP4_VNNI_INT8
+// Magnitude lookup matching |kvalues_fp4[i]| so aa/ab shuffle in parallel with wa/wb (no dependent vpsignb).
+static constexpr int8_t kabs_fp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
+#endif
+
+template <bool UseAbsLut>
 inline Blk decode(const block_nvfp4* x) {
-    const __m128i v128 = _mm_loadu_si128((const __m128i*) kvalues_fp4);
-    const __m256i values = _mm256_inserti128_si256(_mm256_castsi128_si256(v128), v128, 1);
+    const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_fp4));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
     const __m256i q = _mm256_loadu_si256((const __m256i*) x->qs);
     const __m256i lo = _mm256_and_si256(q, m4b);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+    const __m256i ia = _mm256_unpacklo_epi64(lo, hi);
+    const __m256i ib = _mm256_unpackhi_epi64(lo, hi);
     Blk b;
-    b.wa = _mm256_shuffle_epi8(values, _mm256_unpacklo_epi64(lo, hi));
-    b.wb = _mm256_shuffle_epi8(values, _mm256_unpackhi_epi64(lo, hi));
-#if !AETHER_NVFP4_VNNI_INT8
-    b.aa = _mm256_sign_epi8(b.wa, b.wa);
-    b.ab = _mm256_sign_epi8(b.wb, b.wb);
+    b.wa = _mm256_shuffle_epi8(values, ia);
+    b.wb = _mm256_shuffle_epi8(values, ib);
+#if !BASALT_NVFP4_VNNI_INT8
+    if constexpr (UseAbsLut) {
+        const __m256i abs_vals = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kabs_fp4));
+        b.aa = _mm256_shuffle_epi8(abs_vals, ia);
+        b.ab = _mm256_shuffle_epi8(abs_vals, ib);
+    } else {
+        b.aa = _mm256_sign_epi8(b.wa, b.wa);
+        b.ab = _mm256_sign_epi8(b.wb, b.wb);
+    }
 #endif
     const float s0 = kLut.v[x->d[0] & 0x7F], s1 = kLut.v[x->d[1] & 0x7F], s2 = kLut.v[x->d[2] & 0x7F],
                 s3 = kLut.v[x->d[3] & 0x7F];
@@ -105,7 +118,7 @@ inline void prep_tokens(const block_q8_0* const* y, int nb, TokBlk* tb) {
 // R rows (each its own block pointer) against NT tokens: res[k][t].
 template <int R, int NT>
 inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, float (*res)[kMaxT]) {
-#if !AETHER_NVFP4_VNNI_INT8 && !AETHER_NVFP4_VNNI
+#if !BASALT_NVFP4_VNNI_INT8 && !BASALT_NVFP4_VNNI
     const __m256i ones = _mm256_set1_epi16(1);
 #endif
     __m256 acc1[R][NT], acc2[R][NT];
@@ -113,17 +126,17 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
         for (int t = 0; t < NT; ++t) acc1[k][t] = acc2[k][t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         Blk b[R];
-        for (int k = 0; k < R; ++k) b[k] = decode(w[k] + ib);
+        for (int k = 0; k < R; ++k) b[k] = decode<(NT >= 2)>(w[k] + ib);
         const TokBlk* tk = tb + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
             const __m256i ya = tk[t].ya;
             const __m256i yb = tk[t].yb;
             const __m256 d = tk[t].d;
             for (int k = 0; k < R; ++k) {
-#if AETHER_NVFP4_VNNI_INT8
+#if BASALT_NVFP4_VNNI_INT8
                 const __m256i pa = _mm256_dpbssd_epi32(_mm256_setzero_si256(), b[k].wa, ya);
                 const __m256i pb = _mm256_dpbssd_epi32(_mm256_setzero_si256(), b[k].wb, yb);
-#elif AETHER_NVFP4_VNNI
+#elif BASALT_NVFP4_VNNI
                 // one `vpdpbusd` for the products and the four-wise sums: bitwise `vpmaddubsw` + `vpmaddwd` with ones,
                 // whose int16 pair sums cannot saturate for these operands (|w| <= 12, |y| <= 127) - as in the
                 // AVX-512 kernel's `_mm512_dpbusd_epi32` and iq_avx2_rows.inc's iq_dot4.
@@ -196,7 +209,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, float sd, const void*
 
 }  // namespace
 
-void AETHER_NVFP4_EXPORT(nvfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
+void BASALT_NVFP4_EXPORT(nvfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg,
                                             float su, const SwiGlu& glu, const void* const* act, int nt, float* const* ff,
                                             int r0, int r1) {
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
@@ -216,7 +229,7 @@ void AETHER_NVFP4_EXPORT(nvfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, 
     }
 }
 
-void AETHER_NVFP4_EXPORT(nvfp4_256_down_rows)(const uint8_t* w, size_t row_bytes, int n, float sd,
+void BASALT_NVFP4_EXPORT(nvfp4_256_down_rows)(const uint8_t* w, size_t row_bytes, int n, float sd,
                                               const void* const* act, int nt, float* const* out, int r0, int r1) {
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
@@ -235,5 +248,5 @@ void AETHER_NVFP4_EXPORT(nvfp4_256_down_rows)(const uint8_t* w, size_t row_bytes
     }
 }
 
-}  // namespace aether::kernels::cpu
+}  // namespace basalt::kernels::cpu
 

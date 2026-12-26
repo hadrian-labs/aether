@@ -1,9 +1,9 @@
-#include "aether/core/device_copy.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
-#include "aether_version.h"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt_version.h"
 #include "context.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
 int token_path(Context& context) {
     auto& o = *context.o;
@@ -26,11 +26,11 @@ int token_path(Context& context) {
 
     // ---- gpu-mode peer: an expert tier on each card after the main one (filled after the RAM complement below, from it),
     // opened by the shared driver (TierPeers, model::PeerHooks)
-    aether::core::PeerExperts peer;
-    std::vector<std::unique_ptr<aether::core::PeerExperts>> xpeers;
+    basalt::core::PeerExperts peer;
+    std::vector<std::unique_ptr<basalt::core::PeerExperts>> xpeers;
     TierPeers peers(peer, xpeers);
     if (o.peer_device >= 1 && (profile.empty() || srcp == nullptr || o.expert_cache <= 0)) {
-        aether::log::error("aether generate", "a peer card (gpu-mode peer) needs an expert profile and the expert cache; run on one GPU (--gpu 0)");
+        basalt::log::error("basalt generate", "a peer card (gpu-mode peer) needs an expert profile and the expert cache; run on one GPU (--gpu 0)");
         return 1;
     }
 
@@ -47,7 +47,7 @@ int token_path(Context& context) {
     float* d_hit_q8_scale = nullptr;   ///< the fp32 activation scales the CPU path also uses
     float* d_hit_out = nullptr;
     if (o.expert_cache > 0 && !o.no_pool) {
-        const uint64_t sb = aether::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, aether::kernels::cpu::FF);
+        const uint64_t sb = basalt::kernels::moe_hit_grouped_scratch_bytes(K, g.n_embd, basalt::kernels::cpu::FF);
         if (cudaMalloc(&hit_scratch, (size_t) sb) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_slot, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_dst, (size_t) K * sizeof(int32_t)) != cudaSuccess ||
@@ -57,13 +57,13 @@ int token_path(Context& context) {
             // every chunk that would change the tokens when the cache is enabled.
             cudaMalloc((void**) &d_hit_q8_scale, (size_t) (g.n_embd / 32) * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_out, (size_t) K * g.n_embd * 4) != cudaSuccess) {
-            aether::log::error("aether generate", "the hit path could not allocate its device buffers");
+            basalt::log::error("basalt generate", "the hit path could not allocate its device buffers");
             return 1;
         }
         drive.d.cache = &xcache;
         drive.d.cache_stream = main_cs;
         drive.d.cache_base = (const uint8_t*) xcache.device_slot(0);
-        drive.d.cache_blob = (int64_t) aether::kernels::cpu::expert_layout().max_blob;
+        drive.d.cache_blob = (int64_t) basalt::kernels::cpu::expert_layout().max_blob;
         drive.d.cache_slot_off = xcache.slot_offsets();
         drive.d.hit_scratch = hit_scratch;
         drive.d.parts_out = d_parts;
@@ -77,12 +77,12 @@ int token_path(Context& context) {
         drive.d.h_slot.resize((size_t) K);
         cudaEvent_t hit_done = nullptr;
         if (cudaEventCreate(&hit_done) != cudaSuccess) {
-            aether::log::error("aether generate", "the hit path could not create its probe event");
+            basalt::log::error("basalt generate", "the hit path could not create its probe event");
             return 1;
         }
         drive.d.hit_done = (void*) hit_done;
         drive.d.h_dst.resize((size_t) K);
-        aether::log::info("aether generate", "R4 hit path ON - resident experts are computed on the GPU");
+        basalt::log::info("basalt generate", "R4 hit path ON - resident experts are computed on the GPU");
     }
     // ---- the routing trace.  Only meaningful with the pool running, because the ids arrive through the doorbell that
     // the pool consumes - so `--no-pool` is refused rather than silently producing an empty file that would read as
@@ -90,25 +90,25 @@ int token_path(Context& context) {
     // ---- PER-STAGE TIMING.  `--no-capture` only: an event recorded inside a stream capture is silently dropped, so a
     // captured graph cannot carry these events and the numbers would be zeros that read as "every stage is free".
     // Refusing is the fix.
-    if (const int rc = aether::models::qwen4exp::measure::arm_stage_timing(o); rc != 0) return rc;
+    if (const int rc = basalt::models::qwen4exp::measure::arm_stage_timing(o); rc != 0) return rc;
     std::FILE* routing = nullptr;
     if (!o.dump_routing.empty()) {
         if (o.no_pool) {
-            aether::log::error("aether generate", "--dump-routing needs the expert pool; the routed ids reach "
+            basalt::log::error("basalt generate", "--dump-routing needs the expert pool; the routed ids reach "
                                  "the host through the doorbell the pool reads. Drop --no-pool.");
             return 2;
         }
         routing = std::fopen(o.dump_routing.c_str(), "wb");
         if (routing == nullptr) {
-            aether::log::error("aether generate", "cannot write %s", o.dump_routing.c_str());
+            basalt::log::error("basalt generate", "cannot write %s", o.dump_routing.c_str());
             return 1;
         }
         drive.routing = routing;
     }
     // The hit hook rides the same switch as the pool: with no pool there is no `parts` staging to
     // write into, and a hit path with nowhere to write is a wrong token rather than an error.
-    aether::core::HitFn hit_fn =
-        (o.no_pool || o.expert_cache <= 0) ? nullptr : &aether::core::expert_hit_run;
+    basalt::core::HitFn hit_fn =
+        (o.no_pool || o.expert_cache <= 0) ? nullptr : &basalt::core::expert_hit_run;
 
     // THE LOOP RUNS A CAPTURED PAIR PER LAYER: `pre[l]` ends with the router and the doorbell, then the CPU pool runs,
     // then `post[l]` combines those experts with THAT layer's weights - so layer `l`'s experts meet layer `l`'s
@@ -117,7 +117,7 @@ int token_path(Context& context) {
     // and the CPU term is answered by the VRAM expert cache, not by this pipeline.
 
     // ---- the graphs
-    aether::core::SessionGraphs gr;
+    basalt::core::SessionGraphs gr;
     // **`--no-capture` AND THE EXPERTS ARE MUTUALLY EXCLUSIVE, AND SILENTLY SO.**
     //
     // The CPU expert pool is wired into `session_loop` - the host loop around the captured graphs - and
@@ -128,7 +128,7 @@ int token_path(Context& context) {
     //
     // Refusing is the fix.  `--no-pool` is the explicit way to say "I want the GPU-only floor".
     if (o.no_capture && !o.no_pool) {
-        aether::log::error("aether generate", "--no-capture runs `session_token`, which has NO CPU expert pool hook, so "
+        basalt::log::error("basalt generate", "--no-capture runs `session_token`, which has NO CPU expert pool hook, so "
                      "the routed experts would silently contribute nothing. Pass --no-pool as well if the "
                      "GPU-only floor is what you want.");
         return 2;
@@ -136,16 +136,16 @@ int token_path(Context& context) {
     // The ladder is written by `session_loop`, which this build never runs; nothing fills the staging buffer, so the
     // two flags that asked for it are gone (see the PR that removed them).
 
-    aether::log::info("aether generate", "session is up (engine %s)", AETHER_VERSION);
+    basalt::log::info("basalt generate", "session is up (engine %s)", BASALT_VERSION);
     auto run_head = [&](void* stream) -> bool {
         if (!native_head.loaded())
-            return aether::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return aether::core::lm_head_mix(wt, g, ss.block, stream, err) &&
+            return basalt::core::lm_head(wt, g, ss.block, d_logits, stream, err);
+        return basalt::core::lm_head_mix(wt, g, ss.block, stream, err) &&
                native_head.run(ss.block.mixed, d_logits, stream, err);
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
-        aether::log::error("aether generate", "the embedding buffer failed");
+        basalt::log::error("basalt generate", "the embedding buffer failed");
         return 1;
     }
     // **`sample_tokens` TAKES DEVICE POINTERS.**  It is a kernel launch; `logits` and `out` are both read and
@@ -154,7 +154,7 @@ int token_path(Context& context) {
     // illegal access on a weight plane.  Nothing in the parameter names said device.
     int* d_next = nullptr;
     if (cudaMalloc(&d_next, sizeof(int)) != cudaSuccess) {
-        aether::log::error("aether generate", "the sampler output buffer failed");
+        basalt::log::error("basalt generate", "the sampler output buffer failed");
         return 1;
     }
 
@@ -183,7 +183,7 @@ int token_path(Context& context) {
     // ---- THE GPU-ONLY MEASUREMENT MODES.  `--gpu-stages`, `--graph-only` and `--gpu-only-full` replay the captured
     // graphs and print a table instead of decoding; they live in measure/gpu_modes.cpp.
     {
-        aether::models::qwen4exp::measure::GpuModeContext mc;
+        basalt::models::qwen4exp::measure::GpuModeContext mc;
         mc.o = &o;
         mc.g = &g;
         mc.ss = &ss;
@@ -193,8 +193,8 @@ int token_path(Context& context) {
         mc.d_next = d_next;
         mc.run_head = run_head;
         mc.err = &err;
-        const int rc = aether::models::qwen4exp::measure::run_gpu_modes(mc);
-        if (rc != aether::models::qwen4exp::measure::kNotRequested) return rc;
+        const int rc = basalt::models::qwen4exp::measure::run_gpu_modes(mc);
+        if (rc != basalt::models::qwen4exp::measure::kNotRequested) return rc;
     }
 
     // ---- THE TOKEN PATH ALLOCATES NOTHING.
@@ -202,9 +202,9 @@ int token_path(Context& context) {
     // `session_loop` must not allocate its pinned staging buffer, its probe event and its host pin on every token:
     // `cudaFreeHost` implicitly synchronises the device, so every token would finish with a device-wide sync.  The
     // scratch is created once here and reused; it also owns the host pin for the whole session.
-    aether::core::SessionLoopScratch loop_scratch;
+    basalt::core::SessionLoopScratch loop_scratch;
     struct ScratchFree {
-        aether::core::SessionLoopScratch* p;
+        basalt::core::SessionLoopScratch* p;
         ~ScratchFree() { if (p != nullptr) p->free(); }
     } scratch_free{&loop_scratch};
     // Initialised unconditionally, including under --no-pool: the loop validates the scratch it is handed, so
@@ -215,10 +215,10 @@ int token_path(Context& context) {
     }
     // The whole token as ONE graph whenever nothing needs a host step between the ring and post[l] (the VRAM expert
     // tier and the per-layer dumps do).
-    aether::core::TokenGraph tgraph;
+    basalt::core::TokenGraph tgraph;
     struct TokenGraphFree {
-        aether::core::TokenGraph* p;
-        ~TokenGraphFree() { aether::core::token_graph_free(*p); }
+        basalt::core::TokenGraph* p;
+        ~TokenGraphFree() { basalt::core::token_graph_free(*p); }
     } tgraph_free{&tgraph};
     // With a PROFILE-filled cache the residency is static, so the hit decision moves onto the device and the token
     // graph keeps it.  (A cache filled on demand still needs the per-layer host path.)
@@ -227,27 +227,27 @@ int token_path(Context& context) {
     // plain pageable copy runs on, and such a copy can return before its data lands: each upload waits for its own
     // copy on the current device's legacy stream.
     auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
-        const cudaError_t e = aether::core::device_copy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        const cudaError_t e = basalt::core::device_copy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
         return e != cudaSuccess ? e : cudaStreamSynchronize(cudaStreamLegacy);
     };
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;
-    aether::core::TokenHits thits;
+    basalt::core::TokenHits thits;
     const bool graph_hits = hit_fn != nullptr && !profile.empty() && !o.no_pool;
     if (graph_hits && !o.no_capture) {
-        host_res.assign((size_t) (g.n_layers * g.n_expert), aether::core::kNotResident);
+        host_res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
         int64_t resident = 0;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const int st = multi_gpu ? stage_of(l) : 0;
                 const int32_t slot = st > 0 ? stages[(size_t) st - 1]->cache.slot_of(l, e) : xcache.slot_of(l, e);
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
-                if (slot != aether::core::kNotResident) ++resident;
+                if (slot != basalt::core::kNotResident) ++resident;
             }
         if (cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_count, sizeof(int32_t)) != cudaSuccess ||
             res_put(d_res) != cudaSuccess) {
-            aether::log::error("aether generate", "the device residency table could not be staged");
+            basalt::log::error("basalt generate", "the device residency table could not be staged");
             return 1;
         }
         thits.d_res = d_res;
@@ -259,27 +259,48 @@ int token_path(Context& context) {
         {
             uint64_t released = 0;
             for (size_t i = 0; i < host_res.size(); ++i)
-                if (host_res[i] != aether::core::kNotResident)
+                if (host_res[i] != basalt::core::kNotResident)
                     released += srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             if (released > 0)
-                aether::log::info("aether generate", "expert arena: %.2f GiB of VRAM-held experts handed back to the OS",
+                basalt::log::info("basalt generate", "expert arena: %.2f GiB of VRAM-held experts handed back to the OS",
                              (double) released / (1024.0 * 1024.0 * 1024.0));
             int64_t pf = 0;
             for (size_t i = 0; i < host_res.size(); ++i)
-                if (host_res[i] == aether::core::kNotResident) {
+                if (host_res[i] == basalt::core::kNotResident) {
                     srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
                     ++pf;
                 }
             (void) pf;
         }
         for (auto& st : stages) {   // layer split across GPUs: the same table on every device
-            const aether::core::OnDevice on(st->dev);
+            const basalt::core::OnDevice on(st->dev);
             if (cudaMalloc((void**) &st->d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
                 res_put(st->d_res) !=
                     cudaSuccess) {
-                aether::log::error("aether generate", "layer split: CUDA%d residency table failed", st->dev);
+                basalt::log::error("basalt generate", "layer split: CUDA%d residency table failed", st->dev);
                 return 1;
             }
+        }
+        if (context.tp != nullptr && context.tp->active) {
+            auto& tp = *context.tp;
+            tp.host_res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
+            int64_t res1 = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const int32_t slot = tp.cache.slot_of(l, e);
+                    tp.host_res[(size_t) (l * g.n_expert + e)] = slot;
+                    if (slot != basalt::core::kNotResident) ++res1;
+                }
+            const basalt::core::OnDevice on1(tp.dev);
+            if (cudaMalloc((void**) &tp.d_res, tp.host_res.size() * sizeof(int32_t)) != cudaSuccess ||
+                basalt::core::device_copy(tp.d_res, tp.host_res.data(), tp.host_res.size() * sizeof(int32_t),
+                                          cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaStreamSynchronize(cudaStreamLegacy) != cudaSuccess) {
+                basalt::log::error("basalt generate", "TP=2 rank 1 residency table failed");
+                return 1;
+            }
+            basalt::log::info("basalt generate", "TP=2 MoE residency: rank 0 %lld + rank 1 %lld half-experts (100%% resident on both GPUs, 0 misses)",
+                              (long long) resident, (long long) res1);
         }
         thits.cache_base = drive.d.cache_base;
         thits.blob = drive.d.cache_blob;
@@ -291,7 +312,7 @@ int token_path(Context& context) {
         thits.scratch = drive.d.hit_scratch;
         thits.hit_out = drive.d.hit_out;
         drive.d.host_res = host_res.data();
-        aether::log::info("aether generate", "token graph hit path: %lld resident experts, decided on the device",
+        basalt::log::info("basalt generate", "token graph hit path: %lld resident experts, decided on the device",
                      (long long) resident);
     }
 

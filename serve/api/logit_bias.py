@@ -38,7 +38,7 @@ def engine_key(bias: dict[int, float] | None) -> str:
     `normalize` makes it, is sent: a request body (whose JSON keys are strings) cannot carry one."""
     if not bias or not all(isinstance(i, int) and isinstance(b, float) for i, b in bias.items()):
         return ""
-    # :g rounds -99.99999 to -100, which the engine reads as a ban
+    # Default :g rounds -99.99999 to -100, which the engine treats as a token ban.
     return " logit_bias=" + ",".join(f"{i}:{b:.9g}" for i, b in sorted(bias.items()))
 
 

@@ -1,17 +1,17 @@
-// src/platform/mapped_file.cpp - see include/aether/platform/mapped_file.hpp.
-#include "aether/platform/mapped_file.hpp"
+// src/platform/mapped_file.cpp - see include/basalt/platform/mapped_file.hpp.
+#include "basalt/platform/mapped_file.hpp"
 
-#include "aether/platform/file.hpp"
+#include "basalt/platform/file.hpp"
 
 #if defined(_WIN32)
-#include "aether/platform/win.hpp"
+#include "basalt/platform/win.hpp"
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
 
-namespace aether::platform {
+namespace basalt::platform {
 
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
@@ -184,4 +184,4 @@ LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress) {
 
 #endif
 
-}  // namespace aether::platform
+}  // namespace basalt::platform

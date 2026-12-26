@@ -5,7 +5,7 @@
 //   - Dense/attention/markov_w2 weights on GPU 0; markov_w1 & stage MXFP4 experts in host RAM
 #pragma once
 
-#include "aether/core/loader.hpp"
+#include "basalt/core/loader.hpp"
 #include "models/ernie55/pack.hpp"
 
 #include <cstdint>
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::ernie55 {
+namespace basalt::models::ernie55 {
 
 class ErnieModel;
 
@@ -75,4 +75,4 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
-}  // namespace aether::models::ernie55
+}  // namespace basalt::models::ernie55

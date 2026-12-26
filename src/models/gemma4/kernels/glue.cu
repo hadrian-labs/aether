@@ -1,21 +1,21 @@
-// src/models/gemma4/kernels/glue.cu - the glue between the products (aether/models/gemma4/kernels.hpp): a block per row,
+// src/models/gemma4/kernels/glue.cu - the glue between the products (basalt/models/gemma4/kernels.hpp): a block per row,
 // its sums in a fixed order, so a row's bits do not depend on the rows beside it.
-#include "aether/models/gemma4/kernels.hpp"
+#include "basalt/models/gemma4/kernels.hpp"
 
-#include "aether/kernels/bf16_bits.hpp"
-#include "aether/kernels/doorbell.cuh"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/q8_1_fm.cuh"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 
 #include <cuda_runtime.h>
 
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 namespace {
 
-namespace bk = aether::kernels;
+namespace bk = basalt::kernels;
 
 constexpr int kThreads = 256;
 constexpr int kEndThreads = 1024;   // ffn_end: one block per row reads its k experts' rows, so the block is wide
@@ -104,8 +104,8 @@ __global__ void __launch_bounds__(kThreads) gelu_pack_kernel(const float* __rest
     act[r * ld + i] = bk::bf16_from_f32(i < n ? gelu_tanh(g[r * ld_gu + i]) * u[r * ld_gu + i] : 0.f);
 }
 
-__global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* __restrict__ g, const float* __restrict__ u, int n,
-                                                             int64_t ld_gu, int64_t ld, float* __restrict__ out) {
+__global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* g, const float* __restrict__ u, int n,
+                                                           int64_t ld_gu, int64_t ld, float* out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int r = blockIdx.y;
@@ -294,4 +294,4 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
     check("moe_merge");
 }
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

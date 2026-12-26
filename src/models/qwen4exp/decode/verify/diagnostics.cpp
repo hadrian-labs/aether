@@ -1,23 +1,24 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
-#include "aether/core/load_progress.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/core/progress.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
-#include "aether/kernels/wait_abort.hpp"
-#include "aether/log.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/kernels/wait_abort.hpp"
+#include "basalt/log.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 namespace verify_detail {
@@ -35,16 +36,12 @@ void diag_active_verifier(std::FILE* f) {
 }
 // every live verifier (a layer split has one per stage), for the release before the engine ends
 void release_live_verifiers(std::FILE* f) {
-    // First raise every mapped host spin flag on every live verifier without touching CUDA so spinning peer/primary
-    // kernels exit even if a CUDA context lock is currently held by a wedged thread.
-    for (auto& slot : g_live)
-        if (Verifier* v = slot.load()) v->signal_gpu_waits();
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
             const bool done = v->release_gpu_waits(5000);
             if (f != nullptr)
-                std::fprintf(f, "aether: released the verify window's GPU waits: the GPU %s\n",
+                std::fprintf(f, "basalt: released the verify window's GPU waits: the GPU %s\n",
                              done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
                                   : "did not finish within 5 s");
         }
@@ -56,7 +53,7 @@ std::string released_note(bool drained) {
 }
 }
 
-void Verifier::signal_gpu_waits() {
+bool Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here reaches
     // them with no API call; UINT32_MAX is past every ring.  (The skip words are device memory, but wait_flag_ge_or
@@ -67,25 +64,21 @@ void Verifier::signal_gpu_waits() {
         *(volatile uint32_t*) (h_flag_ + 8) = UINT32_MAX;
         *(volatile uint32_t*) (h_flag_ + 12) = UINT32_MAX;   // the hand-off a later stage's graph waits for
     }
-    aether::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
+    basalt::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
+    if (tp_sync_ != nullptr) basalt::kernels::tp_sync_abort(*tp_sync_);
     if (dm_ != nullptr) {   // the peer window stops at its next ring; CUDA0's waits on it pass
-        *(volatile uint32_t*) (dm_->h_w + 0) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 16) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 48) = UINT32_MAX;   // the mixer's doorbell and done word
-        *(volatile uint32_t*) (dm_->h_w + 52) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 60) = UINT32_MAX;   // the release word the combine polls with further peers
+        auto release = [](uint32_t* word) {
+            std::atomic_ref<uint32_t>(*word).store(UINT32_MAX, std::memory_order_release);
+        };
+        for (int offset : {0, 16, 48, 52, 60}) release(dm_->h_w + offset);
         for (DecMoe::XPeer& x : dm_->xp) {
-            *(volatile uint32_t*) (x.h_w + 0) = UINT32_MAX;
-            *(volatile uint32_t*) (x.h_w + 16) = UINT32_MAX;
+            release(x.h_w);
+            release(x.h_w + 16);
         }
         dm_->tag_dirty = true;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    aether::platform::store_fence();
-}
-
-bool Verifier::release_gpu_waits(int timeout_ms) {
-    signal_gpu_waits();
+    basalt::platform::store_fence();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     for (cudaStream_t s : {cs_}) {
@@ -101,33 +94,25 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     return true;
 }
 
-std::string Verifier::dm_note(bool query_cuda) const {
+std::string Verifier::dm_note() const {
     const DecMoe* d = dm_;
     if (d == nullptr) return "";
-    auto rd = [](const uint32_t* p) { return *(const volatile uint32_t*) p; };
+    auto rd = [](const uint32_t* p) { return std::atomic_ref<const uint32_t>(*p).load(std::memory_order_acquire); };
     const uint32_t seq = rd(h_seq_);
     std::string s = "; device plan: ring " + std::to_string(seq) + " published";
     if (seq >= 1 && (int64_t) seq <= d->rings) {
-        const aether::kernels::DmRing& r = d->h_ring[seq - 1];
+        const basalt::kernels::DmRing& r = d->h_ring[seq - 1];
         s += " (entries: VRAM " + std::to_string(r.n_vram) + ", peer " + std::to_string(r.n_peer) + ", CPU " +
              std::to_string(r.n_cpu) + ")";
     }
     s += ", host flag " + std::to_string(rd(h_flag_));
     if (d->pdev >= 0) {
         const uint32_t w = rd(d->h_w + 0), done = rd(d->h_w + 16);
-        std::string st = "not launched";
-        if (d->peer_live) {
-            if (query_cuda) {
-                const OnDevice on(d->pdev);
-                const cudaError_t q = cudaStreamQuery(d->ps);
-                st = q == cudaErrorNotReady ? "running" : q == cudaSuccess ? "finished" : cudaGetErrorString(q);
-            } else {
-                st = "live (stream query skipped on watchdog)";
-            }
-        }
+        // The watchdog needs this report before it releases GPU waits. Entering
+        // the driver here can block behind the very submission that stalled.
         s += "; peer card: rung for ring " + std::to_string(w & 0xffffu) + ((w >> 28) & 1u ? " (with entries)" : "") +
-             ", finished ring " + std::to_string(done) + ", its kernel " + st;
-        const std::string ab = aether::kernels::dec_moe_peer_diag(d->h_w + 32);
+             ", finished ring " + std::to_string(done);
+        const std::string ab = basalt::kernels::dec_moe_peer_diag(d->h_w + 32);
         if (!ab.empty()) s += "; the peer window " + ab;
     }
     for (size_t q = 0; q < d->xp.size(); ++q) {
@@ -135,7 +120,7 @@ std::string Verifier::dm_note(bool query_cuda) const {
         const uint32_t w = rd(x.h_w + 0), done = rd(x.h_w + 16);
         s += "; peer " + std::to_string(q + 2) + ": rung for ring " + std::to_string(w & 0xffffu) +
              ((w >> 28) & 1u ? " (with entries)" : "") + ", finished ring " + std::to_string(done);
-        const std::string ab = aether::kernels::dec_moe_peer_diag(x.h_w + 32);
+        const std::string ab = basalt::kernels::dec_moe_peer_diag(x.h_w + 32);
         if (!ab.empty()) s += ", its window " + ab;
     }
     return s;
@@ -171,11 +156,15 @@ void Verifier::diag(std::FILE* f) const {
     // outside a verify stage these are the last window's numbers (it finished), not the stalled work's
     const char* where = progress().where.load();
     const bool current = where != nullptr && std::strncmp(where, "verify window", 13) == 0;
+    // Staging clears the ring before the first poll updates cur_layer_. A host
+    // step ahead of the GPU's last ring belongs to the previous window.
+    const uint32_t rang = rd(h_seq_);
+    const uint32_t step = cur_layer_ + 1;
     std::fprintf(f, "  verify window%s (layers %lld-%lld, device %d): %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
                     "served %u, plan (A) %u, copies (B) %u, hand-off %u\n", current ? "" : " (last window, not the current stage)",
-                 (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_),
+                 (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, step <= rang ? step : 0, rang, rd(h_flag_),
                  rd(h_flagA_), rd(h_flagB_), rd(h_flag_ + 12));
-    if (tail_on()) std::fprintf(f, "  %s\n", dm_note(false).c_str() + 2);
+    if (tail_on()) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

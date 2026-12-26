@@ -6,13 +6,13 @@
 // embeddings as they are (no embedding norm). The text model has no rotary positions, so the rows need no grid.
 #pragma once
 
-#include "aether/vision/preprocess.hpp"
+#include "basalt/vision/preprocess.hpp"
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 /// The projector's name in the pack's `vision/mmproj` section.
 inline constexpr const char* kProjector = "inkling2v";
@@ -41,4 +41,4 @@ bool plan_image(int w, int h, ImagePlan& p, std::string& err);
 /// (Pillow-style bicubic).
 vision::Image encoder_input(const vision::Image& src, const std::vector<uint8_t>& alpha, const ImagePlan& p);
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

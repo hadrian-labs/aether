@@ -1,6 +1,6 @@
 #include "common.hpp"
 
-namespace aether::core {
+namespace basalt::core {
 
 using namespace mtp_detail;
 
@@ -50,7 +50,7 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         for (const auto& [name, c] : hc_fp8_all())
             if (name.rfind("mtp.", 0) == 0)
                 dense += (((uint64_t) c.rows * c.cols + 255) & ~255ull) + (((uint64_t) c.rows * 2 + 255) & ~255ull);
-    } else if (aether::kernels::hc8_only()) {   // the dense blob without the matrices that are held as 8-bit copies only
+    } else if (basalt::kernels::hc8_only()) {   // the dense blob without the matrices that are held as 8-bit copies only
         std::vector<Tensor> tensors;
         if (!parse_index(files.index, tensors, err)) return false;
         uint64_t kept = 0;
@@ -60,13 +60,13 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
         }
         dense = kept;
     }
-    out = dense + (uint64_t) g.n_expert * aether::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    out = dense + (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
     return true;
 }
 
 ModelGeometry MtpDrafter::draft_geometry(const MtpFiles& files, const ModelGeometry& g) {
     ModelGeometry d = g;
-    const uint64_t blob = aether::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
     if (blob > 0 && files.experts.size() >= blob) d.n_expert = (int64_t) (files.experts.size() / blob);
     return d;
 }

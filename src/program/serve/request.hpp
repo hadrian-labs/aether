@@ -3,7 +3,7 @@
 
 #include "state.hpp"
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
 class Request {
 public:
@@ -33,7 +33,7 @@ protected:
     float req_penalty_present{};
     int req_penalty_last_n{};
     // the horde/koboldcpp truncation filters and the temperature stage's dynamic temperature + smoothing
-    // (SamplerParams in aether/kernels/sampler.hpp has the semantics); request_parse refuses the filters
+    // (SamplerParams in basalt/kernels/sampler.hpp has the semantics); request_parse refuses the filters
     // on the wide path (top_k 0 or over 64)
     float req_tfs{};
     float req_typical{};
@@ -57,6 +57,8 @@ protected:
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
+    int req_ppl_score{};   ///< ppl_score=0: force the same windows without scoring or writing rows (a timing mode)
+    int req_ppl_force{};   ///< ppl_force=1: draft and size windows as decode does, judged against the chunk's tokens
     long long req_score{};
     int req_score_top{};
     int req_clip{};
@@ -67,12 +69,13 @@ protected:
     std::string pe{};
     bool ids_ok{};
     bool from_text{};
+    uint64_t held_handle{};   ///< the held prompt the ids start with (`#<handle>`; 0: none)
     int64_t n{};
-    std::unique_ptr<aether::program::grammar::Guard> gguard{};
-    aether::program::ScriptGuard script_guard{};
+    std::unique_ptr<basalt::program::grammar::Guard> gguard{};
+    basalt::program::ScriptGuard script_guard{};
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
-    aether::program::PplGate* ppl{};
+    basalt::program::PplGate* ppl{};
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
@@ -99,11 +102,11 @@ protected:
     const ConvCheckpoint* slot_ck{};
     const std::vector<ConvCheckpoint>* slot_chain{};   ///< the chain slot_ck (or the slot's root) comes from
     int own_slot{};
-    aether::core::ConversationCache::Match parked{};
-    std::optional<aether::core::SavedConversation> incoming{};
+    basalt::core::ConversationCache::Match parked{};
+    std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< `incoming` is another conversation that shares this prompt's start: it goes back to the cache
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
-    std::unique_ptr<aether::core::ConversationKvRead> incoming_kv{};
+    std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
     /// The incoming image goes, with what holds its K/V.
     void drop_incoming() {
         incoming.reset();
@@ -111,13 +114,13 @@ protected:
     }
     int64_t in_tokens{};
     bool in_live{};
-    aether::core::ConversationStore::Match on_disk{};
+    basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
     // per-request sampling (greedy when temperature is absent)
-    aether::kernels::SamplerParams req_sp{};
+    basalt::kernels::SamplerParams req_sp{};
     bool cancelled{};
     std::vector<int32_t> window{};
     std::vector<int32_t> outv{};
@@ -133,6 +136,12 @@ protected:
     int64_t draft_offered{};
     int64_t draft_accepted{};
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
+    /// --decode-timing: this pass's time to its first token, by phase; it goes to the batch slot that writes that token.
+    std::optional<FirstTokenTiming> first_token_timing{};
+    /// The time since the last mark goes to `phase`, until the first token is out.
+    void mark_first_phase(FirstTokenTiming::Phase phase) {
+        if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(phase, Clock::now());
+    }
     double decode_ms{};
     Clock::time_point d0{};
     int64_t fresh{};
@@ -145,11 +154,24 @@ protected:
     int64_t yielded_at{};
     int yielded_slot{};
     int64_t turn_at{};
+    /// The turn checkpoint at `turn_at` becomes the chain's anchor (ConversationCheckpoint::anchor): this request did
+    /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
+    bool turn_anchor{};
     int64_t root_at{};
+    int64_t document_at{-1};
     int64_t media_at{};
     int64_t media_prefix_at{};
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, either edge of the last picture, the turn.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == media_prefix_at; }
+    /// Whether the read stops at `to` to save a conversation checkpoint.
+    bool part_checkpoint(int64_t to) const {
+        return to == turn_at || to == root_at || to == document_at || to == media_at || to == media_prefix_at ||
+               stride_checkpoint(to);
+    }
+    /// The read's stops inside its long text parts (stride_stops), ascending.
+    std::vector<int64_t> stride_at{};
+    /// The part being read, between two stops that are no strides.
+    int64_t part_from{};
+    int64_t part_end{};
+    bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
@@ -159,6 +181,9 @@ protected:
     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
     static constexpr int64_t kWindowReadMax = 128;
     double prompt_ms{};
+    Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
+    /// The net prompt read: from that RESUME to the read's end, without the restore's time.
+    double read_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
@@ -200,6 +225,8 @@ protected:
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
+    /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.
+    virtual int64_t prompt_checkpoint_rows() const { return 0; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
     virtual bool cvec_wanted() const { return req_cvec != 0; }
@@ -226,4 +253,4 @@ protected:
     virtual void prompt_parts_reset() {}
 };
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

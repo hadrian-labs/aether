@@ -1,540 +1,31 @@
-// src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/architecture/batching.md): each active slot's
-// window, the rows the windows share, the groups that run as one batch through the model's sessions, then each slot's
-// accepted drafts, grammar, logprobs, tokens out and next drafts.
+// src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/architecture/batching.md): the split pipeline
+// across two cards, then each round: the windows, the rows they share, the groups that run as one batch through the model's sessions,
+// then each slot's accepted drafts, grammar, logprobs, tokens out and next drafts.
+#include "slot_window.hpp"
 #include "batch_plan.hpp"
 #include "logprobs.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
-#include "aether/core/diag.hpp"
-#include "aether/core/trace.hpp"
-#include "aether/core/window_clock.hpp"
-#include "aether/model/batch_driver.hpp"
-#include "aether/platform/file.hpp"
-#include "aether/protocol.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/trace.hpp"
+#include "basalt/core/window_clock.hpp"
+#include "basalt/model/batch_driver.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/protocol.hpp"
 
 #include <cstdlib>
 #include <iterator>
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
-// A/B switch while the draft cost model is measured: AETHER_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
+// A/B switch while the draft cost model is measured: BASALT_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
 static bool draft_cost_on() {
     static const bool on = [] {
-        const char* v = std::getenv("AETHER_EXP_DRAFT_COST");
+        const char* v = std::getenv("BASALT_EXP_DRAFT_COST");
         return v != nullptr && v[0] == '1';
     }();
     return on;
-}
-
-// A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
-struct SlotWin {
-    int T = 1;
-    bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
-    bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
-    int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
-    int match = 0;
-    std::vector<int32_t> win, out, history;
-    float chance[aether::spec::DraftPolicy::kMaxT] = {};
-    Clock::time_point round0, tw0, tw1;
-    aether::model::DecodeRequest d;
-    // set by slot_window_accept: the accepted drafts, the rows the slot keeps, the tokens' line, the finish reason, the
-    // drafts to start next
-    int a = 0;
-    int kept = 0;
-    int tree_acc = -1;
-    std::string line;
-    const char* fin = nullptr;
-    int want = 0;
-    bool drafting = false;
-    bool solo = true;
-    bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
-    bool emitted = false;    // the window's tokens are written (slot_window_emit)
-    bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
-    // the decode gap warnings: the window's Scope time and the model's parts over it
-    double win_ms = 0;
-    bool have_parts = false;
-    aether::core::WindowParts parts{};
-};
-
-// The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
-// own length rule keeps, or in a confident window as many as the limit).
-void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
-    BSlot& sl = bs[(size_t) b];
-    aether::model::ModelSession& s = slot_session(b);
-    w.reading = !sl.pend.empty();
-    if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
-        w.T = (int) std::min<int64_t>((int64_t) s.max_window(), (int64_t) sl.pend.size());
-        w.from_sfx = false;
-        w.from_grammar = false;
-        w.n_neural = 0;
-        w.match = 0;
-        w.win.assign((size_t) w.T, 0);
-        w.out.assign((size_t) w.T, -1);
-        w.win[0] = sl.x;
-        std::copy(sl.pend.begin(), sl.pend.begin() + (w.T - 1), w.win.begin() + 1);
-        w.history.clear();
-        w.d = {};
-        w.d.tokens = w.win.data();
-        w.d.n_tokens = w.T;
-        w.d.pos = sl.p;
-        w.d.next_token = &w.out[(size_t) w.T - 1];
-        return;
-    }
-    const int own_limit = s.window_limit(sl.p);
-    const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
-                                              own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
-    const int own = s.own_window(sl.dprob, sl.n_dr);
-    const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
-    w.from_sfx = false;
-    w.from_grammar = false;
-    w.n_neural = 0;
-    w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
-        const int k = sl.sfx->propose(most - 1, sl.sbuf);
-        w.match = sl.sfx->last_match();
-        const bool allow_override = lone_round && w.match >= aether::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const aether::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-            if (pk.lookup) {
-                w.T = std::min(pk.t, most);
-                w.from_sfx = true;
-            }
-        }
-    }
-    int T = w.T;
-    std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
-    w.win.assign((size_t) std::max(T, most), 0);
-    w.win[0] = sl.x;
-    std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
-    aether::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
-    bool grammar_added = false;
-    w.n_neural = w.from_sfx ? 0 : (T - 1);
-    if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
-        const int n_in = T - 1;
-        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
-        const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
-        int max_extend_kept = 0;
-        if (allow_extend) {
-            double joint = 1.0;
-            for (; max_extend_kept < n_in; ++max_extend_kept) {
-                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match) : bpolicy->chance_rate(w.chance[max_extend_kept]);
-                if (joint < 0.60) break;
-            }
-        }
-        // Sessions returning copy_drafts() == false are pruning-only under grammars by design (no forced appends).
-        const auto gr = sl.guard->refine_drafts(w.win.data() + 1, n_in, cap, s.copy_drafts(), allow_extend, false, max_extend_kept);
-        if (gr.pruned || gr.added) {
-            T = w.T = gr.n + 1;
-            w.from_grammar = true;
-            grammar_added = gr.added;
-            if (!w.from_sfx) w.n_neural = gr.kept;
-        }
-    }
-    w.win.resize((size_t) T);
-    w.out.assign((size_t) T, -1);
-    w.d = {};
-    w.d.tokens = w.win.data();
-    w.d.n_tokens = T;
-    w.d.pos = sl.p;
-    (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
-    w.tree_acc = -1;
-    if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
-    w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
-    if (sl.pen_n > 0) {
-        w.history.resize((size_t) T * sl.pen_n);
-        aether::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
-        w.d.history = w.history.data();
-        w.d.history_len = sl.pen_n;
-    }
-    sp.counter = (uint64_t) (sl.drawn0 + sl.produced);
-}
-
-// The slot's window is drawn: the accepted drafts, the grammar's mask, the logprobs, the tokens out, the rows it keeps, the
-// slot's next drafts (made while the tokens go out), and its end.
-bool Runtime::slot_window_finish(int b, SlotWin& w) {
-    if (!slot_window_accept(b, w)) return false;
-    aether::model::ModelSession* s = &slot_session(b);
-    const Clock::time_point kept0 = Clock::now();
-    if (const aether::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
-        return false;
-    }
-    gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
-    if (w.want > 0) {
-        const Clock::time_point draft0 = Clock::now();
-        const aether::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
-        gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
-        if (!r.ok() && r.status != aether::model::Status::NotImplemented) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return false;
-        }
-        w.drafting = r.ok();
-    }
-    return slot_window_end(b, w);
-}
-
-// The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
-bool Runtime::slot_window_accept(int b, SlotWin& w) {
-    if (w.reading) {   // every row stays; the slot's next token is the prompt's next one
-        BSlot& sl = bs[(size_t) b];
-        const int T = w.T;
-        sl.ids.insert(sl.ids.end(), w.win.begin(), w.win.end());
-        if (sl.sfx)
-            for (int i = 0; i < T; ++i) sl.sfx->append(sl.pend[(size_t) i]);
-        sl.p += T;
-        sl.x = sl.pend[(size_t) T - 1];
-        sl.pend.erase(sl.pend.begin(), sl.pend.begin() + T);
-        w.kept = T;
-        w.a = 0;
-        w.line.clear();
-        w.fin = nullptr;
-        w.want = 0;
-        w.drafting = false;
-        return true;
-    }
-    std::vector<float> lp_rows;   // a logprobs slot's kept rows (row_logprobs)
-    bool grammar_dead = false;    // the grammar allowed no token: the slot ends as an error after this window
-    const auto failed = [&](const std::string& m) {
-        std::printf("ERR %s\n", m.c_str());
-        return false;
-    };
-    BSlot& sl = bs[(size_t) b];
-    aether::model::ModelSession& s = slot_session(b);
-    const int T = w.T;
-    std::vector<int32_t>& win_ = w.win;
-    std::vector<int32_t>& out_ = w.out;
-    int a = 0;
-    if (w.tree_acc >= 0) a = w.tree_acc;
-    else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
-    const int64_t ctx = slot_context(b);
-    int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
-    if (sl.script_guard.on && script_vocab) {
-        const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
-                                                     std::max<int64_t>(1, ctx - sl.p - 1));
-        std::string why;
-        if (!sl.script_guard.check_window(
-                script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
-                [&](int miss, const std::vector<float>& bias, int32_t& t) {
-                    const aether::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
-                    if (!r.ok()) why = r.message;
-                    return r.ok();
-                }))
-            return failed(why.empty() ? "the script filter draw failed" : why);
-    }
-    if (sl.guard != nullptr && sl.guard->on()) {
-        std::shared_ptr<const std::vector<float>> g_sb;
-        std::vector<float> g_comb;
-        const std::vector<float>* g_bias_ptr = &sl.bias;
-        const bool script_bias_on = sl.script_guard.on && script_vocab;
-        if (script_bias_on) {
-            if (sl.bias.empty()) {
-                g_sb = script_vocab->bias(sl.script_guard.banned_mask, sl.script_guard.hard_ban);
-                g_bias_ptr = g_sb.get();
-            } else {
-                script_vocab->combined_bias(sl.bias, sl.script_guard.banned_mask, sl.script_guard.hard_ban, g_comb);
-                g_bias_ptr = &g_comb;
-            }
-        }
-        const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) n_vocab)
-                                       ? g_bias_ptr->data()
-                                       : nullptr;
-        const aether::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
-        const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
-        int scan_from = 0;
-        bool first_scan = true;
-        while (scan_from <= a) {
-            // Only scan picks this window would actually emit (stop at EOS, cancel, max_new, or context limit).
-            int scan_rows = scan_from;
-            for (int i = scan_from; i <= a; ++i) {
-                ++scan_rows;
-                const int32_t y = out_[(size_t) i];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
-            }
-            // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
-            // allowed at all the slot ends after the valid picks before it, as an error
-            const int miss = sl.guard->scan(out_.data(), scan_rows, scan_from, first_scan);
-            first_scan = false;
-            if (miss < 0) break;
-            int32_t y = -1;
-            std::string why;
-            const aether::program::grammar::Redraw verdict = sl.guard->redraw(
-                *g_bias_ptr,
-                [&](const uint32_t* allow_mask, size_t, int32_t& t) {
-                    const aether::model::Result r = s.resample_row(miss, allow_mask, redraw_bias, t);
-                    if (!r.ok()) why = r.message;
-                    return r.ok();
-                },
-                [&](std::vector<float>& lg) {
-                    lg.resize((size_t) n_vocab);
-                    const aether::model::Result r = s.copy_logits(miss, lg.data());
-                    if (!r.ok()) why = r.message;
-                    return r.ok();
-                },
-                y);
-            if (verdict == aether::program::grammar::Redraw::failed) return failed(why.empty() ? "the masked draw failed" : why);
-            if (verdict == aether::program::grammar::Redraw::dead) {
-                grammar_dead = true;
-                emit_a = miss - 1;
-                a = std::max(0, miss - 1);
-                break;
-            }
-            out_[(size_t) miss] = y;
-            emit_a = a = miss;
-            // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
-            // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
-            const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
-                sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
-                break;
-            a = miss + 1;
-            while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
-            emit_a = a;
-            scan_from = miss + 1;
-        }
-    }
-    sl.drafts_offered += T - 1;
-    sl.drafts_accepted += std::max(0, emit_a);
-    ++sl.windows;
-    std::string line = emit_a >= 0 ? ("BT " + std::to_string(b)) : std::string();
-    const char* fin = nullptr;
-    const int64_t sent0 = sl.produced;
-    if (sl.lp_top >= 0 && emit_a >= 0) {   // the kept rows' logprobs, read before the drafts touch the head
-        lp_rows.resize((size_t) (emit_a + 1) * aether::kernels::kLogprobStride);
-        if (const aether::model::Result r = s.row_logprobs(0, emit_a + 1, out_.data(), sl.lp_top, lp_rows.data()); !r.ok())
-            return failed(r.message);
-    }
-    for (int i = 0; i <= emit_a && fin == nullptr; ++i) {
-        const int32_t y = out_[(size_t) i];
-        if (sl.lp_top >= 0)   // ahead of the BT line
-            aether::protocol::emit_text("BP " + std::to_string(b) +
-                                        logprob_fields(lp_rows.data() + (size_t) i * aether::kernels::kLogprobStride, y, sl.lp_top) + "\n");
-        sl.ids.push_back(i == 0 ? win_[0] : (w.tree_acc >= 0 ? out_[(size_t) i - 1] : win_[(size_t) i]));
-        ++sl.produced;
-        ++sl.p;
-        sl.x = y;
-        if (sl.sfx) sl.sfx->append(y);
-        line += " " + std::to_string(y);
-        const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-        fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
-    }
-    if (grammar_dead && fin == nullptr) fin = "error";
-    const int emitted = (int) (sl.produced - sent0);
-    w.kept = emitted;
-    if (w.kept == 0) {
-        // Grammar dead-ended on row 0: commit row 0 (the previously emitted token) without emitting the forbidden pick.
-        sl.ids.push_back(win_[0]);
-        ++sl.p;
-        w.kept = 1;
-    }
-    stats_window(b, T - 1, std::max(0, emit_a), emitted);
-    sl.n_dr = 0;
-    w.a = a;
-    w.line = line;
-    w.fin = fin;
-    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
-    // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
-    if (w.want > 0 && sl.sfx && lone_round) {
-        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
-        const int m = sl.sfx->last_match();
-        const int min_k = std::min(aether::spec::SuffixDrafter::LONG_ORDER, s.max_window() - 1);
-        if (m >= 2 * aether::spec::SuffixDrafter::LONG_ORDER && k >= min_k && bpolicy->lookup_rate(m) >= 0.90)
-            w.want = 0;
-    }
-    w.drafting = false;
-    return true;
-}
-
-// The tokens go out: the write itself is timed for the gap warning's emit.
-void Runtime::slot_window_emit(int b, SlotWin& w) {
-    if (w.reading || w.emitted) return;
-    w.emitted = true;
-    double emit_ms_w = 0;
-    {
-        const aether::core::trace::Scope es(aether::core::trace::Site::emit, &emit_ms_w);
-        if (!w.line.empty()) aether::protocol::emit_text(w.line + "\n");
-    }
-    gap_emit_ms += emit_ms_w;
-    if (auto& timing = bs[(size_t) b].decode_timing) timing->emit_ms += emit_ms_w;
-}
-
-// The tokens go out while the drafts run; then the drafts are read, and the slot ends or goes on.
-bool Runtime::slot_window_end(int b, SlotWin& w) {
-    BSlot& sl = bs[(size_t) b];
-    aether::model::ModelSession& s = slot_session(b);
-    const int T = w.T, a = w.a;
-    const char* fin = w.fin;
-    if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
-        if (sl.pend.empty() && sl.pend_check && !slot_turn_checkpoint(b)) {
-            std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
-            return false;
-        }
-        sl.gap_armed = false;   // the first window after a read is not judged
-        return true;
-    }
-    slot_window_emit(b, w);
-    if (auto& timing = sl.decode_timing) {
-        timing->rows += w.T;
-        timing->verify_ms += w.win_ms;
-        timing->launch_ms += w.parts.launch_ms;
-        timing->host_ms += w.parts.host_ms;
-    }
-    {   // the decode gap warnings: judge this window's gap since the slot's previous emit, and keep its baselines
-        const Clock::time_point now = Clock::now();
-        WindowRecord rec;
-        rec.slot = b;
-        rec.site = "batch_window";
-        rec.emitted = now;
-        rec.emit_ms = gap_emit_ms - sl.emit0;
-        rec.gap_ms = sl.gap_armed ? std::chrono::duration<double, std::milli>(now - sl.last_emit).count() : -1;
-        rec.window_ms = w.win_ms;
-        rec.round_ms = std::max(0.0, gap_work_ms - sl.work0 - w.win_ms);
-        // the same difference of the offload total, without this window's own offload as it went into it: the other
-        // decode work inside round_ms that computed CPU experts instead of waiting for the GPU
-        const double own_off_ms = w.have_parts ? std::min(w.win_ms, std::max(0.0, w.parts.cpu_offload_ms)) : 0;
-        rec.round_offload_ms = std::max(0.0, gap_offload_ms - sl.off0 - own_off_ms);
-        rec.kv_ms = 0;
-        rec.idle_ms = gap_idle_ms - sl.idle0;
-        // the between-rounds span holds the idle wait too: the command time is what is left of it
-        rec.command_ms = std::max(0.0, (gap_between_ms - sl.between0) - rec.idle_ms);
-        rec.have_parts = w.have_parts;
-        rec.parts = w.parts;
-        rec.excluded = s.window_cold();
-        if (gaps.on_window(rec)) aether::core::trace::mark(aether::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
-        trace_on_gap(rec);   // --trace-gap-ms: a gap this long dumps the flight recorder
-        sl.last_emit = now;
-        sl.idle0 = gap_idle_ms;
-        sl.between0 = gap_between_ms;
-        sl.work0 = gap_work_ms;
-        sl.off0 = gap_offload_ms;
-        sl.emit0 = gap_emit_ms;
-        sl.gap_armed = true;
-        if (!w.line.empty()) decode_tokens += w.kept;   // an empty line: the grammar's dead end on row 0 sent no token
-    }
-    aether::core::progress_beat();
-    if (w.drafting) {
-        const int max_n = std::min(s.max_window() - 1, (int) std::size(sl.dr));
-        const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
-        const Clock::time_point draft0 = Clock::now();
-        if (const aether::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return false;
-        }
-        gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
-        // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
-            double joint = 1.0;
-            for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
-            if (joint >= 0.60) {
-                int tail_match = 0;
-                const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) bpolicy->lookup_rate(tail_match);
-                    for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
-                    sl.n_dr += ext;
-                }
-            }
-        }
-        if (w.solo) {
-            const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (!w.from_grammar) {
-                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
-                else bpolicy->observe_window(w.chance, T, a, ms);
-            } else {
-                bpolicy->observe_cost(T, ms);
-                if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
-            }
-        } else if (!w.from_sfx) {
-            if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
-            else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
-        }
-    } else {
-        sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
-    }
-    if (!aether::core::diagnostics().draft_log.empty()) {
-        static FILE* const f = aether::platform::open_file_utf8(aether::core::diagnostics().draft_log, "a");
-        if (f != nullptr) {
-            const auto msd = [](Clock::time_point x, Clock::time_point y) {
-                return std::chrono::duration<double, std::milli>(y - x).count();
-            };
-            const Clock::time_point tw0 = w.tw0 != Clock::time_point{} ? w.tw0 : w.round0;
-            const Clock::time_point tw1 = w.tw1 != Clock::time_point{} ? w.tw1 : Clock::now();
-            std::fprintf(f, "W %d %d %d %.3f %.3f %.3f", T, a, w.from_sfx ? 1 : 0, msd(w.round0, tw0), msd(tw0, tw1),
-                         msd(tw1, Clock::now()));
-            for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
-            std::fputc('\n', f);
-            if (fin != nullptr) std::fflush(f);
-        }
-    }
-    if (fin != nullptr) end_slot(b, fin);
-    std::fflush(stdout);
-    return true;
-}
-
-void Runtime::end_slot(int b, const char* fin) {
-    BSlot& sl = bs[(size_t) b];
-    for (const std::string& l : gaps.take_lines()) aether::log::raw_text(l);   // the last gap warning lines first
-    if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) aether::log::raw_text(sum);
-    // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
-    const SlotTally* tl = stats.slot(b);
-    const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
-    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
-                (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded);
-    if (sl.decode_timing && sl.windows > 0) {
-        const auto& timing = *sl.decode_timing;
-        const auto adapt = slot_session(b).decode_adapt_stats();
-        const double w = (double) sl.windows;
-        aether::log::info("aether decode timing", "%lld windows, slot %d, avg T %.2f, %.2f tokens/window, "
-                          "%.2f ms/window: shared verify %.2f", (long long) sl.windows, b, timing.rows / w,
-                          (sl.produced - timing.first_tokens) / w, ms / w, timing.verify_ms / w);
-        aether::log::info("aether decode host", "ms/window: shared graph launch %.3f, shared verify host %.3f, "
-                          "emit %.3f; shared adapt thread %.3f; shared swaps copied %.1f MiB in, %.1f MiB out",
-                          timing.launch_ms / w, timing.host_ms / w, timing.emit_ms / w,
-                          (double) (adapt.worker_ns - timing.adapt0.worker_ns) / (w * 1e6),
-                          (double) (adapt.in_bytes - timing.adapt0.in_bytes) / 1048576.0,
-                          (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
-    }
-    if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
-        const double all_ms = sl.sum_ms + ms;
-        aether::log::info("aether serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
-                          sl.sum_prompt.c_str(), (long long) sl.produced, all_ms, all_ms > 0 ? 1000.0 * sl.produced / all_ms : 0.0,
-                          (long long) (sl.sum_drafts_accepted + sl.drafts_accepted), (long long) (sl.sum_drafts_offered + sl.drafts_offered),
-                          sl.checks.size(), std::strcmp(fin, "cancel") == 0 ? " (cancelled)" : "");
-        log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);
-    }
-    const bool was_swapped = sl.swapped;
-    sl.swapped = false;
-    sl.swap.clear();
-    sl.swap_state.clear();
-    sl.active = false;
-    sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
-    sl.cached = !was_swapped && o.prompt_cache > 0;
-    if (!sl.cached) drop_slot(b);
-    sl.idle_busy = busy_now();
-    sl.guard.reset();
-    sl.decode_timing.reset();
-}
-
-void Runtime::drop_slot(int b) {
-    BSlot& sl = bs[(size_t) b];
-    sl.ids.clear();
-    sl.imgs.clear();
-    sl.checks.clear();
-    slot_session(b).kv_trim(0);
-    if (b == 0 && slot0_solo()) clear_solo_book();
-}
-
-void Runtime::release_unheld_slots() {
-    for (int b = 0; b < (int) bs.size(); ++b) {
-        const BSlot& sl = bs[(size_t) b];
-        if (sl.active || sl.cached || (b == 0 && slot0_solo() && (live_ok || !checks.empty()))) continue;
-        drop_slot(b);
-    }
 }
 
 namespace {
@@ -544,22 +35,22 @@ namespace {
 struct SplitPipeJob {
     std::vector<int> slots;
     std::vector<SlotWin> wins;
-    std::vector<aether::model::ModelSession*> ss;
-    std::vector<aether::model::DecodeRequest> rq;
+    std::vector<basalt::model::ModelSession*> ss;
+    std::vector<basalt::model::DecodeRequest> rq;
     Clock::time_point t0{};
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
     int share = 0;   // the slots that share the job's rows (pipeline_share_slots): its drafts' cap, not n_act
     bool confident = false;
-    aether::model::Result res{};
+    basalt::model::Result res{};
 };
 
 void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
     if (w.reading) {
         w.d.row_tokens = nullptr;
-        w.d.next_token = &w.out[(size_t) w.T - 1];
+        w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];
     } else if (w.T > 1) {
         w.d.row_tokens = w.out.data();
         w.d.next_token = nullptr;
@@ -663,7 +154,7 @@ void Runtime::stop_split_pipeline() {
 namespace {
 
 struct DraftPlan {
-    std::vector<aether::model::ModelSession*> ds;
+    std::vector<basalt::model::ModelSession*> ds;
     std::vector<int32_t> anchors;
     std::vector<int64_t> dpos;
     std::vector<int> dn;
@@ -700,14 +191,14 @@ bool Runtime::drain_split_pipeline() {
             dp.dn.push_back(job->wins[k].want);
         }
     }
-    if (const aether::model::Result r = job->ss[0]->decode_kept(job->ss.data(), kept.data(), (int) job->ss.size()); !r.ok()) {
+    if (const basalt::model::Result r = job->ss[0]->decode_kept(job->ss.data(), kept.data(), (int) job->ss.size()); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
     }
     if (!dp.ds.empty()) {
-        const aether::model::Result r =
+        const basalt::model::Result r =
             dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
-        if (!r.ok() && r.status != aether::model::Status::NotImplemented) {
+        if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
@@ -745,13 +236,16 @@ bool Runtime::batch_round() {
         std::printf("ERR %s\n", m.c_str());
         return false;
     };
-    const auto use_draft_cost = [&](const aether::model::ModelSession& s) {
+    const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
         if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
-        if (s.full_draft_windows()) return draft_cost_on();
+        const int b = s.batch_rows();
+        if (slots > (int) basalt::kernels::kWindowSegsMax || (b > 0 && s.round_rows(slots) > b)) return false;
+        if (s.full_draft_windows(slots)) return draft_cost_on();
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots) {
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident, int share_slots,
+                                  bool use_dcost) {
         constexpr int kShortSpecCap = 16;
         constexpr int kLongSpecCap = 96;
         const int n_local = (int) slots_in.size();
@@ -762,23 +256,31 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
-        if (use_draft_cost(slot_session(slots_in[0])) && total_act > 1) {
+        if (use_dcost && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
-            const int most = std::max(1, slot_session(slots_in[0]).max_window());
+            const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
+            const int most = std::max(1, sess0.max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                const int b = slots_in[(size_t) i];
+                const BSlot& sl = bs[(size_t) b];
+                const int own_lim = slot_session(b).window_limit(sl.p);
+                const int lim = (int) std::min<int64_t>(
+                    {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
+                     own_lim > 0 ? (int64_t) std::max(0, own_lim - 1) : INT64_MAX});
                 double all = 1.0;
-                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                for (int k = 0; k < lim; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap);
+            const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
+            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
+                wins[(size_t) i].cost_planned = true;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-        } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
+        } else if (slot_session(slots_in[0]).full_draft_windows(total_act)) {   // every slot its whole window, within the round's rows
             per_slot_cap = full_window_rows(cap, share_slots);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
@@ -872,7 +374,7 @@ bool Runtime::batch_round() {
                 dp.dn.push_back(job.wins[k].want);
             }
         }
-        if (const aether::model::Result r = job.ss[0]->decode_kept(job.ss.data(), kept.data(), (int) job.ss.size()); !r.ok())
+        if (const basalt::model::Result r = job.ss[0]->decode_kept(job.ss.data(), kept.data(), (int) job.ss.size()); !r.ok())
             return failed(r.message);
         stats_lookups_end();
         return true;
@@ -880,11 +382,11 @@ bool Runtime::batch_round() {
     // Phase B of completing a finished stage-1 job (runs on card 0 concurrently with the next microbatch's card-1 stage 1).
     const auto draft_and_end_job = [&](SplitPipeJob& job, DraftPlan& dp, bool card1_busy) -> bool {
         if (!dp.ds.empty()) {
-            for (aether::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(card1_busy);
-            const aether::model::Result r =
+            for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(card1_busy);
+            const basalt::model::Result r =
                 dp.ds[0]->draft_batch(dp.ds.data(), dp.anchors.data(), dp.dpos.data(), dp.dn.data(), (int) dp.ds.size());
-            for (aether::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(false);
-            if (!r.ok() && r.status != aether::model::Status::NotImplemented) return failed(r.message);
+            for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(false);
+            if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (size_t k = 0; k < job.slots.size(); ++k) job.wins[k].drafting = r.ok() && job.wins[k].want > 0;
         }
         for (size_t k = 0; k < job.slots.size(); ++k)
@@ -926,7 +428,7 @@ bool Runtime::batch_round() {
                 std::vector<SlotWin> one_win(1);
                 slot_window_begin(next_b, one_win[0], 1 << 20);
                 auto next_job = make_job(one_slot, one_win, {0}, 1 << 20, 1 << 20, 1, false);
-                const aether::model::Result r0 =
+                const basalt::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), 1);
                 std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
                 if (!r0.ok()) return failed(r0.message);
@@ -947,16 +449,16 @@ bool Runtime::batch_round() {
             std::vector<int> rows;
             int spec_cap = 0, per_slot_cap = 0;
             bool confident = false;
-            const bool full = slot_session(avail[0]).full_draft_windows();
+            const bool full = slot_session(avail[0]).full_draft_windows(total_act);
             const int micro_cap = pipeline_job_cap(cap, (int) avail.size(), total_act, full);
             const int share = pipeline_share_slots((int) avail.size(), total_act, full);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident, share, false);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
-                const aether::model::Result r0 =
+                const basalt::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
                 std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
                 if (!r0.ok()) return failed(r0.message);
@@ -1015,10 +517,10 @@ bool Runtime::batch_round() {
             auto job_a = make_job(sa, wa, {0}, 1 << 20, 1 << 20, 1, false);
             auto job_b = make_job(sb, wb, {0}, 1 << 20, 1 << 20, 1, false);
             stats_lookups_begin();
-            if (const aether::model::Result r0 = job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), 1); !r0.ok())
+            if (const basalt::model::Result r0 = job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), 1); !r0.ok())
                 return failed(r0.message);
             split_pipe_->launch(std::move(job_a));
-            const aether::model::Result r0b = job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), 1);
+            const basalt::model::Result r0b = job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), 1);
             std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
             if (!r0b.ok()) return failed(r0b.message);
             DraftPlan dp;
@@ -1034,7 +536,7 @@ bool Runtime::batch_round() {
             return draft_and_end_job(*done_a, dp, /*card1_busy=*/true);
         }
         // the model's work between rounds (an adaptive tier follows what the slots route), as before a batch round's windows
-        if (const aether::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
+        if (const basalt::model::Result r = slot_session(act[0]).round_begin((int) act.size()); !r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return false;
         }
@@ -1043,15 +545,15 @@ bool Runtime::batch_round() {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
-            aether::core::WindowParts wp0{}, wp1{};
+            basalt::core::WindowParts wp0{}, wp1{};
             w.have_parts = slot_session(b).window_parts(wp0);
             double win_ms = 0;
             w.tw0 = Clock::now();
             {
-                const aether::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+                const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
                 {
-                    const aether::core::trace::Scope ws(aether::core::trace::Site::batch_window, &win_ms);
-                    if (const aether::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
                 }
                 w.tw1 = Clock::now();
                 if (w.have_parts) slot_session(b).window_parts(wp1);   // while the window is still owned: the parts are this thread's own
@@ -1069,7 +571,7 @@ bool Runtime::batch_round() {
         return true;
     }
     const int n_act = (int) act.size();
-    if (const aether::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
+    if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());
         return false;
     }
@@ -1078,7 +580,7 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    const bool dcost_on = use_draft_cost(slot_session(act[0]));
+    const bool dcost_on = !any_reading && use_draft_cost(slot_session(act[0]), n_act);
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
         dcost.set_experts(ex.first, ex.second);
@@ -1086,13 +588,13 @@ bool Runtime::batch_round() {
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
     // whenever drafts do not pay), so it supersedes both the coarse SpecPolicy on/off switch and GroupPolicy splitting.
     const bool bandits = measured && !dcost_on;
-    const bool spec = !bandits || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
+    const bool spec = !bandits || slot_session(act[0]).full_draft_windows(n_act) || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
@@ -1102,12 +604,12 @@ bool Runtime::batch_round() {
             auto job_a = make_job(act, wins, pgroups[0], spec_cap, per_slot_cap, n_act, confident);
             auto job_b = make_job(act, wins, pgroups[1], spec_cap, per_slot_cap, n_act, confident);
             stats_lookups_begin();
-            if (const aether::model::Result r0 =
+            if (const basalt::model::Result r0 =
                     job_a->ss[0]->decode_batch_stage0(job_a->ss.data(), job_a->rq.data(), (int) job_a->ss.size());
                 !r0.ok())
                 return failed(r0.message);
             split_pipe_->launch(std::move(job_a));
-            const aether::model::Result r0b =
+            const basalt::model::Result r0b =
                 job_b->ss[0]->decode_batch_stage0(job_b->ss.data(), job_b->rq.data(), (int) job_b->ss.size());
             std::unique_ptr<SplitPipeJob> done_a = split_pipe_->wait_stage1();
             if (!r0b.ok()) return failed(r0b.message);
@@ -1125,8 +627,14 @@ bool Runtime::batch_round() {
         }
     }
 
-    const std::vector<std::vector<size_t>> groups =
-        bandits ? gpolicy.groups(rows, batch_cap, aether::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+    std::vector<std::vector<size_t>> groups =
+        bandits ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+    if (any_reading) {
+        // Forced rows ignore draft shares. Above the model's preferred width the expert plan can change.
+        const int prefix_cap = slot_session(act[0]).round_rows(1);
+        if (prefix_cap < batch_cap)
+            limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
+    }
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {
@@ -1151,11 +659,12 @@ bool Runtime::batch_round() {
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
-        aether::log::info("aether batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
+        basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
-        aether::log::info("aether batch", "draft cost: %s", dcost.describe().c_str());
-    int round_tokens = 0;
+        basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
+    int round_tokens = 0, round_fin = 0;
+    const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
@@ -1166,9 +675,9 @@ bool Runtime::batch_round() {
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
-        std::vector<aether::model::ModelSession*> ss;
+        std::vector<basalt::model::ModelSession*> ss;
         for (const size_t i : group) ss.push_back(&slot_session(act[i]));
-        aether::core::WindowParts wp0{}, wp1{};
+        basalt::core::WindowParts wp0{}, wp1{};
         const bool have_parts = ss[0]->window_parts(wp0);
         double win_ms = 0;
         int group_rows = 0;
@@ -1176,16 +685,16 @@ bool Runtime::batch_round() {
         const Clock::time_point tw0 = Clock::now();
         Clock::time_point tw1;   // set inside the Owner block below: the per-slot loop after it reads it
         {
-            const aether::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
+            const basalt::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
             {
                 if (group.size() == 1) {
-                    const aether::core::trace::Scope ws(aether::core::trace::Site::batch_window, &win_ms);
-                    if (const aether::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
                 } else {
-                    std::vector<aether::model::DecodeRequest> rq;
+                    std::vector<basalt::model::DecodeRequest> rq;
                     for (const size_t i : group) rq.push_back(wins[i].d);
-                    const aether::core::trace::Scope ws(aether::core::trace::Site::batch_window, &win_ms);
-                    if (const aether::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
+                    const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
+                    if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
                 }
             }
             tw1 = Clock::now();
@@ -1195,7 +704,7 @@ bool Runtime::batch_round() {
         for (const size_t i : group) group_busy = group_busy || !wins[i].reading;
         if (group_busy) decode_busy_s += win_ms / 1000;
         gap_work_ms += win_ms;   // once per call: a group counts once, not once per slot
-        aether::core::WindowParts gp{};   // the group's parts: one difference for all of its slots
+        basalt::core::WindowParts gp{};   // the group's parts: one difference for all of its slots
         if (have_parts) gp = parts_diff(wp1, wp0);
         for (const size_t i : group) {
             wins[i].win_ms = win_ms;
@@ -1213,7 +722,7 @@ bool Runtime::batch_round() {
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
-        std::vector<aether::model::ModelSession*> ds;
+        std::vector<basalt::model::ModelSession*> ds;
         std::vector<int32_t> anchors;
         std::vector<int64_t> dpos;
         std::vector<int> dn;
@@ -1225,43 +734,55 @@ bool Runtime::batch_round() {
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);
             if (!wins[i].reading) round_tokens += wins[i].kept;
+            if (wins[i].fin != nullptr) ++round_fin;
+        }
+        // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
+        // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
+        const int n_next = std::max(1, n_act - round_fin);
+        const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
+                                       slot_session(act[0]).max_window()) - 1;
+        for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
             if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+            // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
+            if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);
-                dn.push_back(wins[i].want);
+                // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
+                // window) the most a window takes
+                dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         const Clock::time_point kept0 = Clock::now();
-        if (const aether::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
+        if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
         gap_work_ms += ms_since(kept0);
         // the drafts and their reads are many short launches: a prompt chunk reading beside holds its next layers meanwhile
-        aether::model::beside_yield().store(true, std::memory_order_release);
+        basalt::model::beside_yield().store(true, std::memory_order_release);
         struct Resume {
-            ~Resume() { aether::model::beside_yield().store(false, std::memory_order_release); }
+            ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
         // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
         for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
-            const aether::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
             const double draft_ms = ms_since(draft0);
             gap_work_ms += draft_ms;
             round_draft_ms += draft_ms;
-            if (!r.ok() && r.status != aether::model::Status::NotImplemented) return failed(r.message);
+            if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
         stats_lookups_end();
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;
-        aether::model::beside_yield().store(false, std::memory_order_release);
+        basalt::model::beside_yield().store(false, std::memory_order_release);
     }
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
@@ -1271,4 +792,4 @@ bool Runtime::batch_round() {
     return true;
 }
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

@@ -1,7 +1,7 @@
 // src/program/model_registry.cpp - matching a pack against the registered model shapes, and the quant rules (see model_registry.hpp).
-#include "aether/program/model_registry.hpp"
+#include "basalt/program/model_registry.hpp"
 
-#include "aether/artifact/gguf_reader.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -9,7 +9,7 @@
 #include <map>
 #include <sstream>
 
-namespace aether::program {
+namespace basalt::program {
 
 namespace {
 
@@ -165,4 +165,4 @@ PackIdentity identify_pack(const core::ModelFile& file) {
     return identify_pack_meta(file.meta(), layout);
 }
 
-}  // namespace aether::program
+}  // namespace basalt::program

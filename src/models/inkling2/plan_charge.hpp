@@ -7,13 +7,13 @@
 // the 64-slot figures and a fixed margin is what left an 8 GB card a few dozen MiB short of a context it used to load.
 #pragma once
 
-#include "aether/model/batch_rows.hpp"
+#include "basalt/model/batch_rows.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 constexpr uint64_t kPlanMiB = 1ull << 20;
 /// A batched window's rows at 64 slots (kBatchRows), and a lone slot's window (kDecodeRows, kWindowRows).
@@ -97,4 +97,4 @@ int64_t fit_context(int64_t want, uint64_t room, int64_t step, PoolAt&& pool_at)
     return lo >= step ? lo : 0;
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

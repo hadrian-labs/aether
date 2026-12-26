@@ -19,13 +19,13 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-#include "aether/models/deepseek41/kernels.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <stdexcept>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 namespace {
 
 constexpr int kThreads = 256;
@@ -96,4 +96,4 @@ void engram_apply(const float* kv, const float* gate_w, const float* keep, int n
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

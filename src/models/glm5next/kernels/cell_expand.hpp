@@ -17,7 +17,7 @@
 
 #include <cstdint>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 void cell_expand(const int32_t* top_pools, const int32_t* pool_idxs, const int32_t* tail_idxs, int32_t sentinel,
                  int32_t* ids_out, int n_tokens, int n_pool, int kpool, int n_top_pool, bool use_tail,
@@ -27,4 +27,4 @@ inline int cell_expand_n_sel(int kpool, int n_top_pool, bool use_tail) {
     return kpool * n_top_pool + (use_tail ? kpool - 1 : 0);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

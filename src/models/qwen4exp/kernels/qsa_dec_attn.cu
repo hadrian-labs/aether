@@ -1,12 +1,12 @@
-// src/models/qwen4exp/kernels/qsa_dec_attn.cu - see include/aether/models/qwen4exp/kernels/qsa_dec_attn.hpp.
-#include "aether/models/qwen4exp/kernels/qsa_dec_attn.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_seg.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q4.hpp"
-#include "aether/kernels/kv_fp4.cuh"
-#include "aether/models/qwen4exp/kernels/kv_q8.hpp"
-#include "aether/kernels/packed_byte.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/q8_1_fm.cuh"
+// src/models/qwen4exp/kernels/qsa_dec_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp.
+#include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/kernels/packed_byte.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2, nv4_scale_pair: the NVFP4 tile decode (this file builds for the arch-specific target)
 #include "fwht256.cuh"   // fwht256_regs: the merge's un-rotation of a rotated pool
 #include "smem_opt_in.cuh"
@@ -19,14 +19,14 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
 // `ushort` comes from the POSIX sys/types.h where there is one; redeclaring the same type is harmless.
 using ushort = unsigned short;
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -73,4 +73,4 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

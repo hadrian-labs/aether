@@ -1,10 +1,10 @@
-// src/models/qwen4exp/kernels/pk_moe.cu - see include/aether/models/qwen4exp/kernels/pk_moe.hpp.  On dec_moe.cuh's device code: it runs that
+// src/models/qwen4exp/kernels/pk_moe.cu - see include/basalt/models/qwen4exp/kernels/pk_moe.hpp.  On dec_moe.cuh's device code: it runs that
 // file's gate/up items (gu2::pair), SwiGLU (dm_swiglu_q8) and down items (dm_down_item).
 #include "dec_moe_prelude.cuh"
-#include "aether/models/qwen4exp/kernels/pk_moe.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int kPkSpan = 64;                         // output columns per down item
@@ -261,7 +261,7 @@ void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scrat
     float* up = gate + (size_t) kDmCap * L.n_ff;
     const int n = a.n_tok * a.k;
     if (n > kDmCap || a.k != 10 || a.n_tok < 1 || a.n_tok > kDmTileEnt || L.up_type != L.gu_type) {
-        aether::log::error("aether", "pk_moe_experts: %d tokens, k %d, gate %d / up %d", a.n_tok, a.k, L.gu_type,
+        basalt::log::error("basalt", "pk_moe_experts: %d tokens, k %d, gate %d / up %d", a.n_tok, a.k, L.gu_type,
                            L.up_type);
         std::exit(1);
     }
@@ -281,7 +281,7 @@ void pk_moe_experts(const NativeExpertLayout& L, const PkMoeArgs& a, void* scrat
         default: break;
     }
     if (!done) {
-        aether::log::error("aether", "pk_moe_experts: formats %d / %d", L.gu_type, L.d_type);
+        basalt::log::error("basalt", "pk_moe_experts: formats %d / %d", L.gu_type, L.d_type);
         std::exit(1);
     }
     check("pk_moe_experts");
@@ -292,4 +292,4 @@ void pk_moe_shared_done(unsigned int* sync, void* stream) {
     check("pk_moe_shared_done");
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

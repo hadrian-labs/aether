@@ -1,7 +1,7 @@
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
 int decode(Context& context) {
     auto& o = *context.o;
@@ -60,12 +60,12 @@ int decode(Context& context) {
         std::vector<int64_t> oracle;
         if (const auto code = cli::load_spec_oracle(o.spec_oracle, oracle)) return *code;
         if (thits.d_res == nullptr) {
-            aether::log::error("aether generate", "--spec needs the device residency table (an expert profile, "
+            basalt::log::error("basalt generate", "--spec needs the device residency table (an expert profile, "
                                  "--expert-cache and the token graph)");
             return 2;
         }
-        aether::core::Verifier ver;
-        aether::core::VerifyHits vh;
+        basalt::core::Verifier ver;
+        basalt::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
@@ -102,7 +102,7 @@ int decode(Context& context) {
                 cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
                 if (adapt_ev != nullptr) cudaEventDestroy(adapt_ev);
                 if (adapt_stream != nullptr) cudaStreamDestroy(adapt_stream);
-                aether::log::error("aether generate", "cannot create the refill stream");
+                basalt::log::error("basalt generate", "cannot create the refill stream");
                 return 1;
             }
         }
@@ -172,26 +172,26 @@ int decode(Context& context) {
                 }
             }
             {
-                const auto& lay_sw = aether::kernels::cpu::expert_layout();
+                const auto& lay_sw = basalt::kernels::cpu::expert_layout();
                 const uint64_t* soff = xcache.slot_offsets();
                 swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
                     if (!lay_sw.has_per_expert(s.layer) || soff == nullptr) return false;
                     const int32_t sl = host_res[(size_t) s.layer * g.n_expert + s.out];
-                    if (sl < 0 || sl >= xcache.full_slots()) return true;
-                    const int64_t cap = xcache.bytes_of((int64_t) sl + 1) - xcache.bytes_of((int64_t) sl);
-                    return (int64_t) lay_sw.blob_size(s.layer, s.in) > cap;
+                    if (sl < 0) return true;
+                    const uint64_t cap = (sl + 1 < xcache.full_slots() ? soff[sl + 1] : (uint64_t) xcache.full_bytes()) - soff[sl];
+                    return lay_sw.blob_size(s.layer, s.in) > cap;
                 }), swaps.end());
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
             const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
-                const size_t nbytes = (size_t) aether::kernels::cpu::expert_layout().blob_size(layer, out);
+                const size_t nbytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
                 return cudaMemcpyAsync(dst, xcache.device_slot(slot), nbytes,
                                        cudaMemcpyDeviceToHost, adapt_stream) == cudaSuccess;
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, copy_back,
                                       [&]() { return cudaStreamSynchronize(adapt_stream) == cudaSuccess; })) {
-                aether::log::error("aether generate", "an adaptive refill failed (copying evicted experts back)");
+                basalt::log::error("basalt generate", "an adaptive refill failed (copying evicted experts back)");
                 return false;
             }
             for (const Swap& s : swaps) {
@@ -200,16 +200,16 @@ int decode(Context& context) {
                 const uint8_t* b = srcp->blob(s.layer, s.in);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
                 if (slot < 0 || b == nullptr ||
-                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) aether::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
+                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
                                     cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
                     if (!pending.empty()) {
                         cudaEventRecord(adapt_ev, adapt_stream);
                         adapt_ev_live = true;
                     }
-                    aether::log::error("aether generate", "an adaptive refill failed");
+                    basalt::log::error("basalt generate", "an adaptive refill failed");
                     return false;
                 }
-                host_res[out] = aether::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+                host_res[out] = basalt::core::kNotResident;   // evicted now: the CPU computes it meanwhile
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }
@@ -226,7 +226,7 @@ int decode(Context& context) {
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
-        aether::core::DraftCumAdapt cum_adapt(aether::core::DraftCumTable::Mtp);
+        basalt::core::DraftCumAdapt cum_adapt(basalt::core::DraftCumTable::Mtp);
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
         // the first window is the last prompt token alone (it produces the first generated token and the MTP's
         // first cell)
@@ -234,14 +234,15 @@ int decode(Context& context) {
         std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        // the MTP's window: the chain (kMtpChainMax) bounds it; a wide --spec leaves the rest to the lookup
+        const int S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, std::min(o.spec, basalt::core::kMtpChainMax));
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         if (use_mtp && !mtp.prewarm(err)) {
-            aether::log::error("aether", "mtp: capturing the draft graphs failed: %s", err.c_str());
+            basalt::log::error("basalt", "mtp: capturing the draft graphs failed: %s", err.c_str());
             return 1;
         }
-        aether::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
-        aether::spec::DraftPolicy policy(o.spec, 0.03, false);   // MTP or lookup window (see draft_policy.hpp)
+        basalt::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        basalt::spec::DraftPolicy policy(o.spec, 0.03, false);   // MTP or lookup window (see draft_policy.hpp)
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         if (o.suffix_draft > 0) {
@@ -264,14 +265,14 @@ int decode(Context& context) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
-                    const aether::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
+                    const basalt::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
                 }
             }
             const bool timed_round = !first_window;
             ++window_hist[(size_t) T];
             if (p + T > o.max_context) {
-                aether::log::error("aether generate", "ran out of context at position %lld", (long long) p);
+                basalt::log::error("basalt generate", "ran out of context at position %lld", (long long) p);
                 return 2;
             }
             window[0] = x;
@@ -292,7 +293,7 @@ int decode(Context& context) {
                 return fatal_start_error(err);
             }
             if (drive.d.failed) {
-                aether::log::error("aether generate", "the expert pool failed at layer %lld expert %lld: %s",
+                basalt::log::error("basalt generate", "the expert pool failed at layer %lld expert %lld: %s",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
                              drive.d.fail ? drive.d.fail : "(no message)");
                 return 1;
@@ -344,7 +345,7 @@ int decode(Context& context) {
             total_ms += round_ms;
             if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             if (rounds % 64 == 0)
-                aether::log::info("aether generate", "position %lld, %lld tokens, %lld rounds", (long long) p,
+                basalt::log::info("basalt generate", "position %lld, %lld tokens, %lld rounds", (long long) p,
                              (long long) produced.size(), (long long) rounds);
         }
         // the last commit (set_commit_async) before anything reads the session again
@@ -369,10 +370,10 @@ int decode(Context& context) {
         drive.routing = nullptr;
         cli::print_routing_dump(o.dump_routing, drive.calls);
     }
-    if (o.stage_timing) aether::core::stage_timing_report(g.n_layers);
+    if (o.stage_timing) basalt::core::stage_timing_report(g.n_layers);
 
     const double decode_ms = cli::print_generation(o, produced, n_prompt, total_ms, prefill_ms, ttft_ms);
-    if (const int rc = aether::models::qwen4exp::measure::write_host_dumps({&o, &g, &ss}, err); rc != 0) return rc;
+    if (const int rc = basalt::models::qwen4exp::measure::write_host_dumps({&o, &g, &ss}, err); rc != 0) return rc;
 
     cli::print_stats({
         .o = o, .g = g, .drive = drive,
@@ -383,8 +384,8 @@ int decode(Context& context) {
         .ms_head = ms_head, .ms_readback = ms_readback, .ms_sample = ms_sample
     });
 
-    aether::core::session_graphs_free(gr);
-    aether::core::doorbell_free(db);
+    basalt::core::session_graphs_free(gr);
+    basalt::core::doorbell_free(db);
     cudaFree(d_next);
     cudaFree(d_logits);
     cudaFree(d_emb);

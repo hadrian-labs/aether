@@ -2,12 +2,12 @@
 // check it without linking the model.
 #pragma once
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/model/adapter.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <string>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 
 inline uint64_t key_u(const GgufFile& g, const char* suffix) {
     const MetaValue* v = g.get(std::string("deepseek41.") + suffix);
@@ -38,4 +38,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

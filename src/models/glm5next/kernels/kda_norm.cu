@@ -8,7 +8,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
 constexpr int kMaxQ = 32;  // hd <= 1024
@@ -51,4 +51,4 @@ void kda_norm(const float* o, const float* z, const float* w, float* out, int n_
     kda_norm_kernel<<<(n_rows + warps - 1) / warps, warps * 32, 0, stream>>>(o, z, w, out, n_rows, hd, eps);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

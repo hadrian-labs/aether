@@ -1,7 +1,7 @@
 // src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the staged sliding-window keys moved into
 // the window rings, the rows' positions, the experts' remap and combine.
-#include "aether/models/inkling2/prompt_kernels.hpp"
-#include "aether/prefill/q8_gemm.hpp"
+#include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 namespace {
 
 void check(const char* what) {
@@ -406,7 +406,7 @@ __global__ void __launch_bounds__(kGateQ8Threads)
 
 void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float eps, void* act, void* stream) {
     if (rows <= 0) return;
-    const int64_t sc_ld = aether::prefill::q8::act_scale_ld(rows);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const size_t sc_off = ((size_t) rows * kWidth + 15) & ~size_t(15);
     rms_norm_q8_planes_prompt_kernel<<<(unsigned) rows, kNormQ8Threads, 0, (cudaStream_t) stream>>>(
         x, w, rows, eps, sc_ld, static_cast<int8_t*>(act),
@@ -416,7 +416,7 @@ void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float e
 
 void attn_gate_q8_planes_prompt(const float* attn, const float* yq, int64_t yq_ld, int rows, void* act, void* stream) {
     if (rows <= 0) return;
-    const int64_t sc_ld = aether::prefill::q8::act_scale_ld(rows);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const size_t sc_off = ((size_t) rows * (kHeads * kHeadDim) + 15) & ~size_t(15);
     const dim3 grid((unsigned) rows, (unsigned) ((kHeads * kHeadDim) / (4 * kGateQ8Threads)));
     attn_gate_q8_planes_prompt_kernel<<<grid, kGateQ8Threads, 0, (cudaStream_t) stream>>>(
@@ -553,4 +553,4 @@ void peer_rows_add(const float* part, const int32_t* row_ix, int count, float* y
     check("peer_rows_add");
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

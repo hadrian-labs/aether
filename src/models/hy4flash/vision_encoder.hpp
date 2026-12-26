@@ -1,20 +1,20 @@
 // src/models/hy4flash/vision_encoder.hpp - the image encoder on the model's card, as the session drives it.
 #pragma once
 
-#include "aether/core/model_file.hpp"
-#include "aether/model/adapter.hpp"
-#include "aether/vision/encoder_cuda.hpp"
-#include "aether/vision/preprocess.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "models/hy4flash/vision.hpp"
 
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 
 /// The merged grid as the engine passes it with the rows: the newline column counts as a column.
-inline model::ImageGrid image_grid(const ImagePlan& p) { return {p.ow + 1, p.oh}; }
+inline model::ImageGrid image_grid(const ImagePlan& p) { return {p.ow + 1, p.oh, p.canvas.w, p.canvas.h}; }
 
 /// --vision (dynamic): the projector of the pack's `vision/mmproj` section staged once in page-locked RAM, as Flash-Next's
 /// in-engine encoder. It holds no VRAM at rest: a request's pictures get a device region (the weights and the work buffers),
@@ -52,4 +52,4 @@ private:
     int device_ = -1;
 };
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

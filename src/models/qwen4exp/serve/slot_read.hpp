@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 constexpr int prompt_store(bool batch_spec, int slot, int main_store) {
     return batch_spec ? slot : main_store;
@@ -46,4 +46,4 @@ bool prompt_draft_kv_write(Prefill& sp, Drafter& mtp, int owner, int64_t first_n
     });
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

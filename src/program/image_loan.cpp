@@ -1,9 +1,9 @@
-// src/program/image_loan.cpp - see include/aether/program/image_loan.hpp.
-#include "aether/program/image_loan.hpp"
+// src/program/image_loan.cpp - see include/basalt/program/image_loan.hpp.
+#include "basalt/program/image_loan.hpp"
 
 #include <algorithm>
 
-namespace aether::program {
+namespace basalt::program {
 
 int64_t kv_startup_budget(int64_t free_bytes, int64_t tracked_bytes) {
     constexpr int64_t bucket = 32ll << 20;
@@ -34,6 +34,25 @@ int64_t image_lend_floor_rows(const std::vector<int32_t>& slot_of, const std::ve
         if (in_ram[i] == 0) floor = std::max<int64_t>(floor, s + 1);
     }
     return floor;
+}
+
+int64_t image_lend_room(int64_t live, int64_t floor, int64_t prompt_first, bool file_refill) {
+    if (live <= 0) return 0;
+    if (file_refill) return live;
+    const int64_t lend_first = prompt_first >= 0 ? prompt_first : live;
+    return std::max<int64_t>(0, live - std::min<int64_t>(floor, lend_first));
+}
+
+bool image_kv_giveback_needed(int64_t need_slots, int64_t live, int64_t ram_room,
+                              const std::vector<int32_t>& slot_of, const std::vector<uint8_t>& in_ram,
+                              size_t row0, size_t row1, bool file_refill) {
+    if (need_slots <= 0 || need_slots <= ram_room) return false;
+    if (need_slots > live || !file_refill) return true;
+    if (in_ram.empty()) return false;
+    const size_t end = std::min({row1, slot_of.size(), in_ram.size()});
+    for (size_t i = row0; i < end; ++i)
+        if (slot_of[i] < 0 && in_ram[i] != 0) return true;
+    return false;
 }
 
 std::vector<std::pair<int, int64_t>> kv_giveback_order(const std::vector<KvHold>& holds, int64_t floor) {
@@ -97,4 +116,4 @@ KvCeiling kv_ceiling(const std::vector<int64_t>& backed, const std::vector<int64
     return out;
 }
 
-}  // namespace aether::program
+}  // namespace basalt::program

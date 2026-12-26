@@ -1,16 +1,17 @@
 // src/model/start.cpp - ModelAdapter::start, the start every session model runs (adapter.hpp).  Its own translation unit:
 // only a program that starts a model (and links core, which places the bytes) pulls it in.
-#include "aether/core/load_progress.hpp"
-#include "aether/core/loader.hpp"
-#include "aether/core/progress.hpp"
-#include "aether/log.hpp"
-#include "aether/model/adapter.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
-namespace aether::model {
+namespace basalt::model {
 
 Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     std::unique_ptr<LoadedModel> m = make_model();
@@ -20,6 +21,13 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     // its copy streams on the main card (the current device) before the plan sizes anything there; a tier card's come with
     // its experts, after its slots are sized
     if (!loader.prepare({-1}, err)) return {Status::Error, std::string(arch()) + ": " + err};
+    if constexpr (platform::kBoundHostRegistration) {
+        // Pre-allocate pinned file-read staging before m->plan() consumes the adapter's shared-memory budget.
+        if (std::string stage_err; !loader.preallocate_staging(stage_err)) {
+            basalt::log::warn("basalt loader", "preallocating pinned file read staging declined (%s); will allocate on demand",
+                              stage_err.c_str());
+        }
+    }
     core::LoadPlan reads;
     std::vector<std::unique_ptr<ModelSession>> sessions;
     // destroyed before the model and the sessions: a start that left GPU work unconfirmed ends here, before their CUDA
@@ -38,4 +46,4 @@ Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     return {};
 }
 
-}  // namespace aether::model
+}  // namespace basalt::model

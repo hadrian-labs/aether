@@ -1,9 +1,9 @@
-// src/vision/encoder_region.cpp - see aether/vision/encoder_region.hpp.
-#include "aether/vision/encoder_region.hpp"
+// src/vision/encoder_region.cpp - see basalt/vision/encoder_region.hpp.
+#include "basalt/vision/encoder_region.hpp"
 
 #include <cuda_runtime.h>
 
-namespace aether::vision {
+namespace basalt::vision {
 
 bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
     drop();
@@ -42,4 +42,4 @@ void EncoderRegion::release() {
     lender_.give_back();
 }
 
-}  // namespace aether::vision
+}  // namespace basalt::vision

@@ -2,7 +2,7 @@
 // the session's caches.
 #pragma once
 
-#include "aether/model/adapter.hpp"
+#include "basalt/model/adapter.hpp"
 #include "models/inkling2/caches.hpp"
 #include "models/inkling2/model.hpp"
 
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 class DsparkHook;
 
@@ -46,4 +46,4 @@ std::unique_ptr<PromptRunner> make_prompt(InklingModel& m, void* stream, std::st
 /// The device bytes of the prompt path (one for every session, including its loaned DSpark prompt tap when `drafter` is on).
 uint64_t prompt_bytes(const Geometry& g, bool drafter = false);
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

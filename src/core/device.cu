@@ -1,9 +1,11 @@
 // src/core/device.cu - the CUDA side of the runtime core.
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/core/device.hpp"
-#include "aether/core/cuda_cc.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/platform/dynlib.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#include "basalt/core/cuda_error.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/dynlib.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,13 +15,15 @@
 #include <cstring>
 #include <limits>
 
-namespace aether::core {
+namespace basalt::core {
 
 namespace {
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        throw CudaError(std::string(what) + ": " + cudaGetErrorString(e), (int) e);
+        // the driver charges GPU memory to the commit charge, so a card with room can refuse for want of that
+        throw CudaError(std::string(what) + ": " + cuda_error_text(e) +
+                            (e == cudaErrorMemoryAllocation ? platform::commit_headroom_note() : ""), (int) e);
     }
 }
 
@@ -93,8 +97,29 @@ bool device_pci_bus_id(int ordinal, std::string& id) {
     return true;
 }
 
+bool device_is_integrated(int ordinal) {
+    if (ordinal < 0) return false;
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return integrated != 0;
+}
+
+double device_mem_bytes(int ordinal) {
+    int khz = 0, bits = 0;
+    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, ordinal) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, ordinal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0.0;
+    }
+    return (khz > 0 && bits > 0) ? 2.0 * (double) khz * 1e3 * (double) bits / 8.0 : 0.0;
+}
+
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
+    r.mem_bytes = device_mem_bytes(ordinal);
     std::string bus;
     int sms = 0;
     if (!device_pci_bus_id(ordinal, bus) || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {
@@ -118,10 +143,7 @@ DeviceRates device_rates(int ordinal) {
         // an integrated GPU hangs off no PCIe link, yet its driver answers generation 1 at width x1, both with
         // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
         // NVML cannot open leaves as unknown.
-        int integrated = 0;
-        const bool asked = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) == cudaSuccess;
-        if (!asked) cudaGetLastError();   // a probe that failed leaves its code for whatever reads the last error next
-        const bool on_link = !asked || integrated == 0;
+        const bool on_link = !device_is_integrated(ordinal);
         if (on_link && gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6)
             r.link_bytes = kLaneBytes[g] * w;
         if (clk && clk(h, 1 /* NVML_CLOCK_SM */, &mhz) == 0) r.sm_hz = (double) sms * mhz * 1e6;
@@ -133,7 +155,7 @@ DeviceRates device_rates(int ordinal) {
 namespace {
 
 std::string device_fault(const char* call, cudaError_t e, int ordinal) {
-    return std::string(call) + ": " + cudaGetErrorString(e) + " (code " + std::to_string((int) e) + "), device " +
+    return std::string(call) + ": " + cuda_error_text(e) + " (code " + std::to_string((int) e) + "), device " +
            std::to_string(ordinal) + " of " + std::to_string(device_count());
 }
 
@@ -151,7 +173,7 @@ bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std
     size_t f = 0, t = 0;
     if (e == cudaSuccess) {
         call = "cudaMemGetInfo";
-        e = aether::core::gpu_mem_info(&f, &t);
+        e = basalt::core::gpu_mem_info(&f, &t);
         if (ordinal >= 0 && ordinal != prev) cudaSetDevice(prev);
     }
     if (e != cudaSuccess) {
@@ -188,6 +210,12 @@ bool devices_allocate(const std::vector<int>& ordinals, std::string& why) {
 }
 
 double device_h2d_gbps(int ordinal) {
+    // The timed rate does not change in a run: probe once per card.
+    static std::atomic<double> cached[64];
+    if (ordinal >= 0 && ordinal < 64) {
+        const double rate = cached[ordinal].load(std::memory_order_relaxed);
+        if (rate > 0.0) return rate;
+    }
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kCopies = 6;
     int prev = 0;
@@ -225,13 +253,14 @@ double device_h2d_gbps(int ordinal) {
     if (host) cudaFreeHost(host);
     cudaGetLastError();
     cudaSetDevice(prev);
+    if (best > 0.0 && ordinal >= 0 && ordinal < 64) cached[ordinal].store(best, std::memory_order_relaxed);
     return best;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core
 
 
-namespace aether::core {
+namespace basalt::core {
 
 std::string device_code_error() {
     // every .cu of the engine is compiled for the same CMAKE_CUDA_ARCHITECTURES, so this kernel stands for all
@@ -239,7 +268,7 @@ std::string device_code_error() {
     const cudaError_t e = cudaFuncGetAttributes(&a, poison_kernel);
     if (e == cudaSuccess) return {};
     cudaGetLastError();
-    return cudaGetErrorString(e);
+    return cuda_error_text(e);
 }
 
 DeviceInfo device_info(int ordinal) {
@@ -265,7 +294,7 @@ DeviceInfo device_info(int ordinal) {
     d.multi_processor_count = p.multiProcessorCount;
 
     size_t free_b = 0, total_b = 0;
-    check(aether::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo");
+    check(basalt::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo");
     d.free_bytes = free_b;
     d.total_bytes = total_b;
 
@@ -275,6 +304,8 @@ DeviceInfo device_info(int ordinal) {
     // The binary holds code for one compute capability only; a card of another compute capability is refused here rather than failing
     // at its first kernel launch.
     if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
+        const std::string hint = cuda_cc_package_hint(d.cc_major, d.cc_minor, kCudaCC);
+        if (!hint.empty()) throw CudaError("device " + d.name + " is " + hint, -1);
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; this build needs an NVIDIA GPU of compute capability " +
                             cuda_cc_dotted(),
@@ -339,4 +370,4 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     return (char*) base_ + start;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

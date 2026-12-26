@@ -1,25 +1,56 @@
 #include "run.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
-#include "aether/models/qwen4exp/kernels/ple.hpp"
-#include "aether/models/qwen4exp/kernels/native_ple_postops.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/models/qwen4exp/prefill/gemm.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/models/qwen4exp/prefill/kernels.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
+#include <cstring>
 #include <exception>
 #include <string>
 #include <vector>
 #include <future>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
     const int64_t T = chunk_len(c0);
+    if (m.tp_sync != nullptr && m.tp_ple != nullptr) {
+        TpPleShare& sh = *m.tp_ple;
+        if (m.tp_sync->rank == 1) {
+            const float* src = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(sh.mu);
+                sh.cv.wait(lk, [&] { return sh.aborted || sh.r0_ready_c0[buf] >= c0; });
+                if (sh.aborted || !sh.r0_ok[buf] || sh.r0_ptr[buf] == nullptr) {
+                    e = "prefill (tp2): rank 0 PLE gather aborted";
+                    return false;
+                }
+                src = sh.r0_ptr[buf];
+            }
+            std::memcpy(m.ple_emb_host[buf], src, (size_t) T * (size_t) N * sizeof(float));
+            {
+                std::lock_guard<std::mutex> lk(sh.mu);
+                sh.r1_done_c0[buf] = c0;
+            }
+            sh.cv.notify_all();
+            return true;
+        }
+        // Rank 0: wait until Rank 1 finished copying the previous chunk out of this double-buffer slot.
+        std::unique_lock<std::mutex> lk(sh.mu);
+        sh.cv.wait(lk, [&] { return sh.aborted || sh.r0_ready_c0[buf] < 0 || sh.r1_done_c0[buf] >= sh.r0_ready_c0[buf]; });
+        if (sh.aborted) {
+            e = "prefill (tp2): PLE share aborted";
+            return false;
+        }
+    }
     auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
     // tokens [a, b): their rows' ids, then the rows.  A long chunk's share runs on several threads: the first chunk's
     // gather runs beside layer 0 alone, and one thread's random reads of the table outlast that layer several times
@@ -28,25 +59,39 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         uint32_t* const ids = m.ple_rows[buf].data();
         for (int64_t t = a; t < b; ++t) {
             const int32_t tok = (int32_t) tokens[c0 + t];
-            aether::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, ids + t * aether::kernels::PLE_N_HEADS);
+            basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, ids + t * basalt::kernels::PLE_N_HEADS);
             pv[0] = pv[1];
             pv[1] = tok;
         }
-        return ss.ple.table->gather_rows(ids + a * aether::kernels::PLE_N_HEADS, (size_t) (b - a),
+        return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
                                          m.ple_emb_host[buf] + a * N, pe);
     };
     constexpr int64_t kPerThread = 2048;
     const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
-    if (nt == 1) return part(0, T, e);
-    std::vector<std::string> errs((size_t) nt);
-    std::vector<std::future<bool>> fut;
-    for (int w = 1; w < nt; ++w)
-        fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
-    bool ok = part(0, T / nt, errs[0]);
-    for (std::future<bool>& f : fut) ok = f.get() && ok;
-    if (!ok)
-        for (const std::string& x : errs)
-            if (!x.empty()) { e = x; break; }
+    bool ok = true;
+    if (nt == 1) {
+        ok = part(0, T, e);
+    } else {
+        std::vector<std::string> errs((size_t) nt);
+        std::vector<std::future<bool>> fut;
+        for (int w = 1; w < nt; ++w)
+            fut.push_back(std::async(std::launch::async, part, T * w / nt, T * (w + 1) / nt, std::ref(errs[(size_t) w])));
+        ok = part(0, T / nt, errs[0]);
+        for (std::future<bool>& f : fut) ok = f.get() && ok;
+        if (!ok)
+            for (const std::string& x : errs)
+                if (!x.empty()) { e = x; break; }
+    }
+    if (m.tp_sync != nullptr && m.tp_ple != nullptr && m.tp_sync->rank == 0) {
+        TpPleShare& sh = *m.tp_ple;
+        {
+            std::lock_guard<std::mutex> lk(sh.mu);
+            sh.r0_ptr[buf] = m.ple_emb_host[buf];
+            sh.r0_ok[buf] = ok;
+            sh.r0_ready_c0[buf] = c0;
+        }
+        sh.cv.notify_all();
+    }
     return ok;
 }
 
@@ -62,19 +107,20 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     // (a pinned buffer only: a pageable copy stages through the host)
     side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
     cudaStream_t const up = side ? m.copy : m.cs;
-    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
-        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
-            cudaSuccess ||
-        cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
-        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+    const size_t bytes = (size_t) T * N * sizeof(float);
+    const auto check = [&](cudaError_t status, const char* step) {
+        if (status == cudaSuccess) return true;
+        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(status) +
+              " (" + step + ", chunk at " + std::to_string(c0) + ", " + std::to_string(bytes) + " bytes)";
         return false;
-    }
+    };
+    if (side && (!check(cudaEventRecord(m.ple_go, m.cs), "record start") ||
+                 !check(cudaStreamWaitEvent(m.copy, m.ple_go), "wait for start"))) return false;
+    if (!check(cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, up), "copy") ||
+        !check(cudaEventRecord(m.ple_copied[ple_buf], up), "record completion")) return false;
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
-        if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
-            err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
+        if (!check(cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]), "wait for previous buffer")) return false;
         ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {
             return run.ple_gather(c1, b, run.ple_next_err);
         });
@@ -100,12 +146,12 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
                     for (size_t a = 2; a < w.size(); a += kSlice) {
                         if (m.warm.stop.load(std::memory_order_acquire)) return;
                         const size_t b = std::min(a + kSlice, w.size());
-                        rows.resize((b - a) * aether::kernels::PLE_N_HEADS);
+                        rows.resize((b - a) * basalt::kernels::PLE_N_HEADS);
                         for (size_t i = a; i < b; ++i) {
                             const int32_t tok = (int32_t) w[i];
                             const int32_t pv[2] = {(int32_t) w[i - 2], (int32_t) w[i - 1]};
-                            aether::kernels::ngram_rows(&tok, pv, 1, consts,
-                                                        rows.data() + (i - a) * aether::kernels::PLE_N_HEADS);
+                            basalt::kernels::ngram_rows(&tok, pv, 1, consts,
+                                                        rows.data() + (i - a) * basalt::kernels::PLE_N_HEADS);
                         }
                         if (!table->warm_rows(rows.data(), b - a, e)) return;
                     }
@@ -131,8 +177,8 @@ bool Prefill::Run::Chunk::ple_rows() {
         // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
         // projections as GEMMs (a token at a time they re-read the whole BF16 key per token), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
         const auto tp = Clock::now();
-        const aether::kernels::PleWeights& pw = ss.ple.w;
-        const int64_t HD = aether::kernels::ple_hc_dim();
+        const basalt::kernels::PleWeights& pw = ss.ple.w;
+        const int64_t HD = basalt::kernels::ple_hc_dim();
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
         for (int64_t s0 = 0; s0 < T; s0 += SB) {
@@ -155,25 +201,25 @@ bool Prefill::Run::Chunk::ple_rows() {
             }
             m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
             try {
-                aether::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
+                basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
         }
         owner.stats_.ms_ple += ms_since(tp);
     } else {
         const auto tp = Clock::now();
         for (int64_t t = 0; t < T; ++t) {
-            aether::kernels::PleOut po;
+            basalt::kernels::PleOut po;
             po.normalized = m.ple_norm;
             po.result = m.R + t * D;
             try {
-                aether::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
+                basalt::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
                                            ss.ple.scratch, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-            aether::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+            basalt::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
         }
         owner.stats_.ms_ple += ms_since(tp);
     }
     return true;
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

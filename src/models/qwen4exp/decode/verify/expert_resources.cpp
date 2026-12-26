@@ -1,25 +1,26 @@
-#include "aether/kernels/moe_ffn.hpp"
-#include "aether/core/device_copy.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "aether/core/load_progress.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/core/diag.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/models/qwen4exp/decode/gdn_head_split.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/kernels/iq_kernels.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/kernels/cpu/pool.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/core/progress.hpp"
-#include "aether/core/route_report.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/decode/series.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/core/route_report.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -27,31 +28,24 @@
 #include <utility>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 
 int Verifier::tile_type(int64_t l) const {
     // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
-    // dot on its own rows). Beside a peer card running tile kernels (dm_->ptile), CUDA0 also runs tiles so GPU 0 and the
-    // peer share identical W4A16 tensor-core arithmetic and skip unused Q8_1 input quantization.
+    // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
     const int t = tile_format(l);
-    if (t == 4046) return 4046;   // v8 per-expert NVFP4+MXFP8 always runs split tensor-core tiles
     const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
-    const bool peer_tiles = dm_ != nullptr && dm_->ptile && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
-    return t == 40 && !(ar_on() || alone || peer_tiles) ? 0 : t;
+    return t == 40 && !(ar_on() || alone) ? 0 : t;
 }
 
 int Verifier::tile_format(int64_t l) const {
     if (g_ == nullptr || g_->dense() || l < 0) return 0;
-    const auto& lay = aether::kernels::cpu::expert_layout();
-    if (!lay.native || (size_t) l >= lay.fmt.size()) return 0;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
     const auto& f = lay.fmt[(size_t) l];
-    if (lay.has_per_expert(l)) {
-        if (lay.is_per_expert_fp4_mx8(l) && f.n_embd == 2048 && f.n_ff == 512) return 4046;
-        return 0;
-    }
-    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
-    const aether::kernels::NativeExpertLayout L = aether::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    if (f.gu_type == 40 && L.bytes == aether::kernels::moe::tail_offset(2048, 512) + 16) return 40;
+    if (f.n_embd != 2048 || (f.n_ff != 512 && f.n_ff != 256) || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
+    const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, (int) f.n_ff) + 16) return 40;
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
     return 0;
 }
@@ -66,9 +60,9 @@ bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
 }
 
 bool Verifier::dm_init(std::string& err) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
     bool fine = false;   // the planner is off because nothing needs it
     const bool peers = peer_ != nullptr || !xpeers_.empty();
@@ -95,23 +89,27 @@ bool Verifier::dm_init(std::string& err) {
         else if (split && !peers && f.n_ff != 640) why = "an expert format the kernels do not cover";
     }
     if (why != nullptr) {
-        if (fine) aether::log::info("aether verify", "the device-planned MoE tail is not needed: %s", why);
-        else if (all_resident_ && lay.native) aether::log::info("aether verify", "the device-planned MoE tail is off: %s (every expert is resident)", why);
-        else aether::log::warn("aether verify", "the device-planned MoE tail is off: %s", why);
-        if (route_tail_skip_ > 0) aether::log::info("aether verify", "route-tail-skip is off: it needs the device-planned MoE tail");
-        if (route_prior_ > 0.0f) aether::log::info("aether verify", "route-prior is off: it needs the device-planned MoE tail");
+        if (fine) basalt::log::info("basalt verify", "the device-planned MoE tail is not needed: %s", why);
+        else if (all_resident_ && lay.native) basalt::log::info("basalt verify", "the device-planned MoE tail is off: %s (every expert is resident)", why);
+        else basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
+        if (route_tail_skip_ > 0) basalt::log::info("basalt verify", "route-tail-skip is off: it needs the device-planned MoE tail");
+        if (route_prior_ > 0.0f) basalt::log::info("basalt verify", "route-prior is off: it needs the device-planned MoE tail");
         route_tail_skip_ = 0;
         route_prior_ = 0.0f;
         return true;
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
+    // the tail holds every row of the windows this verifier takes (max_t_), up to its own cap; a window of more rows
+    // than the tail holds stays host-planned (stage_batch), and the mixer split stays whole on CUDA0 instead of
+    // cutting its rows below kDmMixMaxT (gs_init)
     dm_rows_ = std::min(max_t_, rows);
+    if (allow_series_) series_rows_ = basalt::models::qwen4exp::series::rows(dm_rows_, solo_max_t());
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
-    d->xh_stride = aether::kernels::dec_moe_xh_bytes((int) N) / (size_t) kVerifyDmMaxRows * (size_t) T;
+    d->xh_stride = basalt::kernels::dec_moe_xh_bytes((int) N) / (size_t) kVerifyDmMaxRows * (size_t) T;
     bool ok = cudaMalloc((void**) &d->res0, (size_t) LE * 4) == cudaSuccess &&
               cudaMalloc((void**) &d->res1, (size_t) LE * 4) == cudaSuccess &&
               cudaMalloc((void**) &d->plan, sizeof(DmPlan)) == cudaSuccess &&
@@ -138,11 +136,11 @@ bool Verifier::dm_init(std::string& err) {
     d->vram = -1;
     if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
         ok = cudaMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == cudaSuccess &&
-             aether::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+             basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
     if (ok)
         ok = cudaMalloc((void**) &d->ptab0, (size_t) LE * 8) == cudaSuccess &&
              cudaMemset(d->ptab0, 0, (size_t) LE * 8) == cudaSuccess &&
-             aether::kernels::dec_moe_table_load(cs_);   // dm_sync's table puts on the window's stream
+             basalt::kernels::dec_moe_table_load(cs_);   // dm_sync's table puts on the window's stream
     if (ok && diagnostics().wait_stats)
         ok = cudaMalloc((void**) &d->wstat, kDmStatWords * 8) == cudaSuccess &&
              cudaMemset(d->wstat, 0, kDmStatWords * 8) == cudaSuccess;
@@ -160,11 +158,11 @@ bool Verifier::dm_init(std::string& err) {
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
     // the CPU warm-up is for layers with q8 activation rows
-    const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const aether::kernels::cpu::NativeFmt& f) {
-        return f.gu_act == aether::kernels::cpu::kNativeActF32;
+    const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+        return f.gu_act == basalt::kernels::cpu::kNativeActF32;
     });
     const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
-                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const aether::kernels::cpu::NativeFmt& f) {
+                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
                               return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
                           });
     std::vector<int8_t> rq_h;
@@ -182,21 +180,13 @@ bool Verifier::dm_init(std::string& err) {
         std::vector<NativeExpertLayout> ls((size_t) g.n_layers);
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            if (tile_format(l) == 4046) {
-                // Mixed v8 FP4+MX8: peer card holds NVFP4 experts; use NVFP4 offsets/types for its tile kernel.
-                ls[(size_t) l] = native_expert_layout(40, 40, f.n_embd, f.n_ff, 0.0f, 40);
-            } else {
-                ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-            }
+            ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
             d->pq2 |= f.gu_type == 42;
         }
-        // the tensor-core experts: every layer NVFP4 (or v8 mixed FP4+MX8 peer-NVFP4) 2048 x 512 on the tiles
-        // (the main card's tile format), on every peer card that holds their kernel; the rows are then f16 for all of them
+        // the tensor-core experts: every layer NVFP4 2048 x 512 on the tiles (the main card's tile format), on every peer card
+        // that holds their kernel; the rows are then f16 for all of them
         bool tile_all = !d->pq2 && dec_moe_peer_tile_ok();
-        for (int64_t l = 0; tile_all && l < g.n_layers; ++l) {
-            const int tf = tile_format(l);
-            tile_all = (tf == 40 || tf == 4046);
-        }
+        for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40;
         for (PeerExperts* xpe : xpeers_) {
             if (!tile_all || xpe == nullptr || !xpe->valid()) continue;
             const OnDevice onx(xpe->device());
@@ -209,20 +199,20 @@ bool Verifier::dm_init(std::string& err) {
             return false;
         }
         ok = d->pblocks > 0 && cudaStreamCreateWithFlags(&d->ps, cudaStreamNonBlocking) == cudaSuccess &&
-             aether::kernels::dec_moe_table_load(d->ps) &&
+             basalt::kernels::dec_moe_table_load(d->ps) &&
              cudaMalloc((void**) &d->ptab, (size_t) LE * 8) == cudaSuccess &&
              cudaMemset(d->ptab, 0, (size_t) LE * 8) == cudaSuccess &&
              cudaMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-             aether::core::device_copy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
+             basalt::core::device_copy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
              cudaMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
              cudaMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
              cudaMalloc((void**) &d->parr, 64) == cudaSuccess;
         d->tag = true;
-        for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = aether::kernels::dec_moe_tag_word();
+        for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
         if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
         d->shadow1.assign((size_t) LE, INT32_MIN);
         if (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs))
-            aether::log::warn("aether verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
+            basalt::log::warn("basalt verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
         // further peers: a window, ring and doorbell each; cards that hold several peers split their blocks
         std::vector<int> devs = {d->pdev};
         for (PeerExperts* xpe : xpeers_)
@@ -232,7 +222,7 @@ bool Verifier::dm_init(std::string& err) {
         for (PeerExperts* xpe : xpeers_) {
             if (xpe == nullptr || !xpe->valid()) continue;
             if ((int) d->xp.size() == kDmMaxX) {
-                aether::log::warn("aether verify", "the device plan serves %d further peers; the others' experts run on the CPU",
+                basalt::log::warn("basalt verify", "the device plan serves %d further peers; the others' experts run on the CPU",
                                   kDmMaxX);
                 break;
             }
@@ -251,11 +241,11 @@ bool Verifier::dm_init(std::string& err) {
                 const OnDevice onx(x.dev);
                 x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
-                     aether::kernels::dec_moe_table_load(x.ps) &&
+                     basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
                      cudaMemset(x.ptab, 0, (size_t) LE * 8) == cudaSuccess &&
                      cudaMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == cudaSuccess &&
-                     aether::core::device_copy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
+                     basalt::core::device_copy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), cudaMemcpyHostToDevice) == cudaSuccess &&
                      cudaMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
                      cudaMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == cudaSuccess &&
                      cudaMalloc((void**) &x.parr, 64) == cudaSuccess;
@@ -274,13 +264,8 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->pool = warm_pool_;
         w->bytes = lay.fmt[0].bytes;
         w->down_off = lay.fmt[0].down_off;
-        w->up_off = lay.fmt[0].up_off;
-        w->gu_row = lay.fmt[0].gu_row;
-        w->d_row = lay.fmt[0].d_row;
-        w->n_ff = (int) lay.fmt[0].n_ff;
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }
@@ -291,10 +276,10 @@ bool Verifier::dm_init(std::string& err) {
         served += ")";
         if (d->ptile) served += " on the 16-bit tiles";
     }
-    aether::log::info("aether verify", "the MoE tail planned on the device%s%s", served.c_str(),
+    basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
                  all_resident_ ? ", for the windows with experts out of VRAM" : "");
     if (d->warm != nullptr)
-        aether::log::info("aether verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
+        basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
     return true;
 }
 
@@ -341,11 +326,11 @@ std::vector<std::string> Verifier::route_report() const {
     if (dm_ == nullptr || dm_->route_counts == nullptr) return {};
     const OnDevice on(device_);
     unsigned long long c[8] = {};
-    if (aether::core::device_copy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (basalt::core::device_copy(c, dm_->route_counts, sizeof c, cudaMemcpyDeviceToHost) != cudaSuccess) {
         cudaGetLastError();
         return {};
     }
-    return ::aether::core::route_report(c, route_tail_skip_, route_prior_);
+    return ::basalt::core::route_report(c, route_tail_skip_, route_prior_);
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

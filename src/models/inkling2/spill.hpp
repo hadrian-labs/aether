@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 /// Zeroed bytes after a spilled layer's last slot, and at the start of a RAM slot a chunk does not stage when the slot
 /// before it is read: the prompt path's products read past the end of a weight matrix (a tile's last K step runs over a
@@ -107,4 +107,4 @@ inline int64_t kept_positions(int64_t need, int64_t step, int64_t base, int64_t 
 /// the memory freed, beside the switch's own read or restore of the deeper conversation.
 inline bool resume_trims(int64_t keep, int64_t backed) { return keep > 0 && 2 * keep <= backed; }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

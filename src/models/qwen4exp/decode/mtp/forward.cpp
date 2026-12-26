@@ -1,11 +1,19 @@
 #include "common.hpp"
-#include "aether/models/qwen4exp/kernels/i8p_head.hpp"
-#include "aether/models/qwen4exp/kernels/q80_vhead.hpp"
-#include "aether/kernels/q80_screen.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 
-namespace aether::core {
+namespace basalt::core {
 
 using namespace mtp_detail;
+
+// Every hyper-connection read of the round and chain graphs (and the MLP read's router) as the one-kernel read, whose
+// bits are fused_gr_read_multi's.
+bool mtp_detail::dec_draft_hcf() {
+    // the fused read is built for Flash-Next's widths
+    static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    return on;
+}
 
 namespace {
 
@@ -13,17 +21,10 @@ namespace {
 // K/V beside Q, the shared expert beside the routed ones, the next step's hidden input beside the head); the same
 // kernels on the same inputs, so the same bits.
 constexpr bool dec_draft_par() { return true; }
-// Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
-// fused_gr_read_multi's.
-bool dec_draft_hcf() {
-    // the fused read is built for Flash-Next's widths
-    static const bool on = aether::kernels::hc_fused_supported() && aether::models::qwen4exp::shape_is_flash();
-    return on;
-}
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
-aether::kernels::HcFusedArgs hcf_args(const aether::kernels::FusedGrArgs* fa, int T, float* xn, int n_embd) {
-    aether::kernels::HcFusedArgs h;
+basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn, int n_embd) {
+    basalt::kernels::HcFusedArgs h;
     h.n_embd = n_embd;
     h.T = T; h.R = fa[0].R; h.R_out = fa[0].R_out; h.apply = fa[0].apply;
     h.bo_prev = fa[0].bo_prev; h.inj_prev = fa[0].inj_prev;
@@ -37,7 +38,7 @@ aether::kernels::HcFusedArgs hcf_args(const aether::kernels::FusedGrArgs* fa, in
 
 // The hidden input branch: h2_ <- fc_hidden(rms(R) * w) per stream, T rows.
 void MtpDrafter::record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t cs) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const int64_t N = g_->n_embd, HC = g_->hc;
     native_qsa_rms_norm_weighted(R, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
     for (int c0 = 0; c0 < T * HC; c0 += 8) {
@@ -49,7 +50,7 @@ void MtpDrafter::record_hidden(const float* R, int T, uint8_t* xq, cudaStream_t 
 
 // The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
 bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err, bool reuse_row) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
@@ -262,7 +263,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             else   // the generic top-k kernel for any other expert and pick count, or unrenormalised weights
                 router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk);
         }
-        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) aether::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_,
+        moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
@@ -336,7 +337,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
         if (T == 1 && screen_ != nullptr && diag_ == nullptr) {   // the screened whole vocabulary
-            aether::kernels::q80_screen_top1(screen_, head_->weights(), xq_, (int) N, n_vocab_, screen_scr_, out_ids_, cs,
+            basalt::kernels::q80_screen_top1(screen_, head_->weights(), xq_, (int) N, n_vocab_, screen_scr_, out_ids_, cs,
                                              nullptr, probs_, head_->planes());
             return true;
         }
@@ -344,12 +345,12 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // another order: last bits)
         if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
             (head_->type() == 13
-                 ? aether::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
+                 ? basalt::kernels::q5k_proxy_top1(proxy_, dhead_, xq_, (int) nv, n_tier1_, dvocab_, out_ids_, probs_,
                                                    proxy_scratch_, cs)
              : head_->type() == GGML_Q8_0
-                 ? aether::kernels::q80_proxy_top1(proxy_, head_->weights(), xq_, (int) nv, n_tier1_, dvocab_, out_ids_,
+                 ? basalt::kernels::q80_proxy_top1(proxy_, head_->weights(), xq_, (int) nv, n_tier1_, dvocab_, out_ids_,
                                                    probs_, proxy_scratch_, cs, true)
-                 : aether::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_, xq_,
+                 : basalt::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_, xq_,
                                                    (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
                                                    rows_mapped_)))
             return true;

@@ -5,8 +5,8 @@
 // authors.  MIT licence: see THIRD_PARTY_LICENSES.
 #pragma once
 
-#include "aether/ggml/ggml.h"
-#include "aether/log.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/log.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -23,10 +23,10 @@
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
-#include "aether/ggml/ggml_common.h"
+#include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
-#error "the MMQ kernels are built for compute capability 8.9 (an Ada peer) and 12.0 only"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#error "the MMQ kernels are built for compute capability 8.0 / 8.6 / 8.9 (an older peer) and 12.0 only"
 #endif
 
 #define WARP_SIZE 32
@@ -36,7 +36,7 @@
 #define GGML_UNUSED(x) (void) (x)
 #define GGML_UNUSED_VARS(...) do { (void) sizeof((__VA_ARGS__, 0)); } while (0)
 #define GGML_PAD(x, n) (((x) + (n) - 1) & ~((n) - 1))
-#define GGML_ABORT(...) do { aether::log::error("aether", __VA_ARGS__); std::abort(); } while (0)
+#define GGML_ABORT(...) do { basalt::log::error("basalt", __VA_ARGS__); std::abort(); } while (0)
 #define GGML_ASSERT(x) if (!(x)) GGML_ABORT("GGML_ASSERT(%s) failed", #x)
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg);

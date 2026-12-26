@@ -19,9 +19,9 @@
 // (j = 0..7) is values (16 c + j, 16 c + j + 8): the two nibbles of NVFP4 code byte j, and the activation row's word j
 // of the group (xh_pos). k16 product m takes pairs 2 m and 2 m + 1 of every thread.
 
-#include "aether/kernels/expert_rows.hpp"
-#include "aether/kernels/iq_kernels.hpp"
-#include "aether/kernels/pdl.hpp"
+#include "basalt/kernels/expert_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 / e4m3x4_f16x2, shared with the v3 prompt attention
 
 #include <cuda_bf16.h>
@@ -32,7 +32,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace aether::kernels::xt {
+namespace basalt::kernels::xt {
 
 constexpr int kNvfp4 = 40, kMxfp8 = 46;
 constexpr int kChunk = 128;          ///< k a pipeline stage carries
@@ -88,7 +88,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace aether::kernels, visible from xt)
+// e2m1x8_f16x2 and e4m3x4_f16x2 live in kernels/cuda/fp4_cvt.cuh (namespace basalt::kernels, visible from xt)
 // NVFP4's UE4M3 sub-block scale, whole, in both halves of an f16 pair (bit 7 ignored, 0x7F as 0): the value the other
 // NVFP4 kernels use (ggml halves it and doubles the codes)
 // Branch free: the byte converts in both halves, its magnitude kept (bit 7 is E4M3's sign), and 0x7F's NaN becomes 0 in
@@ -370,14 +370,14 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
 }
 
 /// Gate/up with the SwiGLU: work item blockIdx.x = tile * (2 n_ff / ROWS) + row block.
-template<int TY, int K, class C>
+template<int TY, int K, class C, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
                                                            uint16_t* __restrict__ H) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    gate_up_item<TY, K, C, true>(P, L, X, H, smem, tile, rblk);
+    gate_up_item<TY, K, C, PDL>(P, L, X, H, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) X; (void) H;
     __trap();
@@ -495,14 +495,14 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
 }
 
 /// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
-template<int TY, int K, class C, class F>
+template<int TY, int K, class C, class F, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                         float* __restrict__ out, F f, bool fin) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     const int nblk = (int) L.n_embd / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    down_item<TY, K, C, F, true>(P, L, H, out, f, fin, smem, tile, rblk);
+    down_item<TY, K, C, F, PDL>(P, L, H, out, f, fin, smem, tile, rblk);
 #else
     (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin;
     __trap();
@@ -512,4 +512,4 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
 /// Tiles a call of `pairs` entries over at most `groups` groups can have.
 constexpr int max_tiles(int pairs, int groups, int tt) { return (pairs + tt - 1) / tt + (pairs < groups ? pairs : groups); }
 
-}  // namespace aether::kernels::xt
+}  // namespace basalt::kernels::xt

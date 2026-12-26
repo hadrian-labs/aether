@@ -1,19 +1,20 @@
-// src/kernels/cuda/q8_mma.cu - see include/aether/kernels/q8_mma.hpp.
+// src/kernels/cuda/q8_mma.cu - see include/basalt/kernels/q8_mma.hpp.
 //
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: src/ops/linear/kernels/q8/q8_a16_mma.cuh (q8_a16_mma_kernel),
 // q8_schedule.cuh (Q8A16MmaSchedule) and the tile tables of src/ops/linear/split/q8/shapes/n6144_k2048.cu,
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
-#include "aether/kernels/q8_mma.hpp"
-#include "aether/kernels/pdl.hpp"
+#include "basalt/kernels/q8_mma.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 
-namespace aether::kernels::q8mma {
+namespace basalt::kernels::q8mma {
 namespace {
 
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
@@ -265,10 +266,12 @@ struct Args {
 
 template <class Cfg>
 void launch(const Args& a) {
-    static bool attr = false;
-    if (!attr) {
+    static std::atomic<bool> attr[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
         cudaFuncSetAttribute(q8_a16_mma_kernel<Cfg>, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::kSharedBytes);
-        attr = true;
+        attr[dev].store(true, std::memory_order_release);
     }
     Segs sg{};
     int tiles = 0;
@@ -517,10 +520,12 @@ void launch_sliced(const Args& a) {
     }
     sg.n = a.nseg;
     constexpr int smem = (int) sizeof(SlicedStorage<S>);
-    static bool attr = false;
-    if (!attr) {
+    static std::atomic<bool> attr[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
         cudaFuncSetAttribute(q8_sliced_kernel<S, SharedScales>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        attr = true;
+        attr[dev].store(true, std::memory_order_release);
     }
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
     launch_pdl(q8_sliced_kernel<S, SharedScales>, grid, dim3(S::kThreads), (size_t) smem, a.s,
@@ -659,4 +664,4 @@ void run(Table t, const Seg* segs, int n, int64_t K, const uint16_t* x, int T, v
     dispatch(t, Args{segs, n, (int) K, T, x, (cudaStream_t) stream});
 }
 
-}  // namespace aether::kernels::q8mma
+}  // namespace basalt::kernels::q8mma

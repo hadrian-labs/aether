@@ -1,9 +1,9 @@
-// src/vision/mrope_positions.cpp - see aether/vision/mrope_positions.hpp.
-#include "aether/vision/mrope_positions.hpp"
+// src/vision/mrope_positions.cpp - see basalt/vision/mrope_positions.hpp.
+#include "basalt/vision/mrope_positions.hpp"
 
 #include <algorithm>
 
-namespace aether::vision {
+namespace basalt::vision {
 
 std::string mrope_positions(const int64_t* ids, int64_t n, const std::vector<int64_t>& pads, const std::vector<MediaGrid>& grids,
                             int64_t cells, int32_t* pos, std::vector<int64_t>& runs) {
@@ -40,4 +40,4 @@ std::string mrope_positions(const int64_t* ids, int64_t n, const std::vector<int
     return "";
 }
 
-}  // namespace aether::vision
+}  // namespace basalt::vision

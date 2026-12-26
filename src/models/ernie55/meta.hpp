@@ -1,12 +1,12 @@
 // src/models/ernie55/meta.hpp - metadata validation and description for ERNIE-5.5-Flash packs (CPU-only, no CUDA).
 #pragma once
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/model/adapter.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <string>
 
-namespace aether::models::ernie55 {
+namespace basalt::models::ernie55 {
 
 inline uint64_t key_u(const GgufFile& g, const char* suffix) {
     const MetaValue* v = g.get(std::string("ernie55.") + suffix);
@@ -37,4 +37,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace aether::models::ernie55
+}  // namespace basalt::models::ernie55

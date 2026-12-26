@@ -1,19 +1,19 @@
-// src/kernels/cuda/gdn_commit.cu - the plain GDN commit: see include/aether/kernels/gdn_window.hpp.
-#include "aether/kernels/gdn_commit.cuh"
+// src/kernels/cuda/gdn_commit.cu - the plain GDN commit: see include/basalt/kernels/gdn_window.hpp.
+#include "basalt/kernels/gdn_commit.cuh"
 
 #include <cuda_runtime.h>
 
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 using namespace gdn_dev;
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { aether::log::error("aether", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
@@ -34,8 +34,10 @@ void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks, int m
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const dim3 grid((unsigned) (blocks > 0 ? blocks : 1)), block(32, RG);
+    // three sizes only: the rows a solo verifier can keep, the segmented kernels' rows, and a wide window's
     if (max_n <= 8) gdn_commit_layers_pipe_kernel<8><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
-    else gdn_commit_layers_pipe_kernel<kDecMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    else if (max_n <= kSegMaxT) gdn_commit_layers_pipe_kernel<kSegMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    else gdn_commit_layers_pipe_kernel<kRecBlockRows><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
     check("gdn_commit_layers");
 }
 
@@ -45,4 +47,4 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 inline constexpr float kPeerHeldWeight = 0.35f;   // what an expert a peer holds is worth to the main card, against one nothing holds
 inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert needs before moving to the main tier
@@ -60,8 +60,7 @@ private:
 class SwapRanker {
 public:
     // The cap covers the base share; saturation counts main pairs, not the once fill.
-    bool across(const SwapRankInput& input, size_t base, size_t cap, size_t saturation, std::vector<Swap>& swaps,
-                float promote_margin = kPromoteMargin) {
+    bool across(const SwapRankInput& input, size_t base, size_t cap, size_t saturation, std::vector<Swap>& swaps) {
         constexpr float once_bar = 1.0f;
         constexpr size_t once_cap = 16;
         swaps.clear();
@@ -80,7 +79,7 @@ public:
                 const float u = input.usage[i];
                 if (input.res[i] >= 0) vict_.push_back({u, input.profile[i], l, e});
                 else if (u >= 1.5f)
-                    cand_.push_back({input.on_peer(i) ? u - promote_margin : u, input.profile[i], l, e});
+                    cand_.push_back({input.on_peer(i) ? u - kPromoteMargin : u, input.profile[i], l, e});
                 else if (u >= once_bar && !input.on_peer(i)) once_.push_back({u, input.profile[i], l, e});
             }
         }
@@ -180,4 +179,4 @@ private:
     }
 };
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

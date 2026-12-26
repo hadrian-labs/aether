@@ -29,7 +29,7 @@ def start_failure_hint(log: str | None, offset: int) -> str:
     if DRAFT_HEAD_FAIL not in text:
         return ""
     said = [e.text for x in text.splitlines()
-            if (e := engine_line(x.strip())) is not None and e.tag == "aether mtp"
+            if (e := engine_line(x.strip())) is not None and e.tag == "basalt mtp"
             and ("draft head over" in e.text or "hint:" in e.text)]
     return ". mtp: " + DRAFT_HEAD_FAIL + ". " + (" ".join(said) if said else "Hint: " + DRAFT_HEAD_HINT)
 
@@ -61,7 +61,7 @@ class LoadBars:
     each card's share in turn ("loading model weights: cuda0 3.1/12.5", then "cuda1" ...), then "ram" and the parts
     the engine names (an n-gram table kept in RAM), the label padded to the longest so the bar stays put. finish()
     collapses the bar into one result line that splits the total by part, as the engine's plan does
-    (`aether load: share`). Off a terminal the row prints as text once per heartbeat, only while its bytes move,
+    (`basalt load: share`). Off a terminal the row prints as text once per heartbeat, only while its bytes move,
     without a part: a sample of the whole load is not any part's. Each part instead prints one line when its last
     byte lands, with its exact total. progress() is the bar of a page that draws no rows: the same one counter.
 
@@ -98,6 +98,7 @@ class LoadBars:
         self.shown: list[str] = []                     # the rows on screen
         self.kv: list[tuple[str, int, int, str]] = []       # (target, bytes, tokens, kind): backed, not loaded
         self.kv_room: dict[str, tuple[int, int]] = {}       # target: (more bytes, tokens), where the state grows
+        self.kv_floor: dict[str, int] = {}                  # target: bytes a KV floor holds there from the start
 
     def key(self, target: str) -> str:
         """A part's name in a console line: `cuda<N>` as nvidia-smi numbers it, any other as the engine names it."""
@@ -123,7 +124,7 @@ class LoadBars:
         return f"{head} {(self._part(sh['done'], sh['total']) if sh else '').rjust(width)}"
 
     def set_share(self, target: str, done: int, total: int) -> None:
-        """`done` of `total` bytes of the engine's plan land in `target` (`aether load: share`): the label's part on a
+        """`done` of `total` bytes of the engine's plan land in `target` (`basalt load: share`): the label's part on a
         terminal; off one, a line once its last byte lands."""
         with self.lock:
             if self.t0 is None:
@@ -157,12 +158,12 @@ class LoadBars:
         return " ".join(f"{self.key(t)}={u / 10:.1f}GiB" for (t, _), u in zip(parts, units))
 
     def set_stages(self, targets: list[str]) -> None:
-        """Where the engine will place, in order (`aether load: stages <target>...`): the label is as wide as the longest."""
+        """Where the engine will place, in order (`basalt load: stages <target>...`): the label is as wide as the longest."""
         with self.lock:
             self.into_pad = max([self.into_pad] + [len(self.key(t)) for t in targets])
 
     def set_into(self, target: str) -> None:
-        """The engine places into `target` from now on (`aether load: into <target>`): the weights' row takes it as its
+        """The engine places into `target` from now on (`basalt load: into <target>`): the weights' row takes it as its
         label on a terminal. Off one nothing prints: the destination's own line comes when its last byte lands."""
         with self.lock:
             self.into = target
@@ -345,26 +346,41 @@ class LoadBars:
         sessions hold together then."""
         self.kv_room[target] = (nbytes, tokens)
 
+    def set_kv_floor(self, target: str, nbytes: int) -> None:
+        """The engine's word at READY for a KV floor (--kv-pool): the bytes the floor holds on the device from the start."""
+        self.kv_floor[target] = nbytes
+
     def kv_lines(self) -> list[str]:
         """One line per device: all the session state backed there (solo, batch slots, draft K/V).  A state that grows
         with its conversations reads `backed now/its ceiling` (the most the device backs of it before a request is
         refused: what is backed and the room the engine states) and `ceiling=` the tokens its sessions hold together
-        then."""
+        then.  With a KV floor held (`--kv-pool`) it reads `held floor/ceiling` instead, and `elastic` only when the
+        ceiling is above the held floor."""
         out = []
-        for target in dict.fromkeys([x[0] for x in self.kv] + list(self.kv_room)):
+        for target in dict.fromkeys([x[0] for x in self.kv] + list(self.kv_floor) + list(self.kv_room)):
             mine = [x for x in self.kv if x[0] == target]
             total = sum(x[1] for x in mine)
             solo = [x[2] for x in mine if x[3] == ""]
             slots = [x[2] for x in mine if x[3] == "slot"]
             draft = sum(x[1] for x in mine if x[3] == "draft")
             name = self.key(target)
-            if target in self.kv_room:
-                more, tokens = self.kv_room[target]
-                tags = ["elastic"]
+            held = self.kv_floor.get(target)
+            if target in self.kv_room or held is not None:
+                more, tokens = self.kv_room.get(target, (0, 0))
+                tags = []
+                if held is not None:
+                    ceiling = max(total + more, held)
+                    head = f"held {held / 2**30:.1f}/{ceiling / 2**30:.1f}GiB {name}"
+                    if f"{ceiling / 2**30:.1f}" != f"{held / 2**30:.1f}":
+                        tags.append("elastic")
+                else:
+                    head = f"{total / 2**30:.1f}/{(total + more) / 2**30:.1f}GiB {name}"
+                    tags.append("elastic")
                 if slots:
                     tags.append((f"solo={solo[0]} " if solo else "") + f"slots={len(slots)}")
-                tags.append(f"ceiling={tokens}")
-                out.append(tagged("kv", f"{total / 2**30:.1f}/{(total + more) / 2**30:.1f}GiB {name} {' '.join(tags)}"))
+                if target in self.kv_room:
+                    tags.append(f"ceiling={tokens}")
+                out.append(tagged("kv", head + (f" {' '.join(tags)}" if tags else "")))
                 continue
             head = f"{total / 2**30:.1f}GiB {name}"
             if not slots and not draft:
@@ -414,6 +430,7 @@ class LoadBars:
                 self.out.write(line + "\n")
             self.kv.clear()
             self.kv_room.clear()
+            self.kv_floor.clear()
             self.rows.clear()
             self.shares.clear()
             self.out.flush()
@@ -432,9 +449,9 @@ def server_line(text: str) -> None:
 
 
 def load_progress(line: str):
-    """(target, done, total) from an engine `aether load: weights <done> <total>` line, else None."""
+    """(target, done, total) from an engine `basalt load: weights <done> <total>` line, else None."""
     parts = line.split()
-    if parts[:2] != ["aether", "load:"] or len(parts) != 5 or parts[2] != LoadBars.WEIGHTS:
+    if parts[:2] != ["basalt", "load:"] or len(parts) != 5 or parts[2] != LoadBars.WEIGHTS:
         return None
     try:
         return parts[2], int(parts[3]), int(parts[4])
@@ -443,10 +460,10 @@ def load_progress(line: str):
 
 
 def load_kv(line: str):
-    """(target, bytes, tokens, kind) from an engine `aether load: kv [slot|draft ]<target> <bytes> <tokens>` line (kind ""
+    """(target, bytes, tokens, kind) from an engine `basalt load: kv [slot|draft ]<target> <bytes> <tokens>` line (kind ""
     for the solo session), else None."""
     parts = line.split()
-    if parts[:3] != ["aether", "load:", "kv"]:
+    if parts[:3] != ["basalt", "load:", "kv"]:
         return None
     rest = parts[3:]
     kind = rest.pop(0) if rest and rest[0] in ("slot", "draft") else ""
@@ -456,39 +473,39 @@ def load_kv(line: str):
 
 
 def load_planning(line: str) -> bool:
-    """Whether an engine line is `aether load: planning`: the start is deciding where everything goes."""
-    return line.split() == ["aether", "load:", "planning"]
+    """Whether an engine line is `basalt load: planning`: the start is deciding where everything goes."""
+    return line.split() == ["basalt", "load:", "planning"]
 
 
 # a part of the start's total, as the engine names it: a destination (`cuda0`, `ram`) or words (`n-gram table`)
 _PART = r"[A-Za-z][A-Za-z0-9_-]*(?: [A-Za-z][A-Za-z0-9_-]*)*"
-_STAGES = re.compile(rf"aether load: stages ({_PART}(?:, {_PART})*)")
-_SHARE = re.compile(rf"aether load: share ({_PART}) (\d+) (\d+)")
-_INTO = re.compile(rf"aether load: into ({_PART})")
+_STAGES = re.compile(rf"basalt load: stages ({_PART}(?:, {_PART})*)")
+_SHARE = re.compile(rf"basalt load: share ({_PART}) (\d+) (\d+)")
+_INTO = re.compile(rf"basalt load: into ({_PART})")
 
 
 def load_stages(line: str):
-    """The targets of an engine `aether load: stages <target>, ...` line, in order, else None."""
+    """The targets of an engine `basalt load: stages <target>, ...` line, in order, else None."""
     m = _STAGES.fullmatch(" ".join(line.split()))
     return m.group(1).split(", ") if m else None
 
 
 def load_share(line: str):
-    """(target, done, total) from an engine `aether load: share <target> <done> <total>` line, else None."""
+    """(target, done, total) from an engine `basalt load: share <target> <done> <total>` line, else None."""
     m = _SHARE.fullmatch(" ".join(line.split()))
     return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
 
 
 def load_into(line: str):
-    """Where the engine places now from a `aether load: into <target>` line (one of the stages), else None."""
+    """Where the engine places now from a `basalt load: into <target>` line (one of the stages), else None."""
     m = _INTO.fullmatch(" ".join(line.split()))
     return m.group(1) if m else None
 
 
 def load_total(line: str):
-    """The bytes of the whole start from an engine `aether load: total <bytes>` line, else None."""
+    """The bytes of the whole start from an engine `basalt load: total <bytes>` line, else None."""
     parts = line.split()
-    if len(parts) == 4 and parts[:3] == ["aether", "load:", "total"] and parts[3].isdigit():
+    if len(parts) == 4 and parts[:3] == ["basalt", "load:", "total"] and parts[3].isdigit():
         return int(parts[3])
     return None
 
@@ -500,9 +517,9 @@ def engine_warning(line: str):
 
 
 def engine_ram_floor(line: str):
-    """The text after `RAM floor ` of an engine `aether generate: RAM floor ...` line, else None."""
+    """The text after `RAM floor ` of an engine `basalt generate: RAM floor ...` line, else None."""
     e = engine_line(line)
-    if e is not None and e.tag == "aether generate" and e.text.startswith("RAM floor ") and e.text[10:].strip():
+    if e is not None and e.tag == "basalt generate" and e.text.startswith("RAM floor ") and e.text[10:].strip():
         return e.text[10:].strip()
     return None
 
@@ -527,10 +544,11 @@ def start_errors(log: str | None, offset: int) -> list[str]:
 
 
 def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=20.0, out=None, gpus=None,
-                  on_progress=None, kv_rooms=None) -> None:
+                  on_progress=None, kv_rooms=None, kv_floors=None) -> None:
     """Show load progress and warnings from the engine log, with a heartbeat while idle. `on_progress(dict)` gets
     LoadBars.progress() after each batch of log lines. `kv_rooms`: the (target, bytes, tokens) the engine's INFO facts
-    gave for a session state that grows, which the caller fills before it sets `done`."""
+    gave for a session state that grows, which the caller fills before it sets `done`. `kv_floors`: the (target, bytes)
+    of the KV floors held from the start, filled the same way."""
     global _active
     bars = _active = LoadBars(out, gpus)
     t0 = last = time.time()
@@ -575,6 +593,8 @@ def narrate_start(log_path: str, offset: int, done: threading.Event, heartbeat=2
         if stop:
             for room in kv_rooms or ():
                 bars.set_kv_room(*room)
+            for floor in kv_floors or ():
+                bars.set_kv_floor(*floor)
             bars.finish()
             if _active is bars:
                 _active = None

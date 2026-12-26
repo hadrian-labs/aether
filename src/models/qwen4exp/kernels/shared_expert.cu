@@ -18,15 +18,15 @@
 // The canonical projections use their explicit Q8_0/Q8_K activation images. The scalar gate reads the original F32
 // input and uses the BF16 MMVF plus an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1
 // MMVQ and FP32 SwiGLU.
-#include "aether/models/qwen4exp/kernels/shared_expert.hpp"
-#include "aether/kernels/bf16_gemv.hpp"
-#include "aether/kernels/bf16_bits.hpp"
-#include "aether/kernels/f16_bits.hpp"
-#include "aether/kernels/quantize_act.hpp"
-#include "aether/models/qwen4exp/kernels/s2_gemv_q8.hpp"
-#include "aether/models/qwen4exp/kernels/s_gemv.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/models/qwen4exp/kernels/s2_gemv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -39,9 +39,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int THREADS = 128;
@@ -99,6 +99,9 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
 }
 
 constexpr bool fused_swiglu_q81_enabled() { return true; }
+// windows of 2 and 3 tokens run the wider windows' int8-row products (the 32-row tile blocks, the SwiGLU quantized
+// apart): the same bits as the four-row blocks, and the shared branch ends sooner after the router
+constexpr bool shared_tiles(int n_tok) { return n_tok >= 2 && n_tok <= 3; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
 // x's q8_1 (n_ff <= n_embd)
 constexpr int kSharedMultiRows = 320;
@@ -106,6 +109,11 @@ constexpr int kSharedMultiRows = 320;
 // itself, the same bits), else the q8_1 kernel and the projection
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
                  int64_t n_embd, int n_tok, void* stream) {
+    if (nw.down_type == kNativeI8Row && shared_tiles(n_tok)) {
+        native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
+        native_i8row_mmvq_tiles(nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+        return;
+    }
     if (nw.down_type == kNativeI8Row && native_i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
         native_i8row_swiglu_down(gate, up, nw.down_data, out, (int) n_ff, (int) n_embd, n_tok, stream);
         return;
@@ -141,7 +149,8 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     const void* x_q8_1 = nw.q8_1;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
+        if (shared_tiles(n_tok)) native_i8row_mmvq_tiles_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
+        else native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
     } else {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
@@ -178,7 +187,8 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
     cudaStream_t cs = (cudaStream_t) stream;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+        if (shared_tiles(n_tok)) native_i8row_mmvq_tiles_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+        else native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
     } else {
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {
@@ -224,7 +234,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
         if (native_down) native_mmvq_weight_bytes(native->down_type, (int) n_ff, (int) n_embd);
     }
     if (scratch == nullptr) {
-        aether::log::error("aether", "shared_expert: scratch is null; the caller owns it "
+        basalt::log::error("basalt", "shared_expert: scratch is null; the caller owns it "
                              "(see shared_expert_scratch_bytes)");
         std::exit(1);
     }
@@ -282,7 +292,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
             native_mmvq(native->down_type, native->down_data, native->q8_1, out, (int) n_ff, (int) n_embd, 1, stream);
         } else if (down_form.act_kind == 1) {
             if (n_ff % 256 != 0) {
-                aether::log::error("aether", "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
+                basalt::log::error("basalt", "shared_expert: the down weight wants Q8_K but n_ff %lld is not a multiple "
                                      "of 256; Q8_K is structurally impossible here", (long long) n_ff);
                 std::exit(1);
             }
@@ -305,7 +315,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            aether::log::error("aether", "shared_expert: %s", cudaGetErrorString(e));
+            basalt::log::error("basalt", "shared_expert: %s", cudaGetErrorString(e));
             std::exit(1);
         }
     }
@@ -317,7 +327,7 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     // k > 64 is refused rather than truncated: silently summing the first 64 of a longer list would be a
     // wrong answer that looks like a right one, and no geometry in this artifact comes close to it.
     if (k > 64) {
-        aether::log::error("aether", "moe_combine: k = %lld exceeds 64", (long long) k);
+        basalt::log::error("basalt", "moe_combine: k = %lld exceeds 64", (long long) k);
         std::exit(1);
     }
     const unsigned grid = (unsigned) ((n_embd + THREADS - 1) / THREADS);
@@ -326,10 +336,10 @@ void moe_combine(const float* parts, const float* weights, const float* shared, 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();
         if (e != cudaSuccess) {
-            aether::log::error("aether", "moe_combine: %s", cudaGetErrorString(e));
+            basalt::log::error("basalt", "moe_combine: %s", cudaGetErrorString(e));
             std::exit(1);
         }
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

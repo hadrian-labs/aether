@@ -1,8 +1,8 @@
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
-#include "aether/program/expert_spill.hpp"
+#include "basalt/program/expert_spill.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
 int dispatch(Context& context) {
     auto& o = *context.o;
@@ -34,9 +34,11 @@ int dispatch(Context& context) {
     auto& vis_enc = *context.vis_enc;
     auto& stages = *context.stages;
     auto& last_st = *context.last_st;
+    auto& tp = *context.tp;
     auto& stage_of = context.stage_of;
     auto& profile_all = *context.profile_all;
     auto& kv_floor = *context.kv_floor;
+    auto& kv_pools = context.kv_pools;
     auto& bslot_ss = *context.bslot_ss;
     auto& slot_cap = *context.slot_cap;
     auto& slot0_is_solo = *context.slot0_is_solo;
@@ -80,7 +82,7 @@ int dispatch(Context& context) {
 
     // Where the routed experts live, fastest tier first, and a warning when any of them is only in the file (decode
     // reads those from the SSD).  Called once the tiers are final.
-    aether::program::ExpertSpill tier_spill;   // the experts only the file holds, once the tiers are final
+    basalt::program::ExpertSpill tier_spill;   // the experts only the file holds, once the tiers are final
     auto report_expert_tiers = [&]() {
         uint64_t b_vram = 0, b_peer = 0, b_ram = 0, b_top = 0, b_file = 0;
         int64_t n_file = 0;
@@ -89,10 +91,11 @@ int dispatch(Context& context) {
         const bool arena_ok = srcp == &arena_src && arena_src.mapped();
         for (int64_t l = 0; l < g.n_layers; ++l) {
             for (int64_t e = 0; e < g.n_expert; ++e) {
-                const uint64_t blob = aether::kernels::cpu::expert_layout().blob_size(l, e);
+                const uint64_t blob = basalt::kernels::cpu::expert_layout().blob_size(l, e);
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
+                if (tp.active) on_gpu = on_gpu || tp.cache.slot_of(l, e) >= 0;
                 bool on_peer = peer.valid() && peer.has(l, e);
                 for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
                 if (on_gpu) b_vram += blob;
@@ -108,13 +111,13 @@ int dispatch(Context& context) {
         tier_spill = {n_file, g.n_layers * g.n_expert, b_file};
         const double total = (double) (b_vram + b_peer + b_ram + b_top + b_file);
         if (total <= 0.0) return;
-        aether::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top) / (double) (g.n_layers * g.n_expert) / 1e6);
+        basalt::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top) / (double) (g.n_layers * g.n_expert) / 1e6);
         constexpr double kGiB = 1073741824.0;
         auto pct = [&](uint64_t b) { return 100.0 * (double) b / total; };
         // RAM is the loaded copy (the bytes the loader reports); the top-up added after the load is shown beside it
         char top[48] = "";
         if (b_top > 0) std::snprintf(top, sizeof top, " + %.1f GiB topped up", (double) b_top / kGiB);
-        aether::log::info("aether generate", "experts live in VRAM %.1f GiB (%.0f%%), peer GPU %.1f GiB (%.0f%%), RAM "
+        basalt::log::info("basalt generate", "experts live in VRAM %.1f GiB (%.0f%%), peer GPU %.1f GiB (%.0f%%), RAM "
                              "%.1f GiB%s (%.0f%%), file (SSD) %.1f GiB (%.0f%%); %.1f GiB in all",
                      (double) b_vram / kGiB, pct(b_vram), (double) b_peer / kGiB, pct(b_peer), (double) b_ram / kGiB, top,
                      pct(b_ram + b_top), (double) b_file / kGiB, pct(b_file), total / kGiB);
@@ -122,7 +125,7 @@ int dispatch(Context& context) {
         if (!o.resident_cpu_experts) levers += ", --resident-experts";
         if (o.peer_device < 1) levers += ", gpu 0,1 with gpu-mode peer";
         if (o.batch > 1) levers += ", a lower --max-running";
-        aether::program::warn_spill(tier_spill, levers);
+        basalt::program::warn_spill(tier_spill, levers);
     };
     if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part
         std::vector<std::string> parts(o.gpus.cards.size());
@@ -131,7 +134,7 @@ int dispatch(Context& context) {
             std::snprintf(b, sizeof b, "%lld experts (%.1f GiB)", (long long) n, gib);
             return std::string(b);
         };
-        if (o.gpus.mode == aether::program::GpuMode::Split) {
+        if (o.gpus.mode == basalt::program::GpuMode::Split) {
             // each card's expert cache beside its layers (both stages share CUDA0's under --diag-gpu-same)
             context.split->part = [&](size_t c) {
                 if (c == 0) return experts(xcache.slots(), xcache.gib());
@@ -140,17 +143,20 @@ int dispatch(Context& context) {
             };
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.split->split_report(c);
             context.split->part = nullptr;   // (its captures end with this block)
+        } else if (o.gpus.mode == basalt::program::GpuMode::Tensor) {
+            parts[0] = "TP=2 rank 0, " + experts(xcache.slots(), xcache.gib());
+            if (parts.size() > 1) parts[1] = "TP=2 rank 1, " + experts(tp.cache.slots(), tp.cache.gib());
         } else {
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.peers->peer_report(c);
         }
-        const std::string line = aether::model::gpu_parts_line(o.gpus, parts);
-        if (!line.empty()) aether::log::info("aether", "%s", line.c_str());
+        const std::string line = basalt::model::gpu_parts_line(o.gpus, parts);
+        if (!line.empty()) basalt::log::info("basalt", "%s", line.c_str());
     }
     if (!o.serve && !g.dense()) report_expert_tiers();
     if (o.serve) {
         // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
-        aether::models::qwen4exp::serve::Context context{
+        basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
             .ppl_out = ppl_out,
@@ -180,9 +186,11 @@ int dispatch(Context& context) {
             .vis_enc = vis_enc,
             .stages = stages,
             .last_st = last_st,
+            .tp = tp,
             .stage_of = stage_of,
             .profile_all = profile_all,
             .kv_floor = kv_floor,
+            .kv_pools = kv_pools,
             .bslot_ss = bslot_ss,
             .slot_cap = slot_cap,
             .slot0_is_solo = slot0_is_solo,
@@ -226,7 +234,7 @@ int dispatch(Context& context) {
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
         };
-        return aether::models::qwen4exp::serve::run(context);
+        return basalt::models::qwen4exp::serve::run(context);
     }
 
 

@@ -1,10 +1,10 @@
 // src/models/inkling2/kernels/dflash2.cu - Inkling 2's DFlash 2 block-diffusion drafter kernels
-// (include/aether/models/inkling2/dflash2_kernels.hpp).
-#include "aether/models/inkling2/dflash2_kernels.hpp"
+// (include/basalt/models/inkling2/dflash2_kernels.hpp).
+#include "basalt/models/inkling2/dflash2_kernels.hpp"
 
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/q8_1_finite.hpp"
-#include "aether/models/inkling2/kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -14,15 +14,15 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 namespace {
 
-using aether::kernels::launch_pdl;
-using aether::kernels::pdl_launch_dependents;
-using aether::kernels::pdl_wait;
-using aether::kernels::q8_1_ds;
-using aether::kernels::q8_1_finite;
-using aether::kernels::q8_1_quant;
+using basalt::kernels::launch_pdl;
+using basalt::kernels::pdl_launch_dependents;
+using basalt::kernels::pdl_wait;
+using basalt::kernels::q8_1_ds;
+using basalt::kernels::q8_1_finite;
+using basalt::kernels::q8_1_quant;
 
 constexpr int kThreads = 256;
 constexpr int kPer = kWidth / kThreads;   // 9
@@ -953,4 +953,4 @@ void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, c
     check("select");
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

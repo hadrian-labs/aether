@@ -1,14 +1,14 @@
 // src/models/hy4flash/kernels/indexer.cu - the indexer of Hy4-flash's sparse layers for one token: the gated pooling of
 // the keys of 4 positions, the rotation of the indexer's heads, the relu score of every pooled key and the selection of
 // the best pools.
-#include "aether/models/hy4flash/kernels.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 namespace {
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -682,4 +682,4 @@ void idx_select_rows(const float* scores, int stride, const int32_t* meta, int r
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

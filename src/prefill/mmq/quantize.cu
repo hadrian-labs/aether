@@ -3,7 +3,7 @@
 // llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp),
 // ggml/src/ggml-cuda/quantize.cu.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
 #include "quantize.cuh"
-#include "aether/kernels/q8_1_finite.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include <cstdint>
 #include <type_traits>
 
@@ -12,41 +12,13 @@ static __device__ __forceinline__ signed char mmq_q8_clamp(const float v) {
     return (signed char) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : isnan(r) ? 0.0f : r);
 }
 
-// W4A8 MMQ: pure-register orthonormal Block-16 FWHT across 4 consecutive threads x 4 floats.
-static __device__ __forceinline__ float4 fwht16_float4(const float4 v) {
-    const float a0 = v.x + v.y, a1 = v.x - v.y;
-    const float a2 = v.z + v.w, a3 = v.z - v.w;
-    const float b0 = a0 + a2, b1 = a1 + a3;
-    const float b2 = a0 - a2, b3 = a1 - a3;
-    const int lane = threadIdx.x & 3;
-    const float p0 = __shfl_xor_sync(0xFFFFFFFFu, b0, 1);
-    const float p1 = __shfl_xor_sync(0xFFFFFFFFu, b1, 1);
-    const float p2 = __shfl_xor_sync(0xFFFFFFFFu, b2, 1);
-    const float p3 = __shfl_xor_sync(0xFFFFFFFFu, b3, 1);
-    const float c0 = (lane & 1) ? (p0 - b0) : (b0 + p0);
-    const float c1 = (lane & 1) ? (p1 - b1) : (b1 + p1);
-    const float c2 = (lane & 1) ? (p2 - b2) : (b2 + p2);
-    const float c3 = (lane & 1) ? (p3 - b3) : (b3 + p3);
-    const float q0 = __shfl_xor_sync(0xFFFFFFFFu, c0, 2);
-    const float q1 = __shfl_xor_sync(0xFFFFFFFFu, c1, 2);
-    const float q2 = __shfl_xor_sync(0xFFFFFFFFu, c2, 2);
-    const float q3 = __shfl_xor_sync(0xFFFFFFFFu, c3, 2);
-    return make_float4(
-        ((lane & 2) ? (q0 - c0) : (c0 + q0)) * 0.25f,
-        ((lane & 2) ? (q1 - c1) : (c1 + q1)) * 0.25f,
-        ((lane & 2) ? (q2 - c2) : (c2 + q2)) * 0.25f,
-        ((lane & 2) ? (q3 - c3) : (c3 + q3)) * 0.25f
-    );
-}
-
 // One thread quantizes 4 consecutive floats; the 8 threads of a 32-value block share one scale (and, for DS4, the
 // sum of its rounded values times the scale); for D2S6 the 16 threads of 64 values share one scale, and each 16 values
 // keep the sum of their rounded values times it.  Row i of the output is row ids[i] of the input (row i without `ids`).
-template <mmq_q8_1_ds_layout ds_layout, bool HAD16 = false>
+template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_q8_1(
         const float * __restrict__ x, const int32_t * __restrict__ ids, void * __restrict__ vy,
-        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int ne1, const int ne2) {
+        const int64_t ne00, const int64_t s01, const int64_t ne0, const int ne1) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -60,10 +32,8 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t i00 = i0;
     ggml_cuda_pdl_sync();
 
-    const int64_t i2  = blockIdx.z % ne2;
-    const int64_t i3  = blockIdx.z / ne2;
     const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
-    const int64_t base_idx = i3*s03 + i2*s02 + i01*s01;
+    const int64_t base_idx = i01*s01;
 
     const float4 * x4 = (const float4 *) x;
     block_q8_1_mmq * y = (block_q8_1_mmq *) vy;
@@ -72,10 +42,7 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
 
     // Load 4 floats per thread and calculate max. abs. value between them:
-    float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if constexpr (HAD16) {
-        xi = fwht16_float4(xi);
-    }
+    const float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -93,8 +60,8 @@ static __global__ void quantize_mmq_q8_1(
         float d_inv = 127.0f / amax;
         d = 1.0f / d_inv;
         if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-            if (d > aether::kernels::kHalfMax) {
-                d = aether::kernels::kHalfMax;
+            if (d > basalt::kernels::kHalfMax) {
+                d = basalt::kernels::kHalfMax;
                 d_inv = 1.0f / d;
             }
         }
@@ -115,8 +82,7 @@ static __global__ void quantize_mmq_q8_1(
         sum = d * (float) isum;
     }
 
-    const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel
-    const int64_t ib  = ib0 + k_block*ne1 + blockIdx.x;
+    const int64_t ib = k_block*ne1 + blockIdx.x;
 
     // Write back 4 int8 values as a single 32 bit value for better memory bandwidth:
     char4 * yqs4 = (char4 *) y[ib].qs;
@@ -124,14 +90,14 @@ static __global__ void quantize_mmq_q8_1(
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs/16] = __float2half(aether::kernels::q8_1_finite(sum));
+            y[ib].d2s6[2 + iqs/16] = __float2half(basalt::kernels::q8_1_finite(sum));
             if (iqs % 64 == 0) {
-                y[ib].d2s6[iqs/64] = __float2half(aether::kernels::q8_1_finite(d));
+                y[ib].d2s6[iqs/64] = __float2half(basalt::kernels::q8_1_finite(d));
             }
         }
     } else if (iqs % 32 == 0) {
         if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs/32] = aether::kernels::q8_1_ds(d, sum);
+            y[ib].ds4[iqs/32] = basalt::kernels::q8_1_ds(d, sum);
         } else {
             y[ib].d4[iqs/32]  = d;
         }
@@ -140,29 +106,28 @@ static __global__ void quantize_mmq_q8_1(
 
 void quantize_mmq_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, const ggml_type type_x,
-        const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, bool had16) {
+        const int64_t ne00, const int64_t s01, const int64_t ne0, const int64_t ne1,
+        cudaStream_t stream) {
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
 
     // ne1 tends to assume the highest values, therefore use it as the "x" dimension of the CUDA grid:
     const int64_t block_num_y = (ne0 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
-    const dim3 num_blocks(ne1, block_num_y, ne2*ne3);
+    const dim3 num_blocks(ne1, block_num_y);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
-    auto launch = [&](auto layout_tag) {
-        constexpr mmq_q8_1_ds_layout L = decltype(layout_tag)::value;
-        if (had16) {
-            quantize_mmq_q8_1<L, true><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
-        } else {
-            quantize_mmq_q8_1<L, false><<<num_blocks, block_size, 0, stream>>>(
-                x, ids, vy, ne00, s01, s02, s03, ne0, ne1, ne2);
-        }
-    };
     switch (mmq_get_q8_1_ds_layout(type_x)) {
-        case MMQ_Q8_1_DS_LAYOUT_D4:   launch(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D4>{}); break;
-        case MMQ_Q8_1_DS_LAYOUT_DS4:  launch(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_DS4>{}); break;
-        case MMQ_Q8_1_DS_LAYOUT_D2S6: launch(std::integral_constant<mmq_q8_1_ds_layout, MMQ_Q8_1_DS_LAYOUT_D2S6>{}); break;
+        case MMQ_Q8_1_DS_LAYOUT_D4:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D4><<<num_blocks, block_size, 0, stream>>>(
+                x, ids, vy, ne00, s01, ne0, ne1);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_DS4:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4><<<num_blocks, block_size, 0, stream>>>(
+                x, ids, vy, ne00, s01, ne0, ne1);
+            break;
+        case MMQ_Q8_1_DS_LAYOUT_D2S6:
+            quantize_mmq_q8_1<MMQ_Q8_1_DS_LAYOUT_D2S6><<<num_blocks, block_size, 0, stream>>>(
+                x, ids, vy, ne00, s01, ne0, ne1);
+            break;
     }
 }
 
@@ -235,8 +200,8 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
         float d_inv = 127.0f / amax;
         d = 1.0f / d_inv;
         if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-            if (d > aether::kernels::kHalfMax) {
-                d = aether::kernels::kHalfMax;
+            if (d > basalt::kernels::kHalfMax) {
+                d = basalt::kernels::kHalfMax;
                 d_inv = 1.0f / d;
             }
         }
@@ -266,14 +231,14 @@ static __global__ void swiglu_clamped_quantize_mmq_q8_1(
 
     if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs / 16] = __float2half(aether::kernels::q8_1_finite(sum));
+            y[ib].d2s6[2 + iqs / 16] = __float2half(basalt::kernels::q8_1_finite(sum));
             if (iqs % 64 == 0) {
-                y[ib].d2s6[iqs / 64] = __float2half(aether::kernels::q8_1_finite(d));
+                y[ib].d2s6[iqs / 64] = __float2half(basalt::kernels::q8_1_finite(d));
             }
         }
     } else if (iqs % 32 == 0) {
         if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs / 32] = aether::kernels::q8_1_ds(d, sum);
+            y[ib].ds4[iqs / 32] = basalt::kernels::q8_1_ds(d, sum);
         } else {
             y[ib].d4[iqs / 32]  = d;
         }

@@ -4,7 +4,7 @@
 #include "dec_moe_peer.cuh"
 #include "dec_moe_peer.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 const void* dm_peer_fn_t_m0() { return (const void*) dm_peer_kernel<false, false, true>; }
 int dm_peer_tile_smem() { return kDmTileSmem; }
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

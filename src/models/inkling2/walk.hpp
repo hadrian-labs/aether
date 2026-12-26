@@ -7,14 +7,14 @@
 // forward both follow it.
 #pragma once
 
-#include "aether/models/inkling2/kernels.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
 #include "models/inkling2/pack.hpp"
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 /// The row buffers of one forward, by role (the layer numbers are Inkling 2 Mini's).
 enum class Buf : uint8_t {
@@ -66,4 +66,4 @@ int split_handoffs(const Geometry& g, int cut);
 /// block, a loop of two blocks and a coda of one block (Inkling 2 Mini's 6 + 12 x passes + 6 layers).
 bool walk(const Geometry& g, Walk& w, std::string& err);
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

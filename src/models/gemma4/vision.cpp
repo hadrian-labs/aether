@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 bool plan_image(int w, int h, int patch, int k, int max_cells, ImagePlan& p, std::string& err) {
     if (w <= 0 || h <= 0) {
@@ -59,4 +59,4 @@ vision::Image encoder_input(const vision::Image& src, const std::vector<uint8_t>
     return img;
 }
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

@@ -1,19 +1,19 @@
-// aether/program/measure/dump_set.hpp - the activation dumps that run once, after a request.
+// basalt/program/measure/dump_set.hpp - the activation dumps that run once, after a request.
 //
 // `--dump-mixed` writes the head's input and `--dump-residual` the final residual: both read one buffer back from the
 // device and write it with a small header, and both exist so a Python side can bisect the head against the layers.
 // They run at the end of a request, touch nothing else, and are the last of the dump modes to leave `generate.cpp`.
 #pragma once
 
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 struct ModelGeometry;
 struct SessionState;
-}  // namespace aether::core
+}  // namespace basalt::core
 
-namespace aether::models::qwen4exp {
+namespace basalt::models::qwen4exp {
 
 struct Options;
 
@@ -21,8 +21,8 @@ namespace measure {
 
 struct HostDumpContext {
     const Options* o = nullptr;
-    const aether::core::ModelGeometry* g = nullptr;
-    const aether::core::SessionState* ss = nullptr;
+    const basalt::core::ModelGeometry* g = nullptr;
+    const basalt::core::SessionState* ss = nullptr;
 };
 
 /// `--dump-mixed`, `--dump-residual`: read the activation back and write it.  Returns 0, or the exit code on failure
@@ -30,4 +30,4 @@ struct HostDumpContext {
 int write_host_dumps(const HostDumpContext& c, std::string& err);
 
 }  // namespace measure
-}  // namespace aether::models::qwen4exp
+}  // namespace basalt::models::qwen4exp

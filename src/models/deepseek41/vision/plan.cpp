@@ -1,12 +1,12 @@
 // DeepSeek-V4.1 image plan and patch rows; the grid arithmetic follows llama.cpp's mtmd (MIT) deepseek41v preprocessor.
-#include "aether/models/deepseek41/vision.hpp"
+#include "basalt/models/deepseek41/vision.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 
 namespace {
 
@@ -69,7 +69,7 @@ VisionPlan plan_image(int w, int h, int merge, int min_pixels, int max_tokens) {
     return pl;
 }
 
-void image_patches(const aether::vision::Image& src, const VisionPlan& plan, std::vector<float>& rows) {
+void image_patches(const basalt::vision::Image& src, const VisionPlan& plan, std::vector<float>& rows) {
     const int bw = plan.width, bh = plan.height;
     if (src.w <= 0 || src.h <= 0 || bw <= 0 || bh <= 0 || plan.gx <= 0 || plan.gy <= 0 ||
         (int64_t) plan.gx * kVisionPatch > bw || (int64_t) plan.gy * kVisionPatch > bh ||
@@ -86,7 +86,7 @@ void image_patches(const aether::vision::Image& src, const VisionPlan& plan, std
     }
     nw = std::max(1, std::min(nw, bw));
     nh = std::max(1, std::min(nh, bh));
-    const aether::vision::Image fit = aether::vision::resize_bicubic_to(src, nw, nh);
+    const basalt::vision::Image fit = basalt::vision::resize_bicubic_to(src, nw, nh);
     std::vector<uint8_t> canvas((size_t) bw * bh * 3, 127);
     const int ox = (int) std::nearbyint((bw - nw) * 0.5), oy = (int) std::nearbyint((bh - nh) * 0.5);
     for (int y = 0; y < nh; ++y)
@@ -106,4 +106,4 @@ void image_patches(const aether::vision::Image& src, const VisionPlan& plan, std
         }
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

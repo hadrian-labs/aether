@@ -1,22 +1,23 @@
 #include "run.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
-#include "aether/models/qwen4exp/kernels/native_qsa_indexer.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
-#include "aether/models/qwen4exp/kernels/kv_stream.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q4.hpp"
-#include "aether/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "aether/models/qwen4exp/kernels/kv_cal.hpp"
-#include "aether/models/qwen4exp/decode/layer.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_select.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_two_pass.hpp"
-#include "aether/core/diag.hpp"
-#include "aether/log.hpp"
-#include "aether/models/qwen4exp/prefill/kernels.hpp"
-#include "aether/prefill/i8_gemm.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -25,8 +26,99 @@
 #include <exception>
 #include <string>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
+
+// Choose post-selection sparse staging vs overlapped full-history DMA for a streamed QSA layer.
+// Full-history DMA runs on `history_copy` behind `gdn_ahead` intervening GDN layers, sharing the link with any
+// non-resident expert transfers during those layers; sparse staging runs synchronously after top-k over the estimated
+// unique pages. Pricing uses the fixed link and memory bandwidth figures so dispatch stays deterministic.
+bool Prefill::Run::Chunk::use_sparse_history(const core::QsaState& st, int64_t gdn_ahead, int stage_mode) const {
+    constexpr int64_t kSparseMinPast = 16384;
+    constexpr int64_t kSparseMaxT = 16384;
+    if (st.kv_mode != 1 || st.kv_disk != nullptr || st.kv_hybrid || p0 <= 0 || T <= 0) return false;
+    const int fmt = core::qsa_kv_format(st);
+    if (!basalt::kernels::kv_stage_selected_ready(fmt, s)) return false;
+    const int64_t history_pages = (p0 + s.page_size - 1) / s.page_size;
+    const uint64_t mask_bytes = (uint64_t) ((history_pages + 31) / 32) * sizeof(uint32_t);
+    if (mask_bytes > m.attn_bytes) return false;
+    if (stage_mode == 3) return true;
+    if (stage_mode == 2) return false;
+    if (p0 < kSparseMinPast || T > kSparseMaxT) return false;
+
+    const double block_bytes = (double) basalt::kernels::kv_block_bytes(s, fmt);
+    const double h2d_gbps = m.link_gbps > 0.0 ? m.link_gbps : 28.0;
+    const double bw_gbps = m.card_bw_gbps > 0.0 ? std::clamp(m.card_bw_gbps, 200.0, 4000.0) : 1800.0;
+    // Intervening GDN+MoE compute window vs PCIe H2D time already occupied by non-resident experts.
+    constexpr double kGdnLayerWeightGb = 1.55;
+    const double gdn_layer_ms = (kGdnLayerWeightGb / bw_gbps) * 1e3 + 0.0004 * (double) T * (1800.0 / bw_gbps);
+    const double gdn_hide_ms = gdn_ahead > 0 ? (double) gdn_ahead * gdn_layer_ms : 0.0;
+    double expert_pcie_ms = 0.0;
+    if (gdn_ahead > 0 && m.src != nullptr && !g.dense() && g.n_expert > 0 && lay0.max_blob > 0) {
+        const int64_t stage_layers = std::max<int64_t>(1, LE - LB);
+        const int64_t total_exp = stage_layers * g.n_expert;
+        const int64_t res_slots = m.cache != nullptr ? std::min<int64_t>(m.cache->slots(), total_exp) : 0;
+        const double ram_frac = (double) (total_exp - res_slots) / (double) total_exp;
+        if (ram_frac > 0.0) {
+            const double active_frac = stream_all ? 1.0 : std::min(1.0, (double) (T * K) / (double) g.n_expert);
+            const double expert_bytes = (double) gdn_ahead * active_frac * ram_frac * (double) g.n_expert * (double) lay0.max_blob;
+            expert_pcie_ms = expert_bytes / (h2d_gbps * 1e6);
+        }
+    }
+    // When RAM-streamed experts already saturate the H2D copy engine, async full DMA stalls behind queued expert
+    // transfers; the SM sparse kernel bypasses the copy engine FIFO and skips unselected/resident pages.
+    if (expert_pcie_ms > 0.0 && expert_pcie_ms >= gdn_hide_ms) return true;
+
+    const double full_dma_ms = ((double) history_pages * block_bytes) / (h2d_gbps * 1e6);
+    const double exposed_ov_ms = std::max(0.0, full_dma_ms - std::max(0.0, gdn_hide_ms - expert_pcie_ms));
+    const int64_t est_unique = std::min<int64_t>(history_pages, 5000 + T * 22);
+    const double sparse_ms = ((double) est_unique * block_bytes) / (0.85 * h2d_gbps * 1e6);
+    return sparse_ms < exposed_ov_ms;
+}
+
+// Decide staging mode once per upcoming QSA layer and launch full-history H2D behind intervening GDN layers.
+bool Prefill::Run::Chunk::stage_history(int64_t l) {
+    if (p0 == 0 || !m.history_copy || history_stage != HistoryStage::Undecided) return true;
+    int64_t qsa_l = l;
+    while (qsa_l < LE && !core::is_qsa_layer(g, qsa_l)) ++qsa_l;
+    if (qsa_l == LE) return true;
+    const auto& st = ss.qsa_states[qsa_index];
+    if (st.kv_mode != 1 || st.kv_disk != nullptr) return true;
+    static const int stage_mode = (int) basalt::core::exp_flag("kv_stage_mode", 0);
+    if (stage_mode == 1) {
+        history_stage = HistoryStage::InlineFull;
+        return true;
+    }
+    int64_t gdn_ahead = qsa_l - l;
+    // The first chunk runs a device-wide checkpoint after layer LB, ending any concurrent copy overlap there.
+    if (c0 == 0 && l == LB && gdn_ahead > 1) gdn_ahead = 1;
+    if (use_sparse_history(st, gdn_ahead, stage_mode)) {
+        history_stage = HistoryStage::Sparse;
+        return true;
+    }
+    if (gdn_ahead == 0) {
+        history_stage = HistoryStage::InlineFull;
+        return true;
+    }
+    if (cudaEventRecord(m.stage_available, m.cs) != cudaSuccess ||
+        cudaStreamWaitEvent(m.history_copy, m.stage_available, 0) != cudaSuccess) {
+        err = "prefill: ordering the history copy";
+        return false;
+    }
+    const int fmt = core::qsa_kv_format(st);
+    const int64_t n_blocks = (p0 + s.page_size - 1) / s.page_size;
+    if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host, fmt, n_blocks, s, m.history_copy)) {
+        err = "prefill: queueing history copy";
+        return false;
+    }
+    if (cudaEventRecord(m.history_done, m.history_copy) != cudaSuccess) {
+        err = "prefill: recording the history copy";
+        return false;
+    }
+    history_stage = HistoryStage::AsyncFull;
+    m.history_busy = true;
+    return true;
+}
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
@@ -55,10 +147,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
                      : indexer_bf16()))
             return false;
-        norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
-                  aether::kernels::rope_scaling(), m.cs);
-        if (const float* kinv = aether::kernels::kv_cal_k_inv((int) qsa_index))
-            aether::kernels::kv_cal_scale_k_bf16(m.Kb, kinv, T, (int) s.n_head_kv, (int) s.head_dim, m.cs);
+        norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
     } else {
         if (idx_i8 && !g.native_dense) {
             if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
@@ -72,76 +162,147 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
-        norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
-                  aether::kernels::rope_scaling(), m.cs);
-        if (const float* kinv = aether::kernels::kv_cal_k_inv((int) qsa_index))
-            aether::kernels::kv_cal_scale_k(m.Kc, kinv, T, (int) s.n_head_kv, (int) s.head_dim, m.cs);
+        norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
+                  basalt::kernels::rope_scaling(), m.cs);
     }
-    // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
+    // KV streaming: this layer's cells [0, p0) come in from the host copy (or disk backing) to the staging pool
+    // (overlapped on history_copy during the preceding GDN layers or sparsely after selection on deep
+    // continuations), and the chunk's cells go to the staging pool, VRAM resident slots, and either disk backing or
+    // async bulk D2H to the host copy when page-aligned.
     const bool staged = st.kv_mode == 1;
-    if (staged) {
-        aether::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+    const bool disk_kv = staged && st.kv_disk != nullptr;
+    const HistoryStage mode = history_stage;
+    history_stage = HistoryStage::Undecided;
+    const bool sparse_history = staged && !disk_kv && mode == HistoryStage::Sparse;
+    // Disk backing: a chunk that is short against its history (at least 3 history blocks a token) reads only the
+    // selected blocks, after the selection.  A longer one selects nearly every block, so it reads them all here, while
+    // the GPU still projects the chunk.  The block the chunk starts inside is always read here: the append completes
+    // it.  --exp kv_stage_mode=1 reads all.
+    static const bool disk_full = basalt::core::exp_flag("kv_stage_mode", 0) == 1;
+    const int64_t disk_blocks = disk_kv ? p0 / s.page_size : 0;
+    const bool disk_selected = disk_blocks >= 3 * T && !disk_full &&
+                               (uint64_t) ((disk_blocks + 31) / 32) * sizeof(uint32_t) <= m.attn_bytes;
+    if (staged && m.history_busy) {
+        if (cudaStreamWaitEvent(m.cs, m.history_done, 0) != cudaSuccess) {
+            err = "prefill: waiting for history stream";
+            return false;
+        }
+        m.history_busy = false;
     }
-    const aether::kernels::KvHostPools* host_w = &st.host;
-    if (m.qsa_bf16) {   // the default int8 / FP16 KV
-        kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                  host_w, staged ? &m.stage : nullptr);
+    if (staged && mode != HistoryStage::AsyncFull && !sparse_history) {
+        if (disk_kv) {
+            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(m.stage, m.ident_table),
+                                             (p0 + s.page_size - 1) / s.page_size, m.cs, err,
+                                             disk_selected ? disk_blocks : 0))
+                return false;
+        } else if (p0 > 0) {
+            if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                     core::qsa_kv_format(st),
+                                                     (p0 + s.page_size - 1) / s.page_size, s, m.cs)) {
+                err = "prefill: staging KV history";
+                return false;
+            }
+        }
+    }
+    const bool bulk_d2h = staged && !disk_kv && m.history_copy != nullptr && !st.kv_hybrid &&
+                          (p0 % s.page_size == 0) && ((p0 + T) % s.page_size == 0);
+    const basalt::kernels::KvHostPools* host_w = (disk_kv || bulk_d2h) ? nullptr : &st.host;
+    if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
+        if (st.kv_fp4)
+            basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
+                                                host_w, staged ? &m.stage : nullptr);
+        else
+            kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                      host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
-        aether::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+        basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
-                  staged ? &m.stage : nullptr);
-        aether::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
+                  staged ? &m.stage : nullptr, (int) s.n_head_kv);
+        basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                       nullptr, staged ? &m.stage : nullptr);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
-            aether::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
-            aether::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
+            basalt::kernels::fwht256_inplace_cuda(m.Kc, T * s.n_head_kv, m.cs);
+            basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
         }
         if (st.kv_k8v5)
-            aether::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                            st.host.k_q80, st.host.v_q51,
+            basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+                                            (disk_kv || bulk_d2h) ? nullptr : st.host.k_q80,
+                                            (disk_kv || bulk_d2h) ? nullptr : st.host.v_q51,
                                             staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
         else if (st.kv_q4)
-            aether::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
+            basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                           host_w, staged ? &m.stage : nullptr, st.kv_fp4);
         else
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr);
+                      host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+    }
+    if (disk_kv) {
+        const int64_t b0 = p0 / s.page_size;
+        const int64_t b_complete = (p0 + T) / s.page_size;
+        if (b0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
+            st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
+        else if (b0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
+            if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
+        }
+        if (b_complete > b0) {
+            // flush the blocks this chunk completed, [b0, b_complete), from the stage
+            basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
+            const int64_t row_off = b0 * s.n_head_kv * s.page_size;
+            src.k_q += row_off * s.head_dim;
+            src.v_q += row_off * s.head_dim;
+            src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
+        }
+        if ((p0 + T) % s.page_size != 0) {
+            if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(m.stage, m.ident_table), b_complete,
+                                                     m.cs, err))
+                return false;
+        }
+    } else if (bulk_d2h) {
+        if (cudaEventRecord(m.stage_append_done, m.cs) != cudaSuccess ||
+            cudaStreamWaitEvent(m.history_copy, m.stage_append_done, 0) != cudaSuccess) {
+            err = "prefill: ordering host KV save";
+            return false;
+        }
+        if (!basalt::kernels::kv_save_to_host(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st),
+                                              p0 / s.page_size, (p0 + T) / s.page_size, s, m.history_copy)) {
+            err = "prefill: queueing host KV save";
+            return false;
+        }
+        if (cudaEventRecord(m.history_done, m.history_copy) != cudaSuccess) {
+            err = "prefill: recording host KV save";
+            return false;
+        }
+        m.history_busy = true;
     }
     // NVFP4 (kv_fp4 implies kv_rot) over the pools the gated kernel takes: the gated prompt attention rotates q
     // in its prologue and the output back in its epilogue and runs the gate itself, so q stays UNROTATED here.
     const bool fused = st.kv_fp4 && !st.kv_hybrid;
     // q from q_full's q halves, normed and rotated
-    if (m.qsa_bf16) {
+    if (m.qsa_bf16)
         norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
-                  aether::kernels::rope_scaling(), m.cs);
-        if (const float* ksc = aether::kernels::kv_cal_k_scale((int) qsa_index))
-            aether::kernels::kv_cal_scale_q_bf16(m.qb, ksc, T, (int) NH, (int) s.n_head_kv, (int) s.head_dim, m.cs);
-    } else {
+                  basalt::kernels::rope_scaling(), m.cs);
+    else
         norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
-                  aether::kernels::rope_scaling(), m.cs);
-        if (const float* ksc = aether::kernels::kv_cal_k_scale((int) qsa_index))
-            aether::kernels::kv_cal_scale_q(m.q, ksc, T, (int) NH, (int) s.n_head_kv, (int) s.head_dim, m.cs);
-    }
+                  basalt::kernels::rope_scaling(), m.cs);
     // nothing reads m.q between here and the attention calls below (m.q_idx is a separate buffer)
-    if (st.kv_rot && !fused) aether::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    if (st.kv_rot && !fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
     norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
-              aether::kernels::rope_scaling(), m.cs);
+              basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
     // a query reads completed blocks (final once completed) and `dead` for its own tail block
-    const aether::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
+    const basalt::kernels::QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
     // the chunk's appends in three launches instead of one per token (the same end state:
     // the queries below read it only after the whole chunk is appended).
     try {
-        aether::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
+        basalt::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
                                                          EPS, ib, s, st.max_cells,
-                                                         aether::kernels::rope_scaling(), m.cs);
+                                                         basalt::kernels::rope_scaling(), m.cs);
     } catch (const std::exception& e) {
         // which state this ran on, so a call that names the wrong one says so: the layer, its QSA ordinal, the
         // session's layer range and cells, and the state's own cells.
@@ -157,12 +318,12 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
     // --exp qsa_select_3x=1 scores every call in 3xTF32; --exp qsa_two_pass_check=1 compares each two-pass call with
     // the 3xTF32 scores and ids of the same queries (the counts are logged at the prompt's end).
-    namespace tp = aether::kernels::two_pass;
-    static const bool tp_off = aether::core::exp_flag("qsa_select_3x", 0) != 0;
-    static const bool tp_check = !tp_off && aether::core::exp_flag("qsa_two_pass_check", 0) != 0;
+    namespace tp = basalt::kernels::two_pass;
+    static const bool tp_off = basalt::core::exp_flag("qsa_select_3x", 0) != 0;
+    static const bool tp_check = !tp_off && basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
     const uint64_t tp_bytes = m.attn_bytes;
-    const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * aether::kernels::kStepCount +
-                                                             aether::kernels::kStepNBid)];
+    const int64_t tp_nbid = (int64_t) m.steps_host[(size_t) ((T - 1) * basalt::kernels::kStepCount +
+                                                             basalt::kernels::kStepNBid)];
     // the two-pass keys are prepared once, for a card where the BF16 scorer declines
     bool tp_ok = false, tp_tried = false;
     // The BF16 scorer's rows are as wide as the chunk's last query reaches, not as wide as the longest context the start
@@ -170,7 +331,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
-    if (aether::kernels::qsa_block_scores_bf16_ready(s)) {
+    if (basalt::kernels::qsa_block_scores_bf16_ready(s)) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
         // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
         constexpr int64_t kWindowScoreBytes = 24ll << 20;
@@ -182,35 +343,35 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);
-        const int32_t* steps0 = m.steps_dev + t0 * aether::kernels::kStepCount;
+        const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
         // the grid reaches the batch's last query's n_bid (they rise with the position)
-        const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * aether::kernels::kStepCount +
-                                                                aether::kernels::kStepNBid)] + 1;
+        const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
+                                                                basalt::kernels::kStepNBid)] + 1;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
-        const bool bf_call = aether::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+        const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,
                                                                     active);
         if (!bf_call && !tp_tried) {
             tp_tried = true;
             tp_ok = !tp_off && IDXD == 128 && tp_nbid + 1 >= tp::kMinBlocks &&
-                    aether::kernels::qsa_two_pass_keys(st.idx_pooled, st.idx_pooled_stride, tp_nbid, m.sel_batch, sel_stride, m.attn,
+                    basalt::kernels::qsa_two_pass_keys(st.idx_pooled, st.idx_pooled_stride, tp_nbid, m.sel_batch, sel_stride, m.attn,
                                                        tp_bytes, m.cs);
         }
         const bool tp_call = !bf_call && tp_ok && active >= tp::kMinBlocks &&
-                             aether::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+                             basalt::kernels::qsa_block_scores_two_pass(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                         steps0, nb, m.sel_batch, sel_stride, s,
                                                                         m.sel_scores, m.attn, tp_bytes, m.cs, active);
         // the scores on tensor cores (3xTF32: FP32-level, not bitwise)
-        if (!bf_call && !tp_call && !aether::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
+        if (!bf_call && !tp_call && !basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                          steps0, nb, sel_stride, s, m.sel_scores,
                                                                          m.cs, active))
-            aether::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+            basalt::kernels::qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
                                               sel_stride, s, m.sel_scores, m.cs, active);
         // the partitioned radix select (NInfer's) where m.attn is free (not the two-pass scores' scratch), at every
         // depth (the layout gives m.attn the room of its candidates); the same ids
-        if (!(bf_call && aether::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+        if (!(bf_call && basalt::kernels::qsa_block_topk_part(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                                               m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs, active)))
-            aether::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
+            basalt::kernels::qsa_block_topk(m.sel_scores, steps0, nb, sel_stride, m.cap, s,
                                             m.sel_ids + t0 * m.cap, m.cs, active);
         if (tp_call && tp_check) {
             // this stage's own buffers, on its own card (a layer split runs one Prefill per card), freed with m.owned
@@ -231,24 +392,24 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
             float* const ref_sc = m.tp_ref_sc;
             int32_t* const ref_ids = m.tp_ref_ids;
-            if (!aether::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
+            if (!basalt::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ, steps0, nb,
                                                       m.max_blocks, s, ref_sc, m.cs, active)) {
                 err = "qsa_two_pass_check: the tensor-core scorer did not run";
                 return false;
             }
-            aether::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
-            if (!aether::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
+            basalt::kernels::qsa_block_topk(ref_sc, steps0, nb, m.max_blocks, m.cap, s, ref_ids, m.cs, active);
+            if (!basalt::kernels::qsa_two_pass_check(m.sel_scores, m.sel_ids + t0 * m.cap, ref_sc, ref_ids, steps0, nb,
                                                      m.sel_batch, m.max_blocks, m.cap, m.attn, m.cs)) {
                 static std::atomic<bool> said{false};
                 if (!said.exchange(true))
-                    aether::log::warn("aether prefill", "qsa_two_pass_check: %lld blocks are too many to check",
+                    basalt::log::warn("basalt prefill", "qsa_two_pass_check: %lld blocks are too many to check",
                                       (long long) m.max_blocks);
             }
         }
     }
-    // debugging aid: AETHER_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
+    // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells
-    if (const char* dump = std::getenv("AETHER_QSA_DUMP")) {
+    if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {
         std::vector<int32_t> ids((size_t) (T * m.cap));
         cudaStreamSynchronize((cudaStream_t) m.cs);
         if (cudaMemcpy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
@@ -260,19 +421,37 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
-    aether::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
+    if (sparse_history) {
+        // Resident slots stay coherent with `st.host` (paths that overwrite `host` directly reset `page_table`).
+        const basalt::kernels::QsaAttnPools res_pools = core::qsa_attn_pools(st);
+        if (!basalt::kernels::kv_stage_selected(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st), s,
+                                                p0, T, m.cap, m.sel_ids, m.steps_dev,
+                                                reinterpret_cast<uint32_t*>(m.attn), m.cs,
+                                                res_pools.page_table != nullptr ? &res_pools : nullptr)) {
+            err = "prefill: staging selected KV history";
+            return false;
+        }
+    }
+    if (disk_selected &&
+        !st.kv_disk->stage_selected(st.kv_disk_layer, pools_of(m.stage, m.ident_table), core::qsa_attn_pools(st),
+                                    disk_blocks, T, m.cap, m.sel_ids, m.steps_dev, reinterpret_cast<uint32_t*>(m.attn),
+                                    m.cs, err))
+        return false;
+    basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
-    // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV (or a shape it does not take): the
+    // accuracy but not bitwise (qsa_prompt_attn.hpp). For a shape it does not take: the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
     // V dequantized from its q4_0 blocks to fp16 at gather)
     // INT8 / FP16 KV without the rotation, and NVFP4 (fused, where q arrives unrotated): the gate runs in the
     // attention kernel's epilogue
     // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
-    void* plane = !g.native_dense ? m.gemm.i8_plane() : nullptr;
-    if (m.qsa_bf16 && (!aether::kernels::qsa_prompt_attn_union_bf16(
+    // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
+    const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
+    void* plane = !g.native_dense && !tp_rows ? m.gemm.i8_plane() : nullptr;
+    if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
                                                tp_bytes, m.cs, (int8_t*) plane,
                                                plane != nullptr ? i8::plane_scales(plane, T, ZV) : nullptr))) {
@@ -280,43 +459,48 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return false;
     }
     const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
-                         aether::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                         basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
                                                                 (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
     const bool gated = m.qsa_bf16 || rows_i8 ||
-                       (fused && aether::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                       (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                         m.Qf, m.attn_h, T, m.cs)) ||
                        (!st.kv_rot && !st.kv_hybrid &&
-                        (aether::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                        (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
-                         aether::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
+                         basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
                                                                m.attn_h, T, m.cs)));
     if (!gated) {
-        if (fused) aether::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
-        if (!aether::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
+        if (fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // the fallback kernels take rotated q
+        if (!basalt::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T, m.cs))
             for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                 const int64_t nb = std::min(m.attn_batch, T - t0);
-                aether::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
-                                                       m.steps_dev + t0 * aether::kernels::kStepCount, m.cap,
+                basalt::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                                                       m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
                                                        s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
             }
-        if (st.kv_rot || st.kv_hybrid) aether::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
-        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+        if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
+        gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
     }
-    // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
-    if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
-                    i8::Epilogue::StoreBF16))
+    // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
+    if (tp_rows)
+        tp_quant_rows_f16(m.attn_h, m.gemm.i8_plane(), T, ZV, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
+                          (void*) m.tp_sync, m.cs);
+    const bool from_plane = rows_i8 || tp_rows;
+    if (!(from_plane && defer_output(wo)) &&
+        !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
+                    err, out_epi()))
         return false;
     ++qsa_index;
     return true;
 }
 
 void log_two_pass_counts(cudaStream_t cs) {
-    namespace tp = aether::kernels::two_pass;
+    namespace tp = basalt::kernels::two_pass;
     unsigned long long c[tp::kStatCount] = {};
-    if (!aether::kernels::qsa_two_pass_stats(c, true, cs) || c[tp::kStCalls] == 0) return;
+    if (!basalt::kernels::qsa_two_pass_stats(c, true, cs) || c[tp::kStCalls] == 0) return;
     const unsigned long long sparse = c[tp::kStQueries], kept = sparse - c[tp::kStFull];
-    aether::log::info("aether prefill", "two-pass QSA select: %llu calls, %llu queries (%llu blocks) in single-pass TF32, "
+    basalt::log::info("basalt prefill", "two-pass QSA select: %llu calls, %llu queries (%llu blocks) in single-pass TF32, "
                       "%llu blocks again in 3xTF32 (%.1f a query, max %llu), %llu queries flagged (%llu 16-query tiles "
                       "in full), %llu selecting every cell; candidates %.0f a query (max %llu)",
                       c[tp::kStCalls], sparse, c[tp::kStBlocks], c[tp::kStBand],
@@ -327,11 +511,11 @@ void log_two_pass_counts(cudaStream_t cs) {
     const uint32_t rb = (uint32_t) c[tp::kChkRatioMax];
     float ratio = 0.0f;
     std::memcpy(&ratio, &rb, 4);
-    aether::log::info("aether prefill", "two-pass check: %llu queries, %llu with ids not the 3xTF32 scorer's (%llu ids); "
+    basalt::log::info("basalt prefill", "two-pass check: %llu queries, %llu with ids not the 3xTF32 scorer's (%llu ids); "
                       "scored again: %llu of %llu blocks not the 3xTF32 score bit for bit; kept: %llu of %llu "
                       "single-pass scores outside the bound, the largest |S1 - S3| / bound %.4g",
                       c[tp::kChkQueries], c[tp::kChkIdQueries], c[tp::kChkIdEntries], c[tp::kChkRescoredDiff],
                       c[tp::kChkRescored], c[tp::kChkKeptOut], c[tp::kChkKept], (double) ratio);
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace aether::models::qwen4exp::engine_local {
+namespace basalt::models::qwen4exp::engine_local {
 
 using LayerExpert = std::pair<int32_t, int32_t>;
 
@@ -49,4 +49,4 @@ inline PeerPick peer_pick(const PeerDealList& d, const std::vector<int>& owner, 
     return p;
 }
 
-}  // namespace aether::models::qwen4exp::engine_local
+}  // namespace basalt::models::qwen4exp::engine_local

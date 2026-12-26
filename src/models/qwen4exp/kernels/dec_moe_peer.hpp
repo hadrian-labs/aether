@@ -3,7 +3,7 @@
 // t = the experts on the tensor-core tiles (the a-variant architecture; no Q2_0).
 #pragma once
 
-namespace aether::kernels {
+namespace basalt::kernels {
 const void* dm_peer_fn_q0_m0();
 const void* dm_peer_fn_q0_m1();
 const void* dm_peer_fn_q1_m0();
@@ -12,4 +12,4 @@ const void* dm_peer_fn_t_m0();
 const void* dm_peer_fn_t_m1();
 /// Dynamic shared memory the tile variants' items take.
 int dm_peer_tile_smem();
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

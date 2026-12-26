@@ -11,7 +11,7 @@ int g_fail = 0;
 
 void check(const char* name, const std::string& input, const std::vector<std::string>& want) {
     std::vector<size_t> ends;
-    aether::models::ernie55::pretok_ernie55(input.data(), input.size(), ends);
+    basalt::models::ernie55::pretok_ernie55(input.data(), input.size(), ends);
     std::vector<std::string> got;
     size_t prev = 0;
     for (size_t e : ends) {

@@ -1,9 +1,9 @@
-// src/models/qwen4exp/prefill/kernels.cu - see include/aether/models/qwen4exp/prefill/kernels.hpp.
-#include "aether/models/qwen4exp/prefill/kernels.hpp"
-#include "aether/models/qwen4exp/kernels/mrope.hpp"
-#include "aether/models/qwen4exp/kernels/router_top10.hpp"
-#include "aether/prefill/i8_gemm.hpp"
-#include "aether/prefill/i8_rows.cuh"
+// src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -14,18 +14,18 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
-#include "aether/prefill/i8_rows.cuh"
-#include "aether/kernels/gdn_prompt.hpp"
-#include "aether/models/qwen4exp/kernels/native_qsa_indexer.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
-#include "aether/prefill/moe_fp4.hpp"
+#include "basalt/log.hpp"
+#include "basalt/prefill/i8_rows.cuh"
+#include "basalt/kernels/gdn_prompt.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 
-#include "aether/models/qwen4exp/shape.hpp"
-#include "aether/kernels/f16_bits.hpp"
-#include "aether/kernels/q8_1_finite.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -53,18 +53,18 @@ static_assert(kShapeCount == 3, "each shape has its own copy of this file's code
 #undef Q4_SHAPE
 
 // the entry points, to the active shape's copy
-void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const aether::kernels::KvHostPools* host, const aether::kernels::KvHostPools* stage) {
+void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage, int n_head_kv) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage); break;
-        case kA3bShape: prefill_a3b::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage); break;
-        default: prefill_flash::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+        case kMoeShape: prefill_moe::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv); break;
+        case kA3bShape: prefill_a3b::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv); break;
+        default: prefill_flash::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv);
     }
 }
-void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const aether::kernels::KvHostPools* host, const aether::kernels::KvHostPools* stage) {
+void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage, int n_head_kv) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage); break;
-        case kA3bShape: prefill_a3b::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage); break;
-        default: prefill_flash::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+        case kMoeShape: prefill_moe::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv); break;
+        case kA3bShape: prefill_a3b::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv); break;
+        default: prefill_flash::kv_append(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv);
     }
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
@@ -193,9 +193,9 @@ void warm_prompt_kernels() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, prefill_a3b::gr_broadcast_kernel);   // this file's kernels, every shape's copy
     (void) cudaGetLastError();
-    aether::kernels::gdn_prompt_warm();
-    aether::kernels::native_qsa_indexer_warm();
-    aether::kernels::qsa_prompt_union_warm();
+    basalt::kernels::gdn_prompt_warm();
+    basalt::kernels::native_qsa_indexer_warm();
+    basalt::kernels::qsa_prompt_union_warm();
     fp4::warm();
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
@@ -268,6 +268,30 @@ void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n
         default: prefill_flash::swiglu_pair_i8(g, u, plane, n, stream, width);
     }
 }
+void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,
+                       float* buf, int rank, void (*ex)(void*, float*, int64_t, void*), void* user) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::swiglu_pair_i8_tp(g, u, plane, n, stream, width, buf, rank, ex, user); break;
+        case kA3bShape: prefill_a3b::swiglu_pair_i8_tp(g, u, plane, n, stream, width, buf, rank, ex, user); break;
+        default: prefill_flash::swiglu_pair_i8_tp(g, u, plane, n, stream, width, buf, rank, ex, user);
+    }
+}
+void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t width, float* buf, int rank,
+                       void (*ex)(void*, float*, int64_t, void*), void* user, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::tp_quant_rows_f16(x16, plane, n, width, buf, rank, ex, user, stream); break;
+        case kA3bShape: prefill_a3b::tp_quant_rows_f16(x16, plane, n, width, buf, rank, ex, user, stream); break;
+        default: prefill_flash::tp_quant_rows_f16(x16, plane, n, width, buf, rank, ex, user, stream);
+    }
+}
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                      const float* sg, float* inout, int64_t T, int64_t k, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::tp_moe_combine32(Dm, Dm16, slot, w, sg, inout, T, k, stream); break;
+        case kA3bShape: prefill_a3b::tp_moe_combine32(Dm, Dm16, slot, w, sg, inout, T, k, stream); break;
+        default: prefill_flash::tp_moe_combine32(Dm, Dm16, slot, w, sg, inout, T, k, stream);
+    }
+}
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::copy_f32_wide(dst, src, n, stream); break;
@@ -310,7 +334,7 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
         default: prefill_flash::rms_rows(x, w, rows, cols, ld, eps, stream);
     }
 }
-void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, const aether::kernels::RopeScaling& scaling, void* stream) {
+void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, const basalt::kernels::RopeScaling& scaling, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::rope(x, T, heads, dim, ld, pos0, scaling, stream); break;
         case kA3bShape: prefill_a3b::rope(x, T, heads, dim, ld, pos0, scaling, stream); break;
@@ -318,7 +342,7 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     }
 }
 void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,
-               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const aether::kernels::RopeScaling& scaling,
+               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
                void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream); break;
@@ -327,7 +351,7 @@ void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t
     }
 }
 void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs, const float* w,
-               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const aether::kernels::RopeScaling& scaling,
+               int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
                void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream); break;
@@ -335,19 +359,19 @@ void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, i
         default: prefill_flash::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream);
     }
 }
-void split_q(const float* q_full, float* q, int64_t T, void* stream) {
+void split_q(const float* q_full, float* q, int64_t T, void* stream, int64_t nh) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::split_q(q_full, q, T, stream); break;
-        case kA3bShape: prefill_a3b::split_q(q_full, q, T, stream); break;
-        default: prefill_flash::split_q(q_full, q, T, stream);
+        case kMoeShape: prefill_moe::split_q(q_full, q, T, stream, nh); break;
+        case kA3bShape: prefill_a3b::split_q(q_full, q, T, stream, nh); break;
+        default: prefill_flash::split_q(q_full, q, T, stream, nh);
     }
 }
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t nh) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::gate_attn(attn, q_full, out16, T, stream); break;
-        case kA3bShape: prefill_a3b::gate_attn(attn, q_full, out16, T, stream); break;
-        default: prefill_flash::gate_attn(attn, q_full, out16, T, stream);
+        case kMoeShape: prefill_moe::gate_attn(attn, q_full, out16, T, stream, nh); break;
+        case kA3bShape: prefill_a3b::gate_attn(attn, q_full, out16, T, stream, nh); break;
+        default: prefill_flash::gate_attn(attn, q_full, out16, T, stream, nh);
     }
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

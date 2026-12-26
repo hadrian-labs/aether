@@ -1,7 +1,7 @@
 // Parity test of the DeepSeek-V4.1 attention index side (window ring, compressor, indexer) at the real geometry:
 // random inputs against a double-precision host reference with the cache roundings, the packed window rows against the
 // CPU packing byte for byte, independence from the call width T and the position, and a microbench.
-#include "aether/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 #include "test_util.hpp"
 
 #include <cuda_fp16.h>
@@ -12,7 +12,7 @@
 #include <random>
 
 using namespace dstest;
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 

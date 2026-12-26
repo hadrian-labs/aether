@@ -2,12 +2,12 @@
 // check it without linking the model.
 #pragma once
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/model/adapter.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <string>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 inline constexpr const char* kArch = "gemma4";
 
@@ -39,4 +39,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

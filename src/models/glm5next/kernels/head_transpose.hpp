@@ -4,7 +4,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 /// `xt[h][t][d] = x[t][h][d]` over `n_tok` tokens of `n_head` heads, `width` floats a head. Both buffers are
 /// contiguous and the width stays innermost: only the token and head axes trade places. `width` must be a multiple
@@ -15,4 +15,4 @@ void head_major(const float* x, float* xt, int n_tok, int n_head, int width, cud
 /// row, the single-head inverse of `head_major`. `width` must be a multiple of 4; `src` may not overlap `y`.
 void head_store(const float* src, float* y, int n_tok, int n_head, int head, int width, cudaStream_t stream);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

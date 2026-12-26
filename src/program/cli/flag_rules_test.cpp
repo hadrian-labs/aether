@@ -1,9 +1,9 @@
 // src/program/cli/flag_rules_test.cpp - the shared flag rules (no GPU).
-#include "aether/program/flag_rules.hpp"
+#include "basalt/program/flag_rules.hpp"
 
 #include <cstdio>
 
-using namespace aether::program;
+using namespace basalt::program;
 
 int main() {
     int failures = 0;

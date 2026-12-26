@@ -1,9 +1,9 @@
 // Parity test of the DeepSeek-V4.1 router: random inputs at the real geometry against a double-precision host
 // reference, independence from the window width and position, tie order, a microbench, and (with --fixture DIR)
 // real layers against the per-layer fixtures.
-#include "aether/core/device_copy.hpp"
-#include "aether/kernels/dense_ops.hpp"
-#include "aether/models/deepseek41/kernels.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 #include "test_util.hpp"
 
 #include <algorithm>
@@ -12,7 +12,7 @@
 #include <utility>
 
 using namespace dstest;
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
         std::vector<float*> gates(kCopies);
         for (auto& g : gates) {
             check(cudaMalloc(&g, (size_t) NE * ND * 4), "cudaMalloc");
-            check(aether::core::device_copy(g, gate.p, (size_t) NE * ND * 4, cudaMemcpyDeviceToDevice), "copy");
+            check(basalt::core::device_copy(g, gate.p, (size_t) NE * ND * 4, cudaMemcpyDeviceToDevice), "copy");
         }
         for (int T : {1, 4, 68, 256, 512, 1024, 4096}) {
             auto xt = T <= Tmax ? std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND) : randn((size_t) T * ND, 77);
@@ -270,7 +270,7 @@ int main(int argc, char** argv) {
             if (T >= 64) {
                 int j = 0;
                 const double pus = bench_stream_us([&](void* st) {
-                    aether::kernels::f32_rows_dot(dx.p, gates[j++ % kCopies], dl.p, T, NE, ND, st);
+                    basalt::kernels::f32_rows_dot(dx.p, gates[j++ % kCopies], dl.p, T, NE, ND, st);
                     router_select(dl.p, bias.p, T, a, di.p, dw.p, st);
                 });
                 std::snprintf(name, sizeof name, "prompt router (f32_rows_dot) T=%d", T);
@@ -281,7 +281,7 @@ int main(int argc, char** argv) {
         {
             Dev<float> dx(x_h), dl((size_t) Tmax * NE), dw((size_t) Tmax * K);
             Dev<int32_t> di((size_t) Tmax * K);
-            aether::kernels::f32_rows_dot(dx.p, gate.p, dl.p, Tmax, NE, ND, nullptr);
+            basalt::kernels::f32_rows_dot(dx.p, gate.p, dl.p, Tmax, NE, ND, nullptr);
             router_select(dl.p, bias.p, Tmax, a, di.p, dw.p, nullptr);
             const auto pl = dl.down(), pw = dw.down();
             const auto pi = di.down();

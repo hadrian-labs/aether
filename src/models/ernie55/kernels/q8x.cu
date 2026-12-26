@@ -4,10 +4,10 @@
 // kbx; warp 0 adds warps 1, 2, 3 in order; then the warp butterfly). A block takes R rows of a matrix with every load
 // of its weights issued before pdl_wait (they are constant), so a short row (1024 values: one load a thread) keeps
 // enough bytes in flight, and a launch carries up to kQ8xMats matrices that read the same width.
-#include "aether/kernels/dp4a.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/ernie55/kernels.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/ernie55/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -15,10 +15,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::ernie55 {
+namespace basalt::models::ernie55 {
 namespace {
 
-namespace bk = aether::kernels;
+namespace bk = basalt::kernels;
 
 struct Q80B {
     half d;
@@ -201,4 +201,4 @@ void q8_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
     q8x_mmvq(mats, n, n_in, ncols, stream);
 }
 
-}  // namespace aether::models::ernie55
+}  // namespace basalt::models::ernie55

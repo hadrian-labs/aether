@@ -36,10 +36,10 @@
 // (dfly_context_local_window) is refused.
 #pragma once
 
-#include "aether/core/loader.hpp"
-#include "aether/core/model_file.hpp"
-#include "aether/model/adapter.hpp"
-#include "aether/program/options.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/program/options.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -49,7 +49,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 
 struct Pack;
 
@@ -273,11 +273,8 @@ bool dfly_draft_loop(int n, int32_t anchor,
                      const std::function<bool(int j, int32_t previous, int32_t& token, float& conf, bool& go)>& step,
                      int32_t* ids, float* conf, int& made);
 
-/// The flags a Hy4-flash start takes for speculative decoding, as DeepSeek's: --spec N, --spec-oracle FILE, --diag-teacher,
-/// --draft-log FILE. False when `a` is none of them.
-bool dfly_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With the pack's `dfly` section present --spec defaults to the whole block (6), else 0; a --spec of 2 or more without a
 /// drafter or an oracle file is dropped with a warning.
 void dfly_finish_flags(program::CommonOptions& o);
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

@@ -6,7 +6,7 @@
 
 #include <type_traits>
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 // A work item is 128 weight rows (64 gate + 64 up for gate/up) by up to 8 entries of one expert over two stages: a block of
@@ -30,8 +30,7 @@ struct DmTileNoFinish {
 // the same way, a tile's first down item on a block waiting until done[tile] holds all of its gate/up items. A block never
 // waits during its gate/up items, so with a co-resident grid every wait ends. h: f16 [entry][n_ff] in global memory.
 __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh, const NativeExpertLayout& L, uint16_t* h,
-                                float* out, unsigned int* done, int b, int nb, const DmWatch* watch, uint8_t* tsmem,
-                                int hadamard = 0) {
+                                float* out, unsigned int* done, int b, int nb, const DmWatch* watch, uint8_t* tsmem) {
     const int tid = threadIdx.x;
     xt::Plan P;
     P.ptr = sm.gptr;
@@ -46,36 +45,6 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
     for (int it = b; it < nt * kGu; it += nb) {
         const int tile = it / kGu, rb = it - tile * kGu;
         xt::gate_up_item<xt::kNvfp4, 2048, DmTileGu, false>(P, L, xh, h, tsmem, tile, rb);
-        if (hadamard == 16) {
-            __syncthreads();
-            __shared__ int s_ht[3];
-            if (tid < 32) xt::find_tile<DmTileGu::TT>(P, tile, s_ht);
-            __syncthreads();
-            if (s_ht[0] >= 0) {
-                const int e0 = s_ht[1], ne = s_ht[2];
-                const int g0 = rb * (DmTileGu::ROWS / 2 / 16);
-                const int ng = ne * (DmTileGu::ROWS / 2 / 16);
-                if (tid < ng) {
-                    const int ent = e0 + (tid >> 2);
-                    const int grp = g0 + (tid & 3);
-                    uint32_t* p = reinterpret_cast<uint32_t*>(h + (size_t) ent * L.n_ff) + grp * 8;
-                    float v[16];
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const uint32_t w = p[j];
-                        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&w));
-                        v[j] = f.x;
-                        v[j + 8] = f.y;
-                    }
-                    dm_fwht16(v);
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const __half2 hp = __floats2half2_rn(v[j], v[j + 8]);
-                        p[j] = *reinterpret_cast<const uint32_t*>(&hp);
-                    }
-                }
-            }
-        }
         __threadfence();
         __syncthreads();   // the item's rows are out, and its shared memory is free
         if (tid == 0) atomicAdd(done + tile, 1u);
@@ -103,4 +72,4 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
 }
 
 }  // namespace
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

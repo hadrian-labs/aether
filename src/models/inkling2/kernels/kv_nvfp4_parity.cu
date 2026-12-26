@@ -1,6 +1,6 @@
 // src/models/inkling2/kernels/kv_nvfp4_parity.cu - NVFP4 KV writer and decode attention parity against CPU references.
 // With --bench, also time the encoder and decode window attention over every cache format at the model's depths.
-#include "aether/core/device_copy.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "prep.cuh"
 
 #include <cuda_runtime.h>
@@ -14,7 +14,7 @@
 #include <random>
 #include <vector>
 
-namespace ink = aether::models::inkling2;
+namespace ink = basalt::models::inkling2;
 
 // Encode `rows` head rows of 128 channels (one warp a row) with store_kv_nvfp4: keys Hadamard-rotated, values direct.
 __global__ void encode_rows_nvfp4(const float* input, uint8_t* output, int rows, int is_key) {
@@ -205,14 +205,14 @@ static bool check_attention_nvfp4() {
     };
     const auto upload = [&](float** ptr, const std::vector<float>& v) {
         const size_t bytes = v.size() * sizeof(float);
-        return alloc(ptr, bytes) && check_cuda(aether::core::device_copy(*ptr, v.data(), bytes, cudaMemcpyHostToDevice), "nvfp4 attention inputs");
+        return alloc(ptr, bytes) && check_cuda(basalt::core::device_copy(*ptr, v.data(), bytes, cudaMemcpyHostToDevice), "nvfp4 attention inputs");
     };
     const auto upload_cache = [&](uint8_t** ptr, const std::vector<uint8_t>& pattern) {
         std::vector<uint8_t> host((size_t) cap * kCacheCell);
         for (size_t i = 0; i < host.size(); i += pattern.size())
             std::memcpy(host.data() + i, pattern.data(), std::min(pattern.size(), host.size() - i));
         return alloc(ptr, host.size()) &&
-               check_cuda(aether::core::device_copy(*ptr, host.data(), host.size(), cudaMemcpyHostToDevice), "nvfp4 attention cache");
+               check_cuda(basalt::core::device_copy(*ptr, host.data(), host.size(), cudaMemcpyHostToDevice), "nvfp4 attention cache");
     };
     bool ok = upload(&dq, q) && upload(&dr, r) && upload(&ds, sink) && upload(&dg, gate) && upload(&dt, table) &&
               upload_cache(&dk, kp) && upload_cache(&dv, vp) && alloc(&dp, rows * sizeof(int32_t)) &&
@@ -224,7 +224,7 @@ static bool check_attention_nvfp4() {
         if (!ok) break;
         int32_t pos[rows];
         for (int j = 0; j < rows; ++j) pos[j] = depth - 4 + j;
-        ok = check_cuda(aether::core::device_copy(dp, pos, sizeof(pos), cudaMemcpyHostToDevice), "nvfp4 attention positions");
+        ok = check_cuda(basalt::core::device_copy(dp, pos, sizeof(pos), cudaMemcpyHostToDevice), "nvfp4 attention positions");
         if (!ok) break;
         const auto run = [&](int first, int width, bool window_ring, std::vector<float>& dst, int64_t bound = 0,
                              bool batch = false) {
@@ -252,7 +252,7 @@ static bool check_attention_nvfp4() {
             const int64_t keys = window_ring ? ink::kExtent : bound ? bound : pos[first + width - 1] + 1;
             dst.assign((size_t) width * kOutput, 0.f);
             ink::attention_decode(a, width, keys, scratch, dout, nullptr);
-            return check_cuda(aether::core::device_copy(dst.data(), dout, width * kOutput * sizeof(float), cudaMemcpyDeviceToHost),
+            return check_cuda(basalt::core::device_copy(dst.data(), dout, width * kOutput * sizeof(float), cudaMemcpyDeviceToHost),
                               "nvfp4 attention output");
         };
         for (const int width : widths) {
@@ -356,7 +356,7 @@ static bool bench_attention() {
                 const int64_t p0 = (window ? 8192 : depth) - rows;
                 std::vector<int32_t> hp(rows);
                 for (int i = 0; i < rows; ++i) hp[i] = (int32_t) (p0 + i);
-                aether::core::device_copy(pos, hp.data(), rows * 4, cudaMemcpyHostToDevice);
+                basalt::core::device_copy(pos, hp.data(), rows * 4, cudaMemcpyHostToDevice);
                 ink::AttnPrep pa;
                 pa.yq = y; pa.yk = y + ink::kProjQ; pa.yv = y + ink::kProjQ + ink::kProjKV; pa.ldq = pa.ldk = pa.ldv = ink::kProj;
                 pa.pos = pos; pa.full = !window; pa.k_conv = taps; pa.v_conv = taps; pa.q_scale = qs; pa.r_scale = rs;
@@ -427,7 +427,7 @@ int main(int argc, char** argv) {
     uint8_t* dout = nullptr;
     if (!check_cuda(cudaMalloc(&di, input.size() * sizeof(float) * 2), "allocate input") ||
         !check_cuda(cudaMalloc(&dout, (size_t) rows * row_bytes * 2), "allocate rows") ||
-        !check_cuda(aether::core::device_copy(di, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "copy input") ||
+        !check_cuda(basalt::core::device_copy(di, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "copy input") ||
         !check_cuda(cudaMemset(dout, 0xa5, (size_t) rows * row_bytes * 2), "poison rows")) return 1;
 
     // keys (Hadamard-rotated) into the first rows, values (unrotated) into the second
@@ -436,7 +436,7 @@ int main(int argc, char** argv) {
     if (!check_cuda(cudaGetLastError(), "launch") || !check_cuda(cudaDeviceSynchronize(), "synchronize")) return 1;
 
     std::vector<uint8_t> got((size_t) rows * row_bytes * 2);
-    if (!check_cuda(aether::core::device_copy(got.data(), dout, got.size(), cudaMemcpyDeviceToHost), "copy rows")) return 1;
+    if (!check_cuda(basalt::core::device_copy(got.data(), dout, got.size(), cudaMemcpyDeviceToHost), "copy rows")) return 1;
 
     double max_abs = 0., max_rel = 0.;
     int mismatches = 0;

@@ -1,11 +1,11 @@
-// src/models/qwen4exp/kernels/q5k_head.cu - see include/aether/models/qwen4exp/kernels/q5k_head.hpp.
+// src/models/qwen4exp/kernels/q5k_head.cu - see include/basalt/models/qwen4exp/kernels/q5k_head.hpp.
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q5_K x q8_1 dot this repeats.
-#include "aether/models/qwen4exp/kernels/q5k_head.hpp"
-#include "aether/kernels/dp4a.hpp"
-#include "aether/kernels/packed_byte.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/head_proxy.cuh"
+#include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/packed_byte.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/head_proxy.cuh"
 #include "smem_opt_in.cuh"
 
 #include <cuda_fp16.h>
@@ -15,9 +15,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int QK = 256, Q8K = 32, WARP = 32;
@@ -42,7 +42,7 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-// native_mmvq.cu's Q5KTraits load and q5_q8_dot_impl: the weight half of one virtual thread's dot, then one column's
+// native_mmvq_multi.cuh's Q5KTraits load and native_mmvq_single.cuh's q5_q8_dot_impl: the weight half of one virtual thread's dot, then one column's
 struct W5 {
     int v[2][2];        // the 5-bit values of sub-blocks i = 0, 1 (two ints each)
     int sc[2], m[2];    // their 6-bit scales and mins
@@ -412,7 +412,7 @@ bool q5k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
                (const Q81Block*) x_q8_1, y, n_out, map, out_id, out_prob, part, count);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "q5k_head_top1: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "q5k_head_top1: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -432,7 +432,7 @@ void q5k_head_mask_unmapped(float* y, const int32_t* map, int n, void* stream) {
 
 void q5k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (!q5k_head_supported(n_in, ncols) || n_out <= 0 || !weights || !x_q8_1 || !y) {
-        aether::log::error("aether", "q5k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
+        basalt::log::error("basalt", "q5k_head_mmvq: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
@@ -448,7 +448,7 @@ void q5k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "q5k_head_mmvq: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "q5k_head_mmvq: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -543,7 +543,7 @@ void q5k_proxy_pack(const void* q5k_rows, int64_t row0, int64_t n, void* proxy, 
         (const uint8_t*) q5k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, kProxyIn));
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "q5k_proxy_pack: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "q5k_proxy_pack: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -563,10 +563,10 @@ bool q5k_proxy_top1(const void* proxy, const void* q5k_rows, const void* x_q8_1,
                (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "q5k_proxy_top1: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "q5k_proxy_top1: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

@@ -1,7 +1,8 @@
-// src/vision/encoder_cuda.cu - see aether/vision/encoder_cuda.hpp.
-#include "aether/core/device_copy.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/vision/encoder_cuda.hpp"
+// src/vision/encoder_cuda.cu - see basalt/vision/encoder_cuda.hpp.
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -14,11 +15,11 @@
 #include <cstdint>
 #include <cstring>
 
-#include "aether/vision/preprocess.hpp"
+#include "basalt/vision/preprocess.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
 
-namespace aether::vision {
+namespace basalt::vision {
 
 #define CK(x)                                                                                    \
     do {                                                                                         \
@@ -130,6 +131,7 @@ struct CudaEncoder::Impl {
     // weight image
     uint8_t* image = nullptr;
     bool image_pinned = false;
+    bool fail_pinned_weights = false;   // test hook: the driver refuses page-locked memory
     size_t wbytes = 0;
     size_t o_wpatch = 0, o_wpatch2 = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0, o_newline = 0;
     size_t o_wpatch16 = 0, o_cls = 0;
@@ -160,7 +162,7 @@ struct CudaEncoder::Impl {
 
     void fail(const std::string& s) { err = s; }
     ~Impl() {
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         if (stream) (void) cudaStreamSynchronize(stream);
         if (own) {
             cudaFree(own);
@@ -178,7 +180,7 @@ struct CudaEncoder::Impl {
     void release_image() {
         if (!image) return;
         if (image_pinned) {
-            const aether::core::OnDevice od(image_device >= 0 ? image_device : device);
+            const basalt::core::OnDevice od(image_device >= 0 ? image_device : device);
             cudaFreeHost(image);
         } else {
             std::free(image);
@@ -186,6 +188,33 @@ struct CudaEncoder::Impl {
         image = nullptr;
         image_pinned = false;
         image_device = -1;
+    }
+    // the weight image's host memory: page-locked when `pinned` and the driver allows it, else pageable host memory
+    bool alloc_image(bool pinned, std::string& e) {
+        release_image();
+        if (pinned) {
+            int img_dev = -1;
+            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
+            else { (void) cudaGetLastError(); image_device = -1; }
+            const cudaError_t ce = fail_pinned_weights
+                                       ? cudaErrorMemoryAllocation
+                                       : cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault);
+            if (ce == cudaSuccess) {
+                image_pinned = true;
+                return true;
+            }
+            (void) cudaGetLastError();
+            image = nullptr;
+            image_device = -1;
+            basalt::log::warn("basalt vision",
+                              "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
+                              (double) wbytes / 1048576.0, cudaGetErrorString(ce));
+        }
+        image = (uint8_t*) std::malloc(wbytes);
+        image_pinned = false;
+        image_device = -1;
+        if (!image) { e = "out of memory"; return false; }
+        return true;
     }
 
     // the work buffers' sizes for `patches` patches, in placement order
@@ -312,25 +341,7 @@ struct CudaEncoder::Impl {
             y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
         }
         wbytes = cur;
-        release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
-                return false;
-            }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
-        }
+        if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);
         std::string er;
         bool ok = true;
@@ -433,25 +444,7 @@ struct CudaEncoder::Impl {
             y.wup = take((size_t) F * E * 2); y.wdown = take((size_t) E * F * 2);
         }
         wbytes = cur;
-        release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
-                return false;
-            }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
-        }
+        if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);   // the merge products' biases stay zero
         std::string er;
         bool ok = true;
@@ -531,25 +524,7 @@ struct CudaEncoder::Impl {
         layer_bytes = (cur - o_layers) / (size_t) layers;
         pinned = true;   // the layers stream from here
         wbytes = cur;
-        release_image();
-        if (pinned) {
-            int img_dev = -1;
-            if (cudaGetDevice(&img_dev) == cudaSuccess) image_device = img_dev;
-            else { (void) cudaGetLastError(); image_device = -1; }
-            if (cudaHostAlloc((void**) &image, wbytes, cudaHostAllocDefault) != cudaSuccess) {
-                (void) cudaGetLastError();
-                image = nullptr;
-                image_device = -1;
-                e = "cannot pin the encoder weights";
-                return false;
-            }
-            image_pinned = true;
-        } else {
-            image = (uint8_t*) std::malloc(wbytes);
-            image_pinned = false;
-            image_device = -1;
-            if (!image) { e = "out of memory"; return false; }
-        }
+        if (!alloc_image(pinned, e)) return false;
         std::memset(image, 0, wbytes);
         std::string er;
         bool ok = true;
@@ -596,7 +571,7 @@ struct CudaEncoder::Impl {
         const int new_nmax = max_tokens * K * K;
         const Work w = work((size_t) new_nmax);
         if (bytes < dev_weights() + w.total()) { e = "the encoder's device region is too small"; return false; }
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         struct AttachGuard {
             Impl* self;
             bool ok = false;
@@ -656,7 +631,7 @@ struct CudaEncoder::Impl {
     }
 
     void detach() {
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         if (stream) cudaStreamSynchronize(stream);
         arena = nullptr;
         arena_size = 0;
@@ -666,14 +641,14 @@ struct CudaEncoder::Impl {
     bool init(const Mmproj& m, int max_tokens, std::string& e) {
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (own) {
-            const aether::core::OnDevice od(device);
+            const basalt::core::OnDevice od(device);
             detach();
             cudaFree(own);
             own = nullptr;
         }
         if (!stage(m, false, e)) return false;
         if (!create(e)) { release_image(); return false; }
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         void* base = nullptr;
         const size_t bytes = arena_bytes(max_tokens);
         if (cudaMalloc(&base, bytes) != cudaSuccess) {
@@ -713,16 +688,16 @@ struct CudaEncoder::Impl {
             fail("image outside the sized range");
             return false;
         }
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         StreamSyncOnFail guard{stream};
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
             std::vector<float> h(count);
-            if (!bf) CK(aether::core::device_copy(h.data(), dev, count * 4, cudaMemcpyDeviceToHost));
+            if (!bf) CK(basalt::core::device_copy(h.data(), dev, count * 4, cudaMemcpyDeviceToHost));
             else {
                 std::vector<__nv_bfloat16> b(count);
-                CK(aether::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
+                CK(basalt::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
                 for (size_t i = 0; i < count; ++i) h[i] = __bfloat162float(b[i]);
             }
             tap(name, h.data(), count);
@@ -789,13 +764,13 @@ struct CudaEncoder::Impl {
         }
         const int cols = (int) cols64, rows = (int) rows64;
         const int gx = 2 * cols, gy = 2 * rows, n = (int) n64, T = n + 1, m = cols * rows;
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         StreamSyncOnFail guard{stream};
         auto host_tap = [&](const std::string& name, const float* dev, size_t count) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
             std::vector<float> hbuf(count);
-            CK(aether::core::device_copy(hbuf.data(), dev, count * 4, cudaMemcpyDeviceToHost));
+            CK(basalt::core::device_copy(hbuf.data(), dev, count * 4, cudaMemcpyDeviceToHost));
             tap(name, hbuf.data(), count);
             return true;
         };
@@ -859,16 +834,16 @@ struct CudaEncoder::Impl {
             fail("image outside the sized range");
             return false;
         }
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         StreamSyncOnFail guard{stream};
         auto host_tap = [&](const std::string& name, const void* dev, size_t count, bool bf) -> bool {
             if (!tap) return true;
             CK(cudaStreamSynchronize(stream));
             std::vector<float> hbuf(count);
-            if (!bf) CK(aether::core::device_copy(hbuf.data(), dev, count * 4, cudaMemcpyDeviceToHost));
+            if (!bf) CK(basalt::core::device_copy(hbuf.data(), dev, count * 4, cudaMemcpyDeviceToHost));
             else {
                 std::vector<__nv_bfloat16> b(count);
-                CK(aether::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
+                CK(basalt::core::device_copy(b.data(), dev, count * 2, cudaMemcpyDeviceToHost));
                 for (size_t i = 0; i < count; ++i) hbuf[i] = __bfloat162float(b[i]);
             }
             tap(name, hbuf.data(), count);
@@ -948,6 +923,8 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
 bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
+bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
+void CudaEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
 size_t CudaEncoder::arena_bytes(int max_tokens) const { return impl_->arena_bytes(max_tokens); }
 bool CudaEncoder::attach(void* arena, size_t bytes, int max_tokens, std::string& err) {
     if (impl_->attach(arena, bytes, max_tokens, err)) return true;
@@ -958,4 +935,4 @@ void CudaEncoder::detach() { impl_->detach(); }
 size_t CudaEncoder::device_bytes() const { return impl_->arena_size; }
 std::string CudaEncoder::last_error() const { return impl_->err; }
 
-}  // namespace aether::vision
+}  // namespace basalt::vision

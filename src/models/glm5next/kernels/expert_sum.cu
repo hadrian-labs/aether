@@ -10,7 +10,7 @@
 
 #include <cstring>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
 __global__ void k_weighted_sum_block(RowPtrs r, const float* __restrict__ w, int n_tokens, int K, int n,
@@ -76,4 +76,4 @@ void put_words(const void* src, void* dst, int n_words, cudaStream_t stream) {
     k_put_words<<<1, kPutThreads, 0, stream>>>(s, (int*) dst, n_words);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

@@ -1,11 +1,11 @@
 // Parity test of the DeepSeek-V4.1 row norms: rms_norm_rows and hc_pre_rms_norm at the real width against a
 // double-precision host reference, hc_pre_rms_norm against hc_pre (bitwise for the collapsed row), independence
 // from the window width and position, and a microbench.
-#include "aether/models/deepseek41/kernels.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 #include "test_util.hpp"
 
 using namespace dstest;
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 
@@ -71,6 +71,10 @@ int main() {
             hc_pre_rms_norm(s.p + (size_t) start * kHcMult * ND, pre.p + (size_t) start * kHcCoef, kHcCoef, w.p, T, ND, kEps,
                             c2.p, o2.p, nullptr);
             auto a = o1.down(), b = o2.down();
+            hc_pre_rms_norm(s.p + (size_t) start * kHcMult * ND, pre.p + (size_t) start * kHcCoef, kHcCoef, w.p, T, ND, kEps,
+                            nullptr, c2.p, nullptr);
+            const auto only = c2.down();
+            bitwise = bitwise && !std::memcmp(b.data(), only.data(), b.size() * sizeof(float));
             bitwise = bitwise && !std::memcmp(a.data(), got.data() + (size_t) start * ND, a.size() * 4);
             bitwise = bitwise && !std::memcmp(b.data(), nrm_h.data() + (size_t) start * ND, b.size() * 4);
         }

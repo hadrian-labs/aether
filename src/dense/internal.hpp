@@ -1,12 +1,11 @@
-// src/dense/internal.hpp - the dense stack's model, session state and forward passes (see aether/dense/model.hpp).
+// src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
-#include "aether/core/pooled_kv.hpp"
-#include "aether/dense/model.hpp"
-#include "aether/kernels/stq_dense.hpp"
-#include "aether/kernels/window_gemm.hpp"
-#include "aether/model/batch_driver.hpp"
-#include "aether/prefill/moe_mmq.hpp"
+#include "basalt/core/pooled_kv.hpp"
+#include "basalt/dense/model.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/model/batch_driver.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,12 +16,12 @@
 #include <utility>
 #include <vector>
 
-namespace aether::vision {
+namespace basalt::vision {
 class Mmproj;
 class CudaEncoder;
 }
 
-namespace aether::dense {
+namespace basalt::dense {
 
 constexpr int kNarrow = 8;        // the narrower MMQ tile for windows of up to 8 rows
 constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps at most (its selector's top_k)
@@ -31,7 +30,6 @@ constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks ar
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
 constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
-constexpr int kStqRows = 64;      // the rows one call of the STQ window products takes at most
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
@@ -94,22 +92,20 @@ struct WindowScratch {
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
     // a window's GDN rows per layer until each session's commit ([layer][Model::rows][...]): a session's rows start at its
-    // SessionState::rec_row (a window commits before the next one runs, so no session holds rows of its own)
+    // SessionState::rec_row (committed at ModelSession::decode_kept, before any other window runs)
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
     BatchTable* btab = nullptr;
     kernels::AttnSegKv* attn_kv = nullptr;       // [Model::rows][n_attn]: per-segment KV cache addresses uploaded in stage_batch
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
+    float* bpairs = nullptr;                     // the draft tree's selector dots of every candidate pair
     int32_t* bpos = nullptr;
 };
 
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or Model::rows (a decode window's).
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
-/// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
-/// alone, a few MiB each), counted in the pool's budget (core::PooledKv::set_unmapped).
-constexpr uint64_t kSessionGraphs = 32ull << 20;
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
@@ -143,13 +139,12 @@ struct ChunkScratch {
     void* a4 = nullptr;                           // the FP4 activations (fp4_dense), their token scales
     float* gs = nullptr;
     float* hmax = nullptr;                        // each row's largest |H| (the SwiGLU product's), for its FP4 rounding
-    kernels::stq::StqPromptScratch stq;           // an STQ layer's FFN (its weights unpacked strip by strip in here)
     int32_t *tok = nullptr, *pos = nullptr, *iota = nullptr, *bounds = nullptr;
 };
 
 struct SessionState;
 /// A second card that holds the model's last layers and reads them for the main card: the prompt split reads a long prompt's
-/// chunks through them while the main card reads the next chunk's first layers (stage.cpp).
+/// chunks through them while the main card reads the next chunk's first layers (stage_prompt_split.cpp).
 class Stage;
 struct StageDeleter {
     void operator()(Stage* p) const;
@@ -180,7 +175,6 @@ public:
     ChunkScratch cs;
     bool chunk_ready = false;
     int chunk = kChunk;                          // rows a prompt chunk reads at once, set by ensure_chunk
-    bool later_card = false;                     // a split's card past the main one: it is sent whole chunks (kChunk rows)
     // K/V streaming: the VRAM copy of one attention layer's far cells a prompt chunk reads (at = the resident cells; at
     // INT64_MAX without streaming), filled on stage_side from stage_free (the stage's last reader done) to stage_ready
     kernels::KvFar stage;
@@ -191,7 +185,6 @@ public:
     core::SharedKvPool kv_pool;                  // with Options::kv_pool: the bytes every session's cells are backed from
     int sessions_made = 0;                       // with the KV pool only the first session keeps the one-row windows' second
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
-    uint64_t last_fixed = 0;                     // with the KV pool: what a running slot takes from it at least
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
     // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
@@ -203,11 +196,6 @@ public:
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
-    std::vector<int> attn_layer;                 // per local attention index ai: its global layer index il
-    // optional STQ-PAIR1 dense FFN state (allocated only when any local layer has stq_blob != nullptr)
-    bool has_stq = false;
-    bool plain_ffn = false;                      // a prompt chunk reads some FFN from gate/up/down matrices
-    kernels::stq::StqDecodeScratch stq_dec;      // the decode windows' (kStqRows rows)
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
     // forward_batch keeps each card's here itself)
     model::BatchShared batch;
@@ -239,7 +227,7 @@ public:
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     ~Model();
-    bool ensure_chunk(std::string& err, uint64_t reserve = 0);
+    bool ensure_chunk(std::string& err);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
     bool ready_products(std::string& err);
     /// The image encoder placed in device memory for pictures of up to `tokens` merged tokens.
@@ -247,6 +235,11 @@ public:
     /// Its memory goes back.
     void vision_detach();
 };
+
+/// The decode windows' forms of the weights, which make_model makes (model_planes.cpp): the block drafter's matrices, and a
+/// routed-expert model's dense matrices as Q8 planes.
+bool decode_drafter(Model& m, std::string& err);
+bool decode_planes(Model& m, std::string& err);
 
 struct SessionState;
 struct PeerStateDeleter {
@@ -257,7 +250,7 @@ struct PeerStateDeleter {
 /// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).
 inline int64_t mtp_vocab(const Model& m) {
     const Linear& hd = m.w.head;
-    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
+    return mtp_head_rows(hd.type, hd.rows, m.g.n_vocab);
 }
 
 struct SessionState {
@@ -324,8 +317,6 @@ struct SessionState {
 
 /// One session's device state on the card of model `m` (its layers' cells and recurrent state; on the card that holds layer
 /// 0 also the logits, the picks and the drafter's state), on the current device; free_state releases it there.
-/// With the KV pool: the bytes a cell takes in each per-position cache of a session, in the order init_state lays them.
-std::vector<uint64_t> pooled_cells(const Model& m, bool mtp);
 bool init_state(Model& m, SessionState& st, std::string& err);
 void free_state(SessionState& st);
 /// The layer split's second card's state of the session `st` of model `m` (st.peer).
@@ -441,4 +432,4 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
 bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok, const float* emb, int n, int64_t c0,
                std::string& err, const int32_t* pos3 = nullptr);
 
-}  // namespace aether::dense
+}  // namespace basalt::dense

@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <iterator>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 namespace {
 uint64_t round_up(uint64_t v, uint64_t g) { return g ? (v + g - 1) / g * g : v; }
 }  // namespace
@@ -130,4 +130,4 @@ int64_t CopyLayout::keep_for(int64_t n, uint64_t mapped, uint64_t bytes) const {
     return m;
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

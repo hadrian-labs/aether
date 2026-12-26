@@ -150,7 +150,7 @@ class Qwen4ChatEncoder:
         if preserve_thinking is None:
             preserve_thinking = True
 
-        msgs = [dict(m) for m in messages]
+        msgs = copy.deepcopy(messages)
 
         for m in msgs:
             # `developer` role is rendered as a system turn

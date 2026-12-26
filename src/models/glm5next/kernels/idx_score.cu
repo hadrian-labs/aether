@@ -6,11 +6,11 @@
 // is nope), and no candidate levels - every visible pool is scored.
 #include "models/glm5next/kernels/idx_score.hpp"
 
-#include "aether/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/mqa_chunk.cuh"
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
 constexpr int kWarps = 4;
@@ -58,7 +58,7 @@ idx_score_kernel(const float* __restrict__ iq, const float* __restrict__ w, cons
                 const float4 qv = reinterpret_cast<const float4*>(q + h * 128)[lane];
                 v[h] = qv.x * pv.x + qv.y * pv.y + qv.z * pv.z + qv.w * pv.w;
             }
-            namespace mqa = aether::kernels::mqa;
+            namespace mqa = basalt::kernels::mqa;
             mqa::halve_heads<16>(v, lane, 16);
             mqa::halve_heads<8>(v, lane, 8);
             mqa::halve_heads<4>(v, lane, 4);
@@ -110,4 +110,4 @@ void idx_score(const float* iq, const float* w, const float* pooled, const int32
                                                        w_scale);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

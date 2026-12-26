@@ -1,37 +1,39 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/kernels/iq_kernels.hpp"
-#include "aether/kernels/exl3_kernels.hpp"
-#include "aether/kernels/cpu/exl3_cpu.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/models/qwen4exp/kernels/native_moe.hpp"
-#include "aether/kernels/elementwise.hpp"
-#include "aether/models/qwen4exp/kernels/cvec.hpp"
-#include "aether/models/qwen4exp/kernels/gr.hpp"
-#include "aether/models/qwen4exp/kernels/hc_fp8_mix.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/s2_expert_grouped.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
-#include "aether/models/qwen4exp/kernels/shared_expert.hpp"
-#include "aether/kernels/quantize_act.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/moe_ffn.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include <exception>
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 // post(l, group): experts, combine
 bool Verifier::WindowRecorder::post(int64_t l) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     if (g.dense()) return layer_tail(l);   // the feed-forward ran in `pre`
     const int n = T;
     const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
@@ -47,9 +49,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     const int32_t* p_start2 = pl + ptr_off + 4 * capx;
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     const bool v8_stq = lay.native && lay.has_per_expert(l) && v_.v8_descs_ != nullptr &&
-                        aether::kernels::cpu::stq_pair_supported(lay.gu_type(l, 0));
+                        basalt::kernels::cpu::stq_pair_supported(lay.gu_type(l, 0));
     const Exl3ExpertDesc* v8_layer_descs =
         v8_stq ? (const Exl3ExpertDesc*) v_.v8_descs_ + (size_t) l * (size_t) g.n_expert : nullptr;
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
@@ -73,42 +75,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
                      const int32_t* gt, float* dst_buf) {
         const auto& f = lay.fmt[(size_t) l];
-        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
-        const aether::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
-        if (tty == 4046) {
-            // split per-layer plan on device into NVFP4 (with optional H16) and MXFP8 tiles.
-            aether::kernels::moe::SplitPlanOut fp4_o{v_.v8_fp4_ptr_, v_.v8_fp4_start_, v_.v8_fp4_counts_, v_.v8_fp4_dst_,
-                                                     v_.v8_fp4_tok_};
-            aether::kernels::moe::SplitPlanOut mx8_o{v_.v8_mx8_ptr_, v_.v8_mx8_start_, v_.v8_mx8_counts_, v_.v8_mx8_dst_,
-                                                     v_.v8_mx8_tok_};
-            aether::kernels::moe::split_tile_plan(tp, v_.ids_, v_.v8_is_mx8_d_ + l * g.n_expert, (int) g.n_expert,
-                                                  fp4_o, mx8_o, cs);
-            aether::kernels::moe::Experts ex4;
-            ex4.n_expert = (int) g.n_expert; ex4.hidden = (int) f.n_embd; ex4.ff = (int) f.n_ff;
-            ex4.type = 40; ex4.hadamard = lay.nvfp4_hadamard;
-            const aether::kernels::moe::TilePlan tp4{v_.v8_fp4_ptr_, v_.v8_fp4_start_, v_.v8_fp4_counts_, v_.v8_fp4_dst_,
-                                                     v_.v8_fp4_tok_, n * (int) K};
-            aether::kernels::moe::gate_up_tile(ex4, tp4, v_.mixed_, n, v_.xh16_, h16, cs);
-            aether::kernels::moe::down_tile(ex4, tp4, h16, dst_buf, cs);
-            // rows_bf16_kernel and mx_gate_up_one both pdl_wait() before writing xh16_/h16,
-            // so down_tile(ex4) finishes reading h16 before MXFP8 reuses it while keeping PDL active.
-            aether::kernels::moe::Experts ex8;
-            ex8.n_expert = (int) g.n_expert; ex8.hidden = (int) f.n_embd; ex8.ff = (int) f.n_ff;
-            ex8.type = 46; ex8.hadamard = 0;
-            const aether::kernels::moe::TilePlan tp8{v_.v8_mx8_ptr_, v_.v8_mx8_start_, v_.v8_mx8_counts_, v_.v8_mx8_dst_,
-                                                     v_.v8_mx8_tok_, n * (int) K};
-            aether::kernels::moe::gate_up_tile(ex8, tp8, v_.mixed_, n, v_.xh16_, h16, cs);
-            aether::kernels::moe::down_tile(ex8, tp8, h16, dst_buf, cs);
-            return;
-        }
-        aether::kernels::moe::Experts ex;
+        basalt::kernels::moe::Experts ex;
         ex.n_expert = (int) g.n_expert;
         ex.hidden = (int) f.n_embd;
         ex.ff = (int) f.n_ff;
         ex.type = tty;
-        ex.hadamard = (tty == 40) ? lay.nvfp4_hadamard : 0;
-        aether::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
-        aether::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+        basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+        basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
@@ -116,7 +91,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         // the grouped call's activation: the layer input's float rows (the route kernel's xm) or the q8_1 rows, by the
         // layer's activation kind (as native_expert_act_rows)
-        const void* gx = f.gu_act == aether::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
+        const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
         if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
             v_.landed_glue_ = false;
@@ -134,7 +109,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0 && f.gu_act != aether::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
+        } else if (v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
             v_.landed_glue_ = false;
             dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
                          (int) cap);
@@ -240,8 +215,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 // the shared expert's gate row
                 for (const char* nm : {"hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight"}) {
                     const WeightRef* w = nv.get(nm);
-                    aether::kernels::Hc8View hv;
-                    if (w != nullptr && aether::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
+                    basalt::kernels::Hc8View hv;
+                    if (w != nullptr && basalt::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
                 }
                 for (const char* nm : {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"}) {
                     const WeightRef* w = nv.get(nm);
@@ -254,7 +229,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             const int lz_blocks = std::max(1, v_.fin_blocks_ / 2);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf);
+                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf,
+                            std::max(v_.solo_max_t(), T));
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
@@ -273,6 +249,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (v_.tp_sync_ != nullptr) {
+        try {
+            {
+                PdlScope pc(pdl);
+                native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
+            }
+            PdlScope ptp(pdl);
+            tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
+        } catch (const std::exception& e) { err = "verify combine (tp2): " + std::string(e.what()); return false; }
     } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
@@ -295,17 +280,17 @@ bool Verifier::WindowRecorder::post(int64_t l) {
 // the widest window whose combine layer l's first read forms once a token: the FP8 read's stream route, else one token
 int Verifier::WindowRecorder::comb_columns(int64_t l) const {
     const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
-    return wd != nullptr && N == 2048 && aether::kernels::hc_fp8_mix_has(wd->data) ? aether::kernels::kHcFp8StreamColumns : 1;
+    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8StreamColumns : 1;
 }
 
 void Verifier::WindowRecorder::flush_comb() {
     comb_def = false;
-    aether::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
+    basalt::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
 }
 
 // the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied
 bool Verifier::WindowRecorder::layer_tail(int64_t l) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const int n = T;
     if (l == g.n_layers - 1) {
         if (!fuse_head_gr) {
@@ -320,7 +305,7 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
 
 // a dense model's feed-forward: gate and up on the ffn read's rows, silu(gate) * up, down, into the layer's output
 bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const int n = T;
     const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                     *wd = need(v, "ffn_down.weight", err);
@@ -345,4 +330,4 @@ bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
     return true;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

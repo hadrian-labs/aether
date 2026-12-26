@@ -2,15 +2,15 @@
 // check it without linking the model.
 #pragma once
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/model/adapter.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
-#include "aether/models/qwen4exp/shape.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 
 #include <string>
 
-namespace aether::models::qwen4exp {
+namespace basalt::models::qwen4exp {
 
 /// The index of the shape (Flash-Next's, Qwen4-MoE's, ...) a geometry's widths make, or -1 when they are none of them.
 inline int shape_of(const core::ModelGeometry& g) {
@@ -173,4 +173,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace aether::models::qwen4exp
+}  // namespace basalt::models::qwen4exp

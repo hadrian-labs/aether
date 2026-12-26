@@ -7,16 +7,18 @@
 #include "request.hpp"
 #include "logprobs.hpp"
 #include "reply_rows.hpp"
-#include "aether/core/trace.hpp"
-#include "aether/core/window_clock.hpp"
+#include "basalt/core/trace.hpp"
+#include "basalt/core/window_clock.hpp"
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
 template <class B>
 Flow Request::decode_loop(B& b) {
-    using Host = aether::core::DecodeHostTiming;
+    using Host = basalt::core::DecodeHostTiming;
     constexpr bool kSpec = B::kSpeculates;
+    mark_first_phase(FirstTokenTiming::Other);
     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
+    const bool ppl_forced = ppl != nullptr && req_ppl_force != 0;   // a fixed-text replay: draft as decode does, judge against the base
     p = fold_p0;
     x = (int32_t) ids[(size_t) fold_p0];
     b.seed_tiers();
@@ -25,7 +27,7 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? std::max<int64_t>(b.max_window(), b.max_verify_window()) : (int64_t) b.max_window();
+    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -34,6 +36,7 @@ Flow Request::decode_loop(B& b) {
     finish = "length";
     b.decode_state_begin();
     d0 = Clock::now();
+    if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(FirstTokenTiming::Setup, d0);
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
 
@@ -44,7 +47,7 @@ Flow Request::decode_loop(B& b) {
     Clock::time_point prev_emit{};
     double idle0 = runtime_.gap_idle_ms;
     bool armed = false;
-    aether::core::WindowParts wp0{}, wp1{};
+    basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
         Host::mark(-1);
@@ -55,11 +58,12 @@ Flow Request::decode_loop(B& b) {
         const int e0 = first_window ? T - 1 : 0;   // rows before it are prompt tokens: forced, not emitted
         if (ppl != nullptr) {
             if (p >= ppl->end()) break;
-            T = (int) std::min<int64_t>(req_ppl_t, ppl->end() - p);
+            T = (int) std::min<int64_t>(ppl_forced ? T : req_ppl_t, ppl->end() - p);
         }
         bool from_sfx = false;
         int sfx_match = 0;
         if constexpr (kSpec) b.lookup_window(T, from_sfx, sfx_match);
+        if (ppl_forced) T = (int) std::min<int64_t>(T, ppl->end() - p);   // a lookup window ends at the base's last token too
         const bool timed_round = !first_window;
         const bool first_win = first_window;   // the gap warning's exclusion: the first window of this request (it is cleared below)
         const Clock::time_point round0 = Clock::now();
@@ -90,7 +94,7 @@ Flow Request::decode_loop(B& b) {
         }
         if (e0 > 0)
             for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
-        if (ppl != nullptr)
+        if (ppl != nullptr && !ppl_forced)
             for (int i = 0; i < T; ++i) window[(size_t) i] = ppl->token(p + i);
         int TB = 0;
         const Clock::time_point kv0 = Clock::now();
@@ -102,7 +106,7 @@ Flow Request::decode_loop(B& b) {
             // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
             // head `x` (it joins `consumed` only after this window commits), then the drafts before that row -
             // what plain decode would have counted there
-            aether::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
+            basalt::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
                                           hist_n, b.history_stage());
             b.upload_history(T);
         }
@@ -115,9 +119,9 @@ Flow Request::decode_loop(B& b) {
         const bool have_parts = b.window_parts(wp0);
         bool ran;
         {
-            const aether::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+            const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
             {
-                const aether::core::trace::Scope ts(aether::core::trace::Site::decode_window, &rec.window_ms);
+                const basalt::core::trace::Scope ts(basalt::core::trace::Site::decode_window, &rec.window_ms);
                 ran = b.run_window(T, e0, TB);
             }
             if (have_parts) b.window_parts(wp1);   // while the window is still owned: the parts are this thread's own
@@ -129,6 +133,8 @@ Flow Request::decode_loop(B& b) {
             std::printf("ERR %s\n", b.window_error());
             return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
         }
+        if (ppl_forced)   // the chunk's tokens stand in for the target's picks
+            for (int t = 0; t < T; ++t) outv[(size_t) t] = ppl->token(p + t + 1);
         int a = 0;
         if (e0 > 0) {
             for (int i = 0; i < e0; ++i) outv[(size_t) i] = window[(size_t) i + 1];
@@ -180,7 +186,7 @@ Flow Request::decode_loop(B& b) {
                 first_scan = false;
                 if (miss < 0) break;
                 int32_t gtok = 0;
-                const aether::program::grammar::Redraw verdict = gguard->redraw(
+                const basalt::program::grammar::Redraw verdict = gguard->redraw(
                     *g_bias_ptr,
                     [&](const uint32_t* allow_mask, size_t n_words, int32_t& t) {
                         return b.resample_row(miss, p, allow_mask, n_words, redraw_bias, t, runtime_.err);
@@ -190,11 +196,11 @@ Flow Request::decode_loop(B& b) {
                         return b.copy_logits(miss, lg.data());
                     },
                     gtok);
-                if (verdict == aether::program::grammar::Redraw::failed) {
+                if (verdict == basalt::program::grammar::Redraw::failed) {
                     std::printf("ERR %s\n", runtime_.err.empty() ? "the masked draw failed" : runtime_.err.c_str());
                     return Flow::error;
                 }
-                if (verdict == aether::program::grammar::Redraw::dead) {
+                if (verdict == basalt::program::grammar::Redraw::dead) {
                     grammar_dead = true;
                     emit_a = miss - 1;
                     a = std::max(e0, miss - 1);
@@ -214,7 +220,7 @@ Flow Request::decode_loop(B& b) {
             }
         }
         if (req_logprobs >= 0 && ppl == nullptr && emit_a >= e0) {   // the picks are final: read their rows before the commit
-            constexpr int S = aether::kernels::kLogprobStride;
+            constexpr int S = basalt::kernels::kLogprobStride;
             lp_rows.resize((size_t) (emit_a + 1 - e0) * S);
             lp_fields.assign((size_t) emit_a + 1, std::string());
             if (!b.row_logprobs(e0, emit_a + 1 - e0, outv.data() + e0, req_logprobs, lp_rows.data())) {
@@ -224,13 +230,15 @@ Flow Request::decode_loop(B& b) {
             for (int i = e0; i <= emit_a; ++i)
                 lp_fields[(size_t) i] = logprob_fields(lp_rows.data() + (size_t) (i - e0) * S, outv[(size_t) i], req_logprobs);
         }
-        if (ppl != nullptr) {   // every row scored and committed
+        if (ppl != nullptr && !ppl_forced) {   // every row scored (unless ppl_score=0) and committed
             emit_a = a = T - 1;
             for (int t = 0; t < T; ++t) {
-                std::vector<float> lg((size_t) runtime_.n_vocab);
-                if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
-                    std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
-                    return Flow::error;
+                if (req_ppl_score != 0) {
+                    std::vector<float> lg((size_t) runtime_.n_vocab);
+                    if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
+                        std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
+                        return Flow::error;
+                    }
                 }
                 outv[(size_t) t] = ppl->token(p + t + 1);   // as if every draft were accepted: x, the MTP
             }
@@ -271,40 +279,19 @@ Flow Request::decode_loop(B& b) {
             commit_ok = hold ? true : b.commit(keep, cerr, 1);
             if (!hold) tier.after_commit();
             Host::mark(-1);
-            const aether::core::trace::Scope es(aether::core::trace::Site::emit, &emit_ms_w);
-            static const bool ipc_tw = [] {
-                const char* v = std::getenv("AETHER_IPC_TW");
-                        return v != nullptr && v[0] == '1';
-            }();
-            if (ipc_tw && req_logprobs < 0 && ppl == nullptr && emit_a > e0) {
-                char tw_buf[256];
-                int pos = 0;
-                tw_buf[pos++] = 'T';
-                tw_buf[pos++] = 'W';
-                for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
-                    const int tok = (int) outv[(size_t) i];
-                    const int w = std::snprintf(tw_buf + pos, sizeof(tw_buf) - (size_t) pos - 2, " %d", tok);
-                    if (w > 0) pos += w;
-                    aether::core::progress_beat();
-                    ++produced_n;
-                    b.on_token(outv[(size_t) i]);
-                    eos = std::find(eos_ids.begin(), eos_ids.end(), (int64_t) tok) != eos_ids.end();
-                }
-                tw_buf[pos++] = '\n';
-                std::fwrite(tw_buf, 1, (size_t) pos, stdout);
-            } else {
-                for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
-                    if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
-                    std::printf("T %d\n", (int) outv[(size_t) i]);
-                    aether::core::progress_beat();
-                    ++produced_n;
-                    b.on_token(outv[(size_t) i]);
-                    eos = ppl == nullptr &&
-                          std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[(size_t) i]) != eos_ids.end();
-                }
+            const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
+            for (int i = e0; i <= emit_a && produced_n < max_new && !eos; ++i) {
+                if (req_logprobs >= 0 && ppl == nullptr) std::printf("P%s\n", lp_fields[(size_t) i].c_str());
+                std::printf("T %d\n", (int) outv[(size_t) i]);
+                basalt::core::progress_beat();
+                ++produced_n;
+                b.on_token(outv[(size_t) i]);
+                eos = ppl == nullptr &&
+                      std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[(size_t) i]) != eos_ids.end();
             }
             std::fflush(stdout);
             emitted = Clock::now();
+            if (first_token_timing && produced_n > 0) first_token_timing->first_token(emitted);
             Host::mark(Host::kEmit);
         };
         b.count_round();
@@ -312,7 +299,10 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-            drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, will_draft, after_launch);
+            const bool grammar_window = gguard != nullptr && gguard->on();
+            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a == e0 && runtime_.admit_slot == 0 &&
+                                   runtime_.o.batch == 1 && rr.can_seed_slot(runtime_.admit_max_new);
+            drafted = b.draft_next(T, a, e0, from_sfx && sfx_match == 0, grammar_window, will_draft, seed_slot, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
@@ -329,7 +319,7 @@ Flow Request::decode_loop(B& b) {
         rec.have_parts = have_parts;
         if (have_parts) rec.parts = parts_diff(wp1, wp0);
         rec.excluded = first_win || b.window_cold();
-        if (runtime_.gaps.on_window(rec)) aether::core::trace::mark(aether::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
+        if (runtime_.gaps.on_window(rec)) basalt::core::trace::mark(basalt::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
         runtime_.trace_on_gap(rec);   // --trace-gap-ms: a gap this long dumps the flight recorder
         prev_emit = emitted;
         idle0 = runtime_.gap_idle_ms;
@@ -369,12 +359,6 @@ Flow Request::decode_loop(B& b) {
         p += keep;
         b.stamp_loop_end();
     }
-    if (gguard != nullptr)
-        aether::log::info("aether grammar",
-                          "%lld windows checked, %lld masked resamples, %lld drafts pruned, %lld forced, %.3f ms in grammar code (%.2f us/window)",
-                          (long long) gguard->windows(), (long long) grammar_resamples,
-                          (long long) gguard->drafts_pruned(), (long long) gguard->drafts_proposed(), gguard->ms(),
-                          gguard->windows() > 0 ? gguard->ms() * 1000.0 / (double) gguard->windows() : 0.0);
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -383,4 +367,4 @@ Flow Request::decode_loop(B& b) {
     return Flow::proceed;
 }
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

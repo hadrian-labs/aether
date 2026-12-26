@@ -20,10 +20,11 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-#include "aether/models/qwen4exp/kernels/native_moe.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/core/diag.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
                         const float* __restrict__ shared, float* __restrict__ output,
@@ -104,7 +105,7 @@ __global__ void dm_combine_kernel(const float* __restrict__ parts, const float* 
     __shared__ int s_kind[16];
     const int64_t tk = blockIdx.y;
     if (threadIdx.x == 0 && peer_done != nullptr) {
-        if (plan->counts[2] > 0) while (*peer_done < ring) __nanosleep(100);
+        if (plan->counts[2] > 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) __nanosleep(100);
         if (plan->counts[3] > 0) while (*host_flag < ring) __nanosleep(100);
         __threadfence_system();
     }
@@ -232,7 +233,7 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
             bool rel = false;
             while (waiting(v[j])) {
                 if (rel) break;
-                if ((++spins & 63u) == 0u && *tag_done >= ring) { __threadfence_system(); rel = true; }
+                if ((++spins & 63u) == 0u && doorbell_load_relaxed(const_cast<const uint32_t*>(tag_done)) >= ring) { __threadfence_system(); rel = true; }
                 v[j] = __ldcv(src);
             }
             if (spins > 0) {

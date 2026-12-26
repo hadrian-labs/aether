@@ -3,7 +3,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 namespace {
 
 // One block per row; the same reduction order as the single-token query path.
@@ -29,4 +29,4 @@ void rms_norm_rows(float* x, const float* w, int n, float eps, int rows, void* s
     if (rows > 0) rms_norm_rows_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(x, w, n, eps);
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

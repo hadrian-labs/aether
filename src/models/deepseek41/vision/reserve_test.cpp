@@ -9,8 +9,8 @@
 // the card stops answering the harness's calls and nothing had failed yet (the operation that said no is printed, and
 // the checks after it are skipped rather than run against a dead context); 1 when any check failed, including one that
 // failed before such a stop.
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/models/deepseek41/vision.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/deepseek41/vision.hpp"
 
 #include <cuda_runtime.h>
 
@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 
@@ -132,8 +132,8 @@ struct Picture {
     std::vector<float> rows;
 };
 
-Picture picture(int w, int h, uint32_t seed, const aether::vision::Mmproj& mp) {
-    aether::vision::Image img;
+Picture picture(int w, int h, uint32_t seed, const basalt::vision::Mmproj& mp) {
+    basalt::vision::Image img;
     img.w = w;
     img.h = h;
     img.rgb.resize((size_t) w * h * 3);
@@ -170,8 +170,8 @@ struct Fill {
             size_t free_b = 0, total_b = 0;
             note("cudaMemGetInfo", cudaMemGetInfo(&free_b, &total_b));
             if (held.empty() && free_before == 0) free_before = free_b;
-            if (aether::core::current_device_integrated())
-                free_b = std::min(total_b, std::max<size_t>(free_b, (size_t) aether::platform::available_memory()));
+            if (basalt::core::current_device_integrated())
+                free_b = std::min(total_b, std::max<size_t>(free_b, (size_t) basalt::platform::available_memory()));
             free_after = free_b;
             if (free_b <= left) break;
             const size_t want = std::min(chunk, free_b - left);
@@ -257,8 +257,8 @@ int main() {
     const char* path = "ds41_vision_reserve_test.gguf";
     write_projector(path);
     std::string err;
-    aether::vision::Mmproj mp;
-    if (!mp.open(aether::core::FileRange(path), err, "deepseek41v")) { std::printf("%s\n", err.c_str()); std::remove(path); return 1; }
+    basalt::vision::Mmproj mp;
+    if (!mp.open(basalt::core::FileRange(path), err, "deepseek41v")) { std::printf("%s\n", err.c_str()); std::remove(path); return 1; }
     const Picture small = picture(100, 80, 1, mp), large = picture(1800, 1350, 2, mp);
     std::printf("small %d patches, %d rows; large %d patches, %d rows\n", small.plan.n_patches(), small.plan.n_tokens(),
                 large.plan.n_patches(), large.plan.n_tokens());

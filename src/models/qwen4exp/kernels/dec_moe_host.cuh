@@ -1,13 +1,15 @@
 // src/models/qwen4exp/kernels/dec_moe_host.cuh - the decode MoE tail's launchers, on dec_moe.cuh and dec_moe_kernels.cuh (one TU: dec_moe.cu).
 #pragma once
 
-namespace aether::kernels {
+#include <atomic>
+
+namespace basalt::kernels {
 
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
 
 void dec_moe_route(const DmRouteArgs& a, void* stream) {
     if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0) {
-        aether::log::error("aether", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
+        basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
         std::exit(1);
     }
     const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
@@ -36,7 +38,8 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
         default: break;
     }
     const bool t1 = L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14;   // gate/up without gu2 row pairs: dm_glue_gu1_kernel
-    const bool width = L.n_ff == 640 || (L.n_ff == 512 && L.n_embd == 2048 && L.gu_type == 40 && L.d_type == 40 && L.up_type == L.gu_type);
+    const bool width = native_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff, L.up_type) &&
+                       (L.n_ff == 640 || (L.n_ff == 512 && L.n_embd == 2048 && L.gu_type == 40 && L.d_type == 40 && L.up_type == L.gu_type));
     return (tg || t1) && td && (t1 || gu2_usable(L)) && width && native_grouped_gu2() >= 2 && !iq_old_kernels() && !native_grouped_v1() &&
            native_expert_phase() == 0;
 }
@@ -45,7 +48,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     const DmGlueArgs& a = a_in;
     if (a.n_tok * a.k > kDmCap || cap < 1 || cap > kDmCap || a.n_tok > kDmGlueTokens || a.n_expert > kDmGlueExperts ||
         (a.ring_on && a.ring.pub_ctr != nullptr && 2 * a.n_expert > kDmGlueExperts)) {
-        aether::log::error("aether", "dec_moe_glue: %d entries, cap %d, %d tokens, %d experts", a.n_tok * a.k, cap, a.n_tok,
+        basalt::log::error("basalt", "dec_moe_glue: %d entries, cap %d, %d tokens, %d experts", a.n_tok * a.k, cap, a.n_tok,
                      a.n_expert);
         std::exit(1);
     }
@@ -66,7 +69,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
 #define GLUE_MIX(TG, TU) case TG * 100 + TU: go(dm_glue_gu_kernel<TG, TU>, dm_glue_blocks<TG, TU>()); break;
             GU_MIX(GLUE_MIX)
 #undef GLUE_MIX
-            default: aether::log::error("aether", "dec_moe_glue: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
+            default: basalt::log::error("basalt", "dec_moe_glue: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
     } else
     switch (L.gu_type) {
@@ -81,7 +84,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
         case 22: go(dm_glue_gu_kernel<22>, dm_glue_blocks<22>()); break;
         case 23: go(dm_glue_gu_kernel<23>, dm_glue_blocks<23>()); break;
         case 42: go(dm_glue_gu_kernel<42>, dm_glue_blocks<42>()); break;
-        default: aether::log::error("aether", "dec_moe_glue: gate/up %d", L.gu_type); std::exit(1);
+        default: basalt::log::error("basalt", "dec_moe_glue: gate/up %d", L.gu_type); std::exit(1);
     }
     check("dec_moe_glue/gu");
     const DmPlan* P = a.plan;
@@ -95,7 +98,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
 #define DM_DOWN(T) case T: launch_down<T>(gd, s, P->ptr, P->start, P->counts, P->dst, hq, L, out, true); break;
         DM_D_FMTS(DM_DOWN)
 #undef DM_DOWN
-        default: aether::log::error("aether", "dec_moe_glue: down %d", L.d_type); std::exit(1);
+        default: basalt::log::error("basalt", "dec_moe_glue: down %d", L.d_type); std::exit(1);
     }
     check("dec_moe_glue/down");
 }
@@ -114,13 +117,12 @@ __global__ void dm_mix_publish_kernel(const uint4* __restrict__ xq, int n16, con
     for (int i = threadIdx.x; i < x16; i += blockDim.x) x_m[i] = x[i];
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
-        *(volatile uint32_t*) seq_m = word;
+        doorbell_store_release(seq_m, word);
     }
 }
 
 __global__ void dm_mix_wait_kernel(const volatile uint32_t* done_m, uint32_t ring) {
-    while (*done_m < ring) spin_pause();
+    while (doorbell_load_relaxed(const_cast<const uint32_t*>(done_m)) < ring) spin_pause();
     __threadfence_system();
 }
 
@@ -136,7 +138,7 @@ void dec_moe_mix_publish(const void* xq, const float* x, int n_tok, int n_embd, 
 
 __global__ void dm_mix_combine_kernel(const volatile uint32_t* done_m, uint32_t ring, const float* part_m, float* out, int count) {
     if (threadIdx.x == 0)
-        while (*done_m < ring) spin_pause();
+        while (doorbell_load_relaxed(const_cast<const uint32_t*>(done_m)) < ring) spin_pause();
     __syncthreads();
     __threadfence_system();
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) out[i] += __ldcv(part_m + i);
@@ -230,8 +232,9 @@ size_t dec_moe_peer_scratch_bytes(int n_embd, int n_ff) {
 }
 
 std::string dec_moe_peer_diag(const uint32_t* d) {
-    if (d == nullptr || d[0] == 0u) return "";
-    const uint32_t r = d[0];
+    if (!d) return "";
+    const uint32_t r = std::atomic_ref<const uint32_t>(d[0]).load(std::memory_order_acquire);
+    if (!r) return "";
     const char* why = r == 1u ? "a wait past the limit" : r == 2u ? "a group of more entries than tokens"
                     : r == 3u ? "released by the host" : "unknown";
     const char* where = d[5] == 1u ? "waiting for a group's gate/up items" : d[5] == 2u ? "at a grid barrier" : "planning";
@@ -276,8 +279,7 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
     // the peer's persistent kernel takes experts up to 640 wide in 32-value steps (s_hq holds 20 blocks an entry;
     // dm_down_item runs widths other than 640 a warp a row); CUDA0's own share
     // runs the grouped kernels, which take the widths native_expert_supported names
-    const bool width = peer ? n_ff == 640 || (n_ff < 640 && n_ff % 32 == 0 && native_expert_supported(gu_type, d_type, n_embd, n_ff))
-                            : native_expert_supported(gu_type, d_type, n_embd, n_ff);
+    const bool width = native_expert_supported(gu_type, d_type, n_embd, n_ff) && (!peer || (n_ff <= 640 && n_ff % 32 == 0));
     return pair && gu && d && width && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
@@ -307,9 +309,9 @@ bool dec_moe_peer_tile_ok() {
 
 size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd * 2; }
 
-int dec_moe_peer_blocks(bool q2, bool tile) {
+int dec_moe_peer_blocks(bool q2, bool tile, bool mix) {
     int dev = 0, sms = 0, coop = 0, per = 0;
-    const void* fn = dm_peer_fn(q2, false, tile);
+    const void* fn = dm_peer_fn(q2, mix, tile);   // the mixer split's kernel takes fewer blocks a multiprocessor
     if (tile && !dm_peer_tile_prepare(fn)) {
         cudaGetLastError();
         return 0;
@@ -329,14 +331,18 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2,
     args.gu2 = 1;
     void* params[] = {&args};
     const void* fn = dm_peer_fn(q2, a.mixl != nullptr, tile);
+    if (a.mixl != nullptr) {   // the mixer split's kernel holds fewer blocks a multiprocessor than the rings' one
+        const int cap = dec_moe_peer_blocks(q2, tile, true);
+        if (cap > 0) blocks = std::min(blocks, cap);
+    }
     if (tile && !dm_peer_tile_prepare(fn)) {
-        aether::log::error("aether", "dec_moe_peer_launch: %s", cudaGetErrorString(cudaGetLastError()));
+        basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(cudaGetLastError()));
         return false;
     }
     const cudaError_t e = cudaLaunchCooperativeKernel(fn, dim3((unsigned) blocks), dim3(kDmThreads), params,
                                                       tile ? (size_t) dm_peer_tile_smem() : 0, (cudaStream_t) stream);
     if (e != cudaSuccess) {
-        aether::log::error("aether", "dec_moe_peer_launch: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(e));
         return false;
     }
     return true;
@@ -356,7 +362,7 @@ bool dec_moe_table_put(const DmTablePut& a, void* stream) {
     const cudaError_t e = cudaLaunchKernel((const void*) dm_table_put_kernel, dim3(1), dim3(128), params, 0,
                                            (cudaStream_t) stream);
     if (e != cudaSuccess) {
-        aether::log::error("aether", "dec_moe_table_put: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "dec_moe_table_put: %s", cudaGetErrorString(e));
         return false;
     }
     return true;
@@ -373,7 +379,7 @@ bool dec_moe_table_load(void* stream) {
     const cudaError_t f = e != cudaSuccess ? e : cudaLaunchKernel((const void*) dm_zero_words_kernel, dim3(1), dim3(256),
                                                                     pz, 0, (cudaStream_t) stream);
     if (f != cudaSuccess) {
-        aether::log::error("aether", "dec_moe_table_load: %s", cudaGetErrorString(f));
+        basalt::log::error("basalt", "dec_moe_table_load: %s", cudaGetErrorString(f));
         return false;
     }
     return true;
@@ -386,7 +392,7 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
     const cudaError_t e = cudaLaunchKernel((const void*) dm_zero_words_kernel, dim3(1), dim3(256), params, 0,
                                            (cudaStream_t) stream);
     if (e != cudaSuccess) {
-        aether::log::error("aether", "dec_moe_zero_words: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "dec_moe_zero_words: %s", cudaGetErrorString(e));
         return false;
     }
     return true;
@@ -399,7 +405,7 @@ size_t dec_moe_vram_scratch_bytes(int n_ff) {
 void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* xq, void* scratch, float* out,
                   unsigned int* sync, void* stream, int kind, int cap) {
     if (L.up_type != L.gu_type) {   // the A/B kernels below take one gate/up type
-        aether::log::error("aether", "dec_moe_vram: gate %d / up %d", L.gu_type, L.up_type);
+        basalt::log::error("basalt", "dec_moe_vram: gate %d / up %d", L.gu_type, L.up_type);
         std::exit(1);
     }
     float* gate = (float*) scratch;
@@ -416,7 +422,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
             case TG * 10 + 2: dm_gu_kernel<TG, 2><<<ggu, 256, 0, s>>>(plan, X, L, gate, up); break;
             DM_GU_FMTS(DM_G)
 #undef DM_G
-            default: aether::log::error("aether", "dec_moe_vram: gate/up %d rows %d", L.gu_type, NR); std::exit(1);
+            default: basalt::log::error("basalt", "dec_moe_vram: gate/up %d rows %d", L.gu_type, NR); std::exit(1);
         }
         block_q8_1* hq = (block_q8_1*) (up + (size_t) kDmCap * L.n_ff);
         const long long nh = (long long) cap * L.n_ff;
@@ -428,7 +434,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
 #define DM_DOWN(T) case T: launch_down<T>(gd, s, plan->ptr, plan->start, plan->counts, plan->dst, hq, L, out); break;
             DM_D_FMTS(DM_DOWN)
 #undef DM_DOWN
-            default: aether::log::error("aether", "dec_moe_vram: down %d", L.d_type); std::exit(1);
+            default: basalt::log::error("basalt", "dec_moe_vram: down %d", L.d_type); std::exit(1);
         }
         check("dec_moe_vram");
         return;
@@ -436,28 +442,28 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
     if (kind == 1) {
         if (cap != kDmCap && cap > kDmTmaCap) {
-            aether::log::error("aether", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);
+            basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);
             std::exit(1);
         }
         if (L.gu_row * kTmaGuRows > (size_t) kTmaStage || L.d_row * kTmaDownRows > (size_t) kTmaStage ||
             (L.gu_row * kTmaGuRows) % 16 != 0 || (L.d_row * kTmaDownRows) % 16 != 0 || L.down_off % 16 != 0 ||
             L.n_embd % kTmaDownRows != 0) {
-            aether::log::error("aether", "dec_moe_vram: the TMA kernel does not take formats %d / %d", L.gu_type, L.d_type);
+            basalt::log::error("basalt", "dec_moe_vram: the TMA kernel does not take formats %d / %d", L.gu_type, L.d_type);
             std::exit(1);
         }
         blocks = dm_vram_pair_launch(L, true, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
         if (blocks <= 0) {
-            aether::log::error("aether", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
+            basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
             std::exit(1);
         }
         check("dec_moe_vram");
         return;
     }
 #endif  // the TMA path
-    if (kind == 1) { aether::log::error("aether", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
+    if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
     blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
     if (blocks <= 0) {
-        aether::log::error("aether", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
+        basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
         std::exit(1);
     }
     check("dec_moe_vram");
@@ -478,4 +484,4 @@ void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long lon
     check("dec_moe_peer_math_test");
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

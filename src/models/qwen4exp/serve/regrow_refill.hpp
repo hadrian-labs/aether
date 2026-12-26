@@ -8,10 +8,12 @@
 #include <utility>
 #include <vector>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
-/// What `choose` answers for an evicted slot it gives no expert: drop the entry (nothing may refill the slot).
+/// What `choose` answers for an evicted slot it gives no expert: drop the entry (nothing may refill the slot), or keep it
+/// on the eviction list for a later regrow.
 inline constexpr int64_t kRefillDrop = -1;
+inline constexpr int64_t kRefillKeep = -2;
 
 /// One queued refill: the expert (layer * n_expert + expert) and the slot it goes back into.
 struct RegrowFill {
@@ -20,7 +22,7 @@ struct RegrowFill {
 };
 
 /// True when an entry of the eviction list lies below the live count: a slot a regrow mapped again and has yet to refill
-/// (the last refill failed).  The regrow runs for it even with the cache at full size.
+/// (the last refill failed, or the slot keeps its own expert).  The regrow runs for it even with the cache at full size.
 inline bool regrow_refill_due(const std::vector<std::pair<int32_t, int32_t>>& evicted, int64_t live) {
     for (const auto& [expert, slot] : evicted)
         if (slot < live) return true;
@@ -28,10 +30,10 @@ inline bool regrow_refill_due(const std::vector<std::pair<int32_t, int32_t>>& ev
 }
 
 /// Refill the slots of `evicted` below `live`.  `choose(expert, slot, queued)` names the expert for a slot (the slot's
-/// own or a substitute, never one `queued` already marks), or kRefillDrop; `queue(pick, slot, err)` queues its copy;
-/// `sync(err)` waits for every copy.  Only after the sync are the picks written to `host_res` and `evicted` cut to the
-/// entries past `live`; `fills` lists the refills.  On a failure `host_res` and `evicted` are unchanged: no table names
-/// a slot whose copy did not land, and every entry stays for the next regrow.
+/// own or a substitute, never one `queued` already marks), or kRefillDrop / kRefillKeep; `queue(pick, slot, err)` queues
+/// its copy; `sync(err)` waits for every copy.  Only after the sync are the picks written to `host_res` and `evicted`
+/// cut to the entries kept; `fills` lists the refills.  On a failure `host_res` and `evicted` are unchanged: no table
+/// names a slot whose copy did not land, and every entry stays for the next regrow.
 template <class Choose, class Queue, class Sync>
 bool regrow_refill(std::vector<std::pair<int32_t, int32_t>>& evicted, std::vector<int32_t>& host_res, int64_t live,
                    Choose&& choose, Queue&& queue, Sync&& sync, std::vector<RegrowFill>& fills, std::string& e) {
@@ -42,6 +44,7 @@ bool regrow_refill(std::vector<std::pair<int32_t, int32_t>>& evicted, std::vecto
     for (const auto& [i, slot] : evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
         const int64_t pick = choose(i, slot, (const std::vector<char>&) queued);
+        if (pick == kRefillKeep) { keep_out.emplace_back(i, slot); continue; }
         if (pick < 0 || (size_t) pick >= host_res.size()) continue;
         if (!queue(pick, slot, ferr)) {
             e = "elastic KV: refilling the cache failed: " + ferr;
@@ -61,4 +64,4 @@ bool regrow_refill(std::vector<std::pair<int32_t, int32_t>>& evicted, std::vecto
     return true;
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

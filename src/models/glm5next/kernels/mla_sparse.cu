@@ -1,6 +1,6 @@
 // src/models/glm5next/kernels/mla_sparse.cu - see mla_sparse.hpp: nope sparse-MQA attention.
 //
-// The chunked scoring, softmax and weighted sum come from the shared aether/kernels/mqa_chunk.cuh stage (the same one
+// The chunked scoring, softmax and weighted sum come from the shared basalt/kernels/mqa_chunk.cuh stage (the same one
 // DeepSeek-V4.1 and Hy3 use) - latent width 512, one block per (chunk of 64 cells, group of 16 heads, token), with the
 // Rope template set to 0 so the nope model skips every rotary term and the row type is fp32. The window half of that
 // stage is unused here: GLM has no sliding-window ring, all attended cells come from one latent cache gathered by ids.
@@ -8,16 +8,16 @@
 // no attention sink and no inverse RoPE, matching the chunk stage's partials so the double-precision reference agrees.
 #include "models/glm5next/kernels/mla_sparse.hpp"
 
-#include "aether/kernels/mqa_chunk.cuh"
+#include "basalt/kernels/mqa_chunk.cuh"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
-namespace mqa = aether::kernels::mqa;
+namespace mqa = basalt::kernels::mqa;
 
 // mqa::chunk takes 8 or 16 heads a block with the same bits per head: 16, as deepseek41 and hy4flash run it, reads a
 // chunk's rows once for twice the heads; 8 for a head count 16 does not divide.
@@ -131,4 +131,4 @@ void mla_sparse(const float* q_abs, const float* latent, const int32_t* ids, con
     mla_merge_kernel<<<dim3(n_head, n_tokens), mqa::kLatent / 2, 0, stream>>>(o_part, ml, n_chunks, n_head, out);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

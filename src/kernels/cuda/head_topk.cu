@@ -1,22 +1,23 @@
-// src/kernels/cuda/head_topk.cu - see include/aether/kernels/head_topk.hpp.
+// src/kernels/cuda/head_topk.cu - see include/basalt/kernels/head_topk.hpp.
 //
 // Adapted from NInfer (Neroued and contributors), Apache-2.0: src/ops/linear/topk/fp8/kernel/mma.cuh
 // (fp8_mma_linear_topk_kernel and its schedules), src/ops/linear/topk/merge.cu, src/ops/linear/topk/workspace.h and the
 // score/id order keys of src/ops/common/cuda/reduce.cuh. The head here is the pack's int8 rows with FP32 row scales in
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
-#include "aether/kernels/head_topk.hpp"
-#include "aether/kernels/i8p.cuh"
-#include "aether/kernels/pdl.hpp"
+#include "basalt/kernels/head_topk.hpp"
+#include "basalt/kernels/i8p.cuh"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <climits>
 #include <cstdint>
 
-namespace aether::kernels::head_topk {
+namespace basalt::kernels::head_topk {
 namespace {
 
 constexpr int kRowsPerProducer = 64;
@@ -593,10 +594,13 @@ template <int TileColumns, int kBlockK>
 void launch_mma(const uint16_t* x, Map map, int columns, const uint8_t* codes, const float* scales, const int32_t* ids,
                 int rows, uint64_t* partial, int producers, cudaStream_t s) {
     constexpr int smem = (int) sizeof(Storage<TileColumns, kBlockK>);
-    static bool attr = false;
-    if (!attr) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int d = (dev >= 0 && dev < 64) ? dev : 0;
+    static std::atomic<bool> attr[64]{};
+    if (!attr[d].load(std::memory_order_relaxed)) {
         cudaFuncSetAttribute(topk_mma_kernel<TileColumns, kBlockK>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        attr = true;
+        attr[d].store(true, std::memory_order_relaxed);
     }
     const dim3 grid((unsigned) producers, (unsigned) ((columns + TileColumns - 1) / TileColumns));
     topk_mma_kernel<TileColumns, kBlockK><<<grid, Schedule<TileColumns, kBlockK>::kThreads, smem, s>>>(
@@ -649,4 +653,4 @@ void run(const uint16_t* x, int columns, int block, int per, const uint8_t* plan
     }
 }
 
-}  // namespace aether::kernels::head_topk
+}  // namespace basalt::kernels::head_topk

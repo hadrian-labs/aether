@@ -1,14 +1,15 @@
-#include "aether/core/prompt_stage.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/prompt_stage.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../serve/admission.hpp"   // kSplitMinChunk
 #include "context.hpp"
 
-#include "aether/artifact/dequant.hpp"
-#include "aether/core/model_file.hpp"
-#include "aether/kernels/bf16_bits.hpp"
-#include "aether/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/artifact/dequant.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
 int split_plan(Context& context) {
     auto& o = *context.o;
@@ -25,6 +26,7 @@ int split_plan(Context& context) {
     // card of gpu, each earlier card the block before it.  Probed before the RAM copy, so the probes' buffers come and go
     // while the RAM is still free.
     std::vector<std::unique_ptr<PromptStage>> pstages;
+    std::string off_arch;   // an older tier card's reason, held while `off` points into it
     if (split_want) {
         const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
                         : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
@@ -33,17 +35,30 @@ int split_plan(Context& context) {
             auto st = std::make_unique<PromptStage>();
             st->dev = o.peer_devices[j];
             st->tier_at = j;
-            const aether::core::OnDevice on(st->dev);
+            // the prompt path's kernels are compiled for this build's own architecture only (kv_stream.cu and the
+            // rest of the prefill stack are not in the peer sources of cmake/core_libs.cmake): -DPEER_ADA=ON and
+            // -DPEER_AMPERE=ON widen the expert kernels, not these. An older tier card takes the experts and no
+            // prompt layers, or its first chunk dies on "no kernel image is available for execution on the device".
+            int ccx = 0, ccy = 0;
+            if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, st->dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, st->dev) == cudaSuccess &&
+                !basalt::core::cuda_cc_is_ours(ccx, ccy)) {
+                off_arch = "CUDA" + std::to_string(st->dev) + " is sm_" + std::to_string(ccx) + std::to_string(ccy) +
+                           ", and the prompt path runs on " + basalt::core::cuda_cc_name() + " only";
+                off = off_arch.c_str();
+                break;
+            }
+            const basalt::core::OnDevice on(st->dev);
             st->link_gbps = link_gbps(o.reproducible);
-            if (!aether::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
-                aether::log::warn("aether generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
+            if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
+                basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
                 err.clear();
                 off = "the control vector's tables on a tier card";
             }
             if (off == nullptr) pstages.push_back(std::move(st));
         }
         if (off != nullptr) {
-            aether::core::log_prompt_split_off("aether generate", off);
+            basalt::core::log_prompt_split_off("basalt generate", off);
             split_want = false;
             pstages.clear();
         }
@@ -54,22 +69,22 @@ int split_plan(Context& context) {
     if (o.serve && !pstages.empty()) {
         std::vector<uint64_t> pool_l, nat_l;
         uint64_t pool_sh = 0, nat_sh = 0;
-        bool ok = aether::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
-                  aether::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
+        bool ok = basalt::core::WeightTable::pool_bytes_by_layer(pack_files, g.n_layers, pool_l, pool_sh, err, &skip_base) &&
+                  basalt::core::NativeDense::plan_bytes_by_layer(o.native_shards, true, g.n_layers, nat_l, nat_sh, err);
         std::vector<uint64_t> i8_l;
         uint64_t i8_sh = 0;   // (CUDA0's alone)
         context.dense_i8->bytes_by_layer(g.n_layers, i8_l, i8_sh);
         uint64_t widest = pool_sh + nat_sh;
         for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l];
         const int64_t chunk = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
-        const int64_t rows = aether::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
+        const int64_t rows = basalt::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
-            ok = aether::core::host_plan((size_t) widest) && aether::core::host_plan(256u << 20);
-            for (int b = 0; ok && b < 2; ++b) ok = aether::core::host_plan((size_t) rows * (size_t) (g.hc * g.n_embd) * sizeof(float));
-            for (int b = 0; ok && b < 2 * aether::core::StagedCopy::kBufs; ++b) ok = aether::core::host_plan(8u << 20);
+            ok = basalt::core::host_plan((size_t) widest) && basalt::core::host_plan(256u << 20);
+            for (int b = 0; ok && b < 2; ++b) ok = basalt::core::host_plan((size_t) rows * (size_t) (g.hc * g.n_embd) * sizeof(float));
+            for (int b = 0; ok && b < 2 * basalt::core::StagedCopy::kBufs; ++b) ok = basalt::core::host_plan(8u << 20);
         }
         if (!ok) {
-            aether::core::log_prompt_split_off("aether generate", "RAM for its buffers");
+            basalt::core::log_prompt_split_off("basalt generate", "RAM for its buffers");
             err.clear();
             split_want = false;
             pstages.clear();
@@ -87,9 +102,9 @@ namespace {
 bool hc8_widen_into(PromptStage& st, const uint8_t* w_at, const std::set<std::string>& hc8_names, std::string& e) {
     constexpr uint32_t kGroup = 32;   // values per fp16 scale (hc_fused.cu G8)
     for (const std::string& n : hc8_names) {
-        const aether::core::WeightRef* r = st.wt.find(n);
+        const basalt::core::WeightRef* r = st.wt.find(n);
         if (r == nullptr || r->data == nullptr) continue;   // not one of its layers
-        const aether::core::Hc8Copy* c = aether::core::hc8_find(n, (int) r->ne1, (int) r->ne0);
+        const basalt::core::Hc8Copy* c = basalt::core::hc8_find(n, (int) r->ne1, (int) r->ne0);
         const uint8_t* at = (const uint8_t*) r->data;
         if (c == nullptr || at < w_at || at + (size_t) c->rows * c->cols * 2 > w_at + st.image_bytes) {
             e = "prompt split: no 8-bit copy of " + n + " in the stage's image";
@@ -100,8 +115,8 @@ bool hc8_widen_into(PromptStage& st, const uint8_t* w_at, const std::set<std::st
         const uint16_t* s = c->s();
         for (uint32_t row = 0; row < c->rows; ++row)
             for (uint32_t k = 0; k < c->cols; ++k) {
-                const float sc = aether::fp16_to_fp32(s[(size_t) row * c->srow + k / kGroup]);
-                out[(size_t) row * c->cols + k] = aether::kernels::bf16_from_f32((float) q[(size_t) row * c->cols + k] * sc);
+                const float sc = basalt::fp16_to_fp32(s[(size_t) row * c->srow + k / kGroup]);
+                out[(size_t) row * c->cols + k] = basalt::kernels::bf16_from_f32((float) q[(size_t) row * c->cols + k] * sc);
             }
     }
     return true;
@@ -128,7 +143,7 @@ int prompt_split(Context& context) {
 
     // the split reads the experts its cards lack from the RAM copy: without one it is off
     if (split_want && !src.complement_ready()) {
-        aether::core::log_prompt_split_off("aether generate", "no RAM copy of the experts");
+        basalt::core::log_prompt_split_off("basalt generate", "no RAM copy of the experts");
         split_want = false;
         pstages.clear();
     }
@@ -184,8 +199,8 @@ int prompt_split(Context& context) {
         // the draft layer's rows before the kept chunk come back in the hand-off buffers: the last two chunks handed on
         // in place, earlier ones past `chunk` rows in either buffer (see read_split)
         const int64_t hand_rows = split_hand_rows > 0 ? split_hand_rows
-            : aether::prefill::split_hand_rows(schunk, finite_draft_rows);
-        const int64_t kept_rows = aether::prefill::split_draft_room(chunks, schunk, hand_rows);
+            : basalt::prefill::split_hand_rows(schunk, finite_draft_rows);
+        const int64_t kept_rows = basalt::prefill::split_draft_room(chunks, schunk, hand_rows);
         if (draft_rows > kept_rows) {
             if (draft_window >= INT64_MAX / 4)
                 std::snprintf(why, sizeof why, "the draft layer attends to every cell");
@@ -212,13 +227,13 @@ int prompt_split(Context& context) {
     // the layers each stage reads, fixed for the run: the shared driver's cut of the cards' Stages shares over the layers
     // past the second (PeerPlacement::stage_first); card i of gpu is pstages[n - 1 - i]
     int split_stages = 0;   // the stages a read uses, the main card's included (0: no split)
-    aether::model::StageTuner split_tuner;   // the first stage's cut, moved by what its reads show (only with the default shares and one stage)
+    basalt::model::StageTuner split_tuner;   // the first stage's cut, moved by what its reads show (only with the default shares and one stage)
     std::vector<int> split_cuts;   // stage k (1 .. split_stages - 1) reads [split_cuts[k - 1], split_cuts[k] or the last layer)
     if (split_want && peer.valid() && !pstages.empty() && peers.peer_placement().stage_first.size() == pstages.size() + 1) {
         bool ok = true;
         const int64_t longest = std::min<int64_t>(o.max_context, kSplitRefCells) - 1;
         if (split_part(0, longest, longest).chunk <= 0) {
-            aether::core::log_prompt_split_off("aether generate", "a " + std::to_string((long long) o.max_context) +
+            basalt::core::log_prompt_split_off("basalt generate", "a " + std::to_string((long long) o.max_context) +
                                                                       "-token context is too short for it");
         } else {
             std::vector<int> first = peers.peer_placement().stage_first;
@@ -227,8 +242,8 @@ int prompt_split(Context& context) {
                 std::vector<double> links(n, 0.0);
                 links[0] = main_link_gbps;
                 for (size_t i = 1; i < n; ++i) links[i] = pstages[n - 1 - i]->link_gbps;
-                first = aether::model::link_stage_cuts(
-                    first, aether::model::shares_for(o.gpus, aether::model::ShareUse::Stages).of,
+                first = basalt::model::link_stage_cuts(
+                    first, basalt::model::shares_for(o.gpus, basalt::model::ShareUse::Stages).of,
                     links, (int) g.n_layers, 2);
                 peers.peer_set_stages(first);
             }
@@ -251,11 +266,11 @@ int prompt_split(Context& context) {
             }
             pstages = std::move(kept);
             if (pstages.empty()) {
-                aether::core::log_prompt_split_off("aether generate", "peer link is too narrow for prompt layers");
+                basalt::core::log_prompt_split_off("basalt generate", "peer link is too narrow for prompt layers");
                 ok = false;
             } else {
-                split_tuner = aether::model::StageTuner((int) g.n_layers, split_cuts[0],
-                                                        aether::model::stage_tuning_on(!o.gpus.given.empty(),
+                split_tuner = basalt::model::StageTuner((int) g.n_layers, split_cuts[0],
+                                                        basalt::model::stage_tuning_on(!o.gpus.given.empty(),
                                                                                        (int) pstages.size(), o.reproducible));
             }
             uint64_t images = 0;
@@ -265,34 +280,34 @@ int prompt_split(Context& context) {
                 uint64_t native = 0;
                 st.skip = skip_base;
                 add_foreign(st.lo, st.hi, st.skip);
-                aether::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
-                ok = aether::core::WeightTable::pool_bytes(pack_files, st.pool, err, &st.skip) &&
-                     aether::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, native, err);
-                aether::core::NativeDense::set_layer_range(-1, -1);
+                basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
+                ok = basalt::core::WeightTable::pool_bytes(pack_files, st.pool, err, &st.skip) &&
+                     basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, native, err);
+                basalt::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
                 st.i8_bytes = context.dense_i8->bytes(st.lo, st.hi, false);
-                st.image_bytes = st.arena_bytes + st.i8_bytes + aether::core::NativeDense::slab_bytes(native) +
-                                 (aether::core::hc_fp8_loaded() ? aether::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0);
+                st.image_bytes = st.arena_bytes + st.i8_bytes + basalt::core::NativeDense::slab_bytes(native) +
+                                 (basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0);
                 images += st.image_bytes;
             }
             if (!ok) {
-                if (!pstages.empty()) aether::core::log_prompt_split_off("aether generate", "its weights' sizes");
+                if (!pstages.empty()) basalt::core::log_prompt_split_off("basalt generate", "its weights' sizes");
                 err.clear();
             } else {
                 // its pinned RAM (the weights' images, the two hand-off buffers of each card that hands chunks on, the
                 // staging rings) takes the RAM held for it before the RAM copy and leaves the reserve free: without the
                 // room the split is off
-                const int64_t hand_rows = aether::prefill::split_hand_rows(read_cap(), finite_draft_rows);
+                const int64_t hand_rows = basalt::prefill::split_hand_rows(read_cap(), finite_draft_rows);
                 const uint64_t need = images + (uint64_t) pstages.size() * (256ull << 20) +
                                       2ull * (uint64_t) pstages.size() * (uint64_t) hand_rows * (uint64_t) (g.hc * g.n_embd) *
                                           sizeof(float);
-                const uint64_t keep = aether::platform::ram_reserve();
-                const uint64_t avail = aether::platform::pinnable_memory() + aether::core::host_plan_bytes();
+                const uint64_t keep = basalt::platform::ram_reserve();
+                const uint64_t avail = basalt::platform::pinnable_memory() + basalt::core::host_plan_bytes();
                 if (avail < need + keep) {
                     char why[160];
                     std::snprintf(why, sizeof why, "RAM: %.1f GiB pinnable, it takes %.1f GiB beside %.1f GiB kept",
                                   (double) avail / 1073741824.0, (double) need / 1073741824.0, (double) keep / 1073741824.0);
-                    aether::core::log_prompt_split_off("aether generate", why);
+                    basalt::core::log_prompt_split_off("basalt generate", why);
                 } else {
                     split_stages = (int) pstages.size() + 1;
                 }
@@ -303,17 +318,17 @@ int prompt_split(Context& context) {
     // each stage's weights: the page-locked image a split read takes to the card's last slots, laid out for those slots,
     // and filled in the start's pass from the bytes it places on CUDA0 (a range CUDA0 does not hold is read from the file).
     // The images join the pass once every stage has its own.
-    std::vector<aether::core::LoadPlan> images(pstages.size());
+    std::vector<basalt::core::LoadPlan> images(pstages.size());
     std::vector<std::function<bool(std::string&)>> stage_after;
     for (size_t j = 0; j < pstages.size() && split_stages > 0; ++j) {
         PromptStage& st = *pstages[j];
-        const aether::core::OnDevice on(st.dev);
-        const aether::core::ExpertCache& pc = st.tier->cache();
+        const basalt::core::OnDevice on(st.dev);
+        const basalt::core::ExpertCache& pc = st.tier->cache();
         uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
         uint8_t* w_at = (uint8_t*) ((uintptr_t) (base + pc.bytes() - st.image_bytes) & ~(uintptr_t) 255);
         const int64_t k = serve_loans::cache_slots_for(pc, (uint64_t) (base + pc.bytes() - w_at));
         bool ok = k > 0 && k < pc.slots() / 2 &&
-                  aether::core::host_alloc((void**) &st.image, st.image_bytes, cudaHostAllocPortable) == cudaSuccess &&
+                  basalt::core::host_alloc((void**) &st.image, st.image_bytes, cudaHostAllocPortable) == cudaSuccess &&
                   st.wt.load(pack_files, w_at, st.pool, err, &st.skip, true, &images[j]);
         // its int8 projections after the arena (the prompt reads them; no decode, so no native int8-row form); a pack
         // without dense_i8 holds its projections as GGUF blocks, which the native slab below places
@@ -322,14 +337,14 @@ int prompt_split(Context& context) {
                                          nullptr, images[j], err);
         if (ok) {
             const uint64_t at = st.arena_bytes + st.i8_bytes;
-            aether::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
+            basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
             // its layers' FP8 hyper-connection matrices last, at the first 256-byte boundary after the native slab
-            const uint64_t fp8 = aether::core::hc_fp8_loaded() ? aether::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;
+            const uint64_t fp8 = basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;
             ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8, &images[j]);
-            aether::core::NativeDense::set_layer_range(-1, -1);
+            basalt::core::NativeDense::set_layer_range(-1, -1);
             if (ok && fp8 > 0) {
                 uint8_t* const fp8_at = (uint8_t*) (((uintptr_t) (w_at + st.image_bytes - fp8) + 255) & ~(uintptr_t) 255);
-                ok = aether::core::hc_fp8_place(st.wt, st.lo, st.hi, fp8_at, images[j], err);
+                ok = basalt::core::hc_fp8_place(st.wt, st.lo, st.hi, fp8_at, images[j], err);
             }
         }
         if (ok) {
@@ -342,7 +357,7 @@ int prompt_split(Context& context) {
             continue;
         }
         (void) cudaGetLastError();
-        aether::core::log_prompt_split_off("aether generate", "CUDA" + std::to_string(st.dev) + "'s weights: " +
+        basalt::core::log_prompt_split_off("basalt generate", "CUDA" + std::to_string(st.dev) + "'s weights: " +
                                                                    (err.empty() ? std::string("no memory") : err), true);
         err.clear();
         for (auto& x : pstages)
@@ -352,18 +367,21 @@ int prompt_split(Context& context) {
         split_stages = 0;
     }
     if (split_stages > 0) {
-        std::vector<aether::core::PromptStage> on;
+        std::vector<basalt::core::PromptStage> on;
         for (size_t j = 0; j < pstages.size(); ++j) {
             context.reads->append_reusing(images[j]);
-            on.push_back({pstages[j]->dev, (int) pstages[j]->lo, (int) pstages[j]->hi, aether::core::StageHome::PinnedRam,
+            on.push_back({pstages[j]->dev, (int) pstages[j]->lo, (int) pstages[j]->hi, basalt::core::StageHome::PinnedRam,
                           pstages[j]->image_bytes});
         }
         for (auto& fn : stage_after) context.after->push_back(std::move(fn));
-        aether::core::log_prompt_split("aether generate", on);
+        basalt::core::log_prompt_split("basalt generate", on);
     }
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
-    if (!aether::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    // a pool attacher's shared n-gram table was mapped at open but its owner's bytes are awaited only
+    // now, after this replica's own pass: nothing above read them, and nothing below may yet
+    if (context.ple_table && !context.ple_table->await_ready(err)) return fatal_start_error(err);
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();

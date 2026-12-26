@@ -1,8 +1,8 @@
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
-#include "aether/core/device.hpp"
-#include "aether/core/on_device.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include <cuda.h>
 
@@ -10,10 +10,10 @@
 #include <cstdlib>
 #include <mutex>
 #include <vector>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
 [[noreturn]] void ggml_cuda_error(const char * stmt, const char * func, const char * file, int line, const char * msg) {
-    aether::log::error("aether", "mmq: %s: %s\n  in %s at %s:%d", msg, stmt, func, file, line);
+    basalt::log::error("basalt", "mmq: %s: %s\n  in %s at %s:%d", msg, stmt, func, file, line);
     std::abort();
 }
 
@@ -57,7 +57,7 @@ const ggml_cuda_device_info & ggml_cuda_info() {
             };
             auto & d = in.devices[id];
             d.smpbo = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlockOptin);
-            d.nsm = aether::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
+            d.nsm = basalt::core::plan_sms(id);   // the stream-k split: the planning card's, so a stage computes its bits
             d.warp_size = attr(cudaDevAttrWarpSize);
         }
         return in;
@@ -77,7 +77,7 @@ struct CachingPool : ggml_cuda_pool {
         std::lock_guard<std::mutex> lk(mu);
         for (auto & b : bufs)
             if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         void * p = nullptr;
         CUDA_CHECK(cudaMalloc(&p, size));
         bufs.push_back({p, size, true});
@@ -90,7 +90,7 @@ struct CachingPool : ggml_cuda_pool {
             if (b.p == ptr) { b.used = false; return; }
     }
     ~CachingPool() override {
-        const aether::core::OnDevice od(device);
+        const basalt::core::OnDevice od(device);
         for (auto & b : bufs) cudaFree(b.p);
     }
 };

@@ -1,14 +1,14 @@
-// src/models/ernie55/pack.hpp - ERNIE-5.5-Flash .aether pack geometry, tensor table, and MXFP4 experts layout.
+// src/models/ernie55/pack.hpp - ERNIE-5.5-Flash .basalt pack geometry, tensor table, and MXFP4 experts layout.
 #pragma once
 
-#include "aether/core/model_file.hpp"
+#include "basalt/core/model_file.hpp"
 
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
-namespace aether::models::ernie55 {
+namespace basalt::models::ernie55 {
 
 struct Geometry {
     int n_layers = 0, n_dense = 1, n_embd = 0, n_ff = 0, n_vocab = 0;
@@ -106,10 +106,10 @@ struct Pack {
     }
 };
 
-/// Opens an ERNIE-5.5 .aether pack and fills `p`. False with `err` on mismatch or corruption.
+/// Opens an ERNIE-5.5 .basalt pack and fills `p`. False with `err` on mismatch or corruption.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
 /// Checks whether every F32 element in `[off, off + bytes)` of `fd` has zero low 16 bits (an exact BF16 value).
 bool f32_range_is_bf16(int fd, uint64_t off, uint64_t bytes, bool& exact, std::string& err);
 
-}  // namespace aether::models::ernie55
+}  // namespace basalt::models::ernie55

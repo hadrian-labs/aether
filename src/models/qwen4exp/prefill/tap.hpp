@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace aether::prefill::detail {
+namespace basalt::prefill::detail {
 
 /// The block drafter's tap of the model's last layer: the index in `df_layers` of the layer whose output is the mix
 /// entering the final norm, or -1. The test is against the model's layer count, never a prompt split's stage end: a
@@ -23,4 +23,4 @@ inline bool output_hc_bf16_scratch(const void* xn16, const void* lo16, const voi
     return xn16 != nullptr && lo16 != nullptr && gated != nullptr;
 }
 
-}  // namespace aether::prefill::detail
+}  // namespace basalt::prefill::detail

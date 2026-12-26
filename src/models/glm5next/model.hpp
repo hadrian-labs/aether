@@ -2,8 +2,8 @@
 // shared expert tier (core/expert_tier.hpp). Loads through open_pack + the shared loader.
 #pragma once
 
-#include "aether/model/adapter.hpp"
-#include "aether/kernels/iq_kernels.hpp"   // NativeExpertLayout, the packed expert rows the card computes
+#include "basalt/model/adapter.hpp"
+#include "basalt/kernels/iq_kernels.hpp"   // NativeExpertLayout, the packed expert rows the card computes
 #include "models/glm5next/pack.hpp"
 
 #include <cstdint>
@@ -12,12 +12,12 @@
 #include <string>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 class ExpertTier;
 struct ExpertTierSpec;
-}  // namespace aether::core
+}  // namespace basalt::core
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 /// Tokens one expert block covers: the routed experts of a window are looked up, fetched, computed and summed this
 /// many tokens at a time, which is the tier's own window (core::ExpertTier::kMaxWindow) and keeps the pinned rows the
@@ -132,4 +132,4 @@ private:
     kernels::NativeExpertLayout draft_elayout_{};         ///< the drafter block's own, empty when it cannot be used
 };
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

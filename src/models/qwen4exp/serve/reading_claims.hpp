@@ -1,4 +1,4 @@
-// aether/models/qwen4exp/serve/reading_claims.hpp - the slots whose prompt read is open: a read claims its slot
+// basalt/models/qwen4exp/serve/reading_claims.hpp - the slots whose prompt read is open: a read claims its slot
 // before it can touch the buffers a completed read left behind, and the serving round reclaims those regions only
 // while no read is open.
 //
@@ -11,7 +11,7 @@
 #include <mutex>
 #include <set>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 class ReadingClaims {
 public:
@@ -65,4 +65,4 @@ private:
     std::set<int> set_{};
 };
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

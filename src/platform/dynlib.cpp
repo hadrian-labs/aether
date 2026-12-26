@@ -1,20 +1,24 @@
-// src/platform/dynlib.cpp - see include/aether/platform/dynlib.hpp.
-#include "aether/platform/dynlib.hpp"
+// src/platform/dynlib.cpp - see include/basalt/platform/dynlib.hpp.
+#include "basalt/platform/dynlib.hpp"
 
 #include <algorithm>
 #include <string>
 #include <vector>
 
-#include "aether/platform/file.hpp"
+#include "basalt/platform/file.hpp"
 
 #if defined(_WIN32)
-#include "aether/platform/win.hpp"
+#include "basalt/platform/win.hpp"
 #else
 #include <dlfcn.h>
 #include <link.h>
 #endif
 
-namespace aether::platform {
+namespace basalt::platform {
+
+namespace {
+thread_local std::string t_open_error;   // open_error(): the last open_app's failure on this thread
+}  // namespace
 
 #if defined(_WIN32)
 namespace {
@@ -85,8 +89,11 @@ DynLib DynLib::open_app(const std::string& file, const std::string& prefer_dir) 
                                          LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (m != nullptr) { lib.h_ = (void*) m; break; }
     }
+    t_open_error = lib.h_ != nullptr ? std::string() : file + " is not beside the executable or in a PATH directory";
     return lib;
 }
+
+std::string DynLib::open_error() { return t_open_error; }
 
 std::string DynLib::versioned_name(const char* name, int major) { return std::string(name) + "-" + std::to_string(major) + ".dll"; }
 
@@ -126,8 +133,12 @@ DynLib DynLib::open_app(const std::string& file, const std::string& prefer_dir) 
         if (lib.h_ != nullptr) return lib;
     }
     lib.h_ = dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
+    const char* why = lib.h_ == nullptr ? dlerror() : nullptr;
+    t_open_error = why != nullptr ? why : (lib.h_ == nullptr ? file + " did not load" : "");
     return lib;
 }
+
+std::string DynLib::open_error() { return t_open_error; }
 
 std::string DynLib::versioned_name(const char* name, int major) { return "lib" + std::string(name) + ".so." + std::to_string(major); }
 
@@ -142,4 +153,4 @@ void* DynLib::address(const char* name) const { return h_ == nullptr ? nullptr :
 void DynLib::reset() { h_ = nullptr; }   // never dlclosed, as before: the management library stays loaded
 #endif
 
-}  // namespace aether::platform
+}  // namespace basalt::platform

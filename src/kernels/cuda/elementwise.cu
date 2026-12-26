@@ -1,11 +1,10 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
-#include "aether/kernels/elementwise.hpp"
-#include "aether/kernels/dp4a.hpp"
-#include "aether/kernels/doorbell.cuh"
-#include "aether/kernels/wait_abort.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/doorbell.cuh"
 
-#include "aether/kernels/bf16_bits.hpp"
-#include "aether/kernels/f16_bits.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -13,9 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int THREADS = 256;
@@ -116,7 +115,7 @@ void sync_if_needed(void* stream, const char* what) {
     if (stream != nullptr) return;
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "%s: %s", what, cudaGetErrorString(e));
+        basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -124,7 +123,7 @@ void sync_if_needed(void* stream, const char* what) {
 bool check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "%s launch: %s", what, cudaGetErrorString(e));
+        basalt::log::error("basalt", "%s launch: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -207,34 +206,13 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
     check_launch("doorbell_wait");
 }
 
-__global__ void wait_word_kernel(const uint32_t* word, uint32_t value, unsigned long long* abort_word) {
-    unsigned long long t0 = 0;
-    unsigned iters = 0;
-    for (;;) {
-        const uint32_t cur = doorbell_load_relaxed(word);
-        if ((int32_t) (cur - value) >= 0) break;
-        spin_pause();
-        if ((++iters & 1023u) == 0u) {
-            unsigned long long now = 0;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-            if (t0 == 0) {
-                t0 = now;
-            } else {
-                const unsigned long long elapsed = now - t0;
-                if (elapsed >= kWaitPollNs &&
-                    wait_give_up(abort_word, elapsed, 30000000000ull,
-                                 wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0))) {
-                    break;
-                }
-            }
-        }
-    }
-    cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+__global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) {
+    while (*word != value) spin_pause();
+    __threadfence_system();
 }
 
 void wait_word(const uint32_t* word, uint32_t value, void* stream) {
-    unsigned long long* abort_word = wait_abort_device_word();
-    wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value, abort_word);
+    wait_word_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(word, value);
     check_launch("wait_word");
 }
 
@@ -268,6 +246,17 @@ __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
 // pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
+// E = the widest element the row size divides into (16, 4 or 1 bytes)
+template <typename E>
+__global__ void gather_rows_kernel(const E* __restrict__ src, long long row_e, const int32_t* __restrict__ ids, long long n,
+                                   E* __restrict__ dst) {
+    const long long total = n * row_e;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long) gridDim.x * blockDim.x) {
+        const long long r = i / row_e, o = i - r * row_e;
+        dst[i] = src[(long long) ids[r] * row_e + o];
+    }
+}
+
 __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t row4,
                                              const int32_t* __restrict__ hit_rows, const int32_t* __restrict__ count) {
     const int row = blockIdx.x;
@@ -301,17 +290,27 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
                       const int32_t* count) {
     if (n <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        aether::log::error("aether", "scatter_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
+        basalt::log::error("basalt", "scatter_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
 }
+void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
+    if (n <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (row_bytes % 16 == 0)
+        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
+    else if (row_bytes % 4 == 0)
+        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
+    else
+        gather_rows_kernel<<<48 * 8, 256, 0, s>>>(src, row_bytes, ids, n, dst);
+}
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
     if (rows <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        aether::log::error("aether", "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned");
+        basalt::log::error("basalt", "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src,
@@ -320,13 +319,73 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
-        aether::log::error("aether", "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned");
+        basalt::log::error("basalt", "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned");
         std::exit(1);
     }
     const int64_t n4 = n / 4;
-    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+    const int blocks = (int) ((n4 + 255) / 256 < 16 ? (n4 + 255) / 256 : 16);
     copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
+}
+
+__device__ __forceinline__ void accum_weighted_row_stage(float4* __restrict__ acc, const float4* __restrict__ rows,
+                                                         const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                                         const int32_t* __restrict__ pair, int64_t width4, int64_t r,
+                                                         int64_t c) {
+    const float wt = w[pair[r]];
+    const int64_t dst_i = (int64_t) tok[r] * width4 + c;
+    const float4 a = acc[dst_i];
+    const float4 v = rows[r * width4 + c];
+    acc[dst_i] = make_float4(a.x + wt * v.x, a.y + wt * v.y, a.z + wt * v.z, a.w + wt * v.w);
+}
+
+__global__ void accum_weighted_rows_kernel(float4* __restrict__ acc, const float4* __restrict__ rows,
+                                           const int32_t* __restrict__ tok, const float* __restrict__ w,
+                                           const int32_t* __restrict__ pair, int64_t rows_n, int64_t width4) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t r = (int64_t) blockIdx.y;
+    if (r < rows_n && c < width4) accum_weighted_row_stage(acc, rows, tok, w, pair, width4, r, c);
+}
+
+void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, const float* w, const int32_t* pair,
+                         int64_t rows_n, int64_t width, void* stream) {
+    if (rows_n <= 0 || width <= 0) return;
+    if ((width & 3) != 0 || ((uintptr_t) acc & 15) != 0 || ((uintptr_t) rows & 15) != 0) {
+        basalt::log::error("basalt", "accum_weighted_rows: width must be a multiple of 4 and buffers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t width4 = width / 4;
+    accum_weighted_rows_kernel<<<dim3((unsigned) ((width4 + 255) / 256), (unsigned) rows_n), 256, 0,
+                                 (cudaStream_t) stream>>>(
+        (float4*) acc, (const float4*) rows, tok, w, pair, rows_n, width4);
+    check_launch("accum_weighted_rows");
+}
+
+__global__ void copy_2d_to_mapped_kernel(float4* __restrict__ dst, const float4* __restrict__ src,
+                                         int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += stride) {
+        const int64_t r = i / cols4;
+        const int64_t c4 = i - r * cols4;
+        dst[r * dst_ld4 + c4] = src[i];
+    }
+}
+
+void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_2d_to_mapped: cols and dst_ld must be multiples of 4 and both pointers 16-byte aligned");
+        std::exit(1);
+    }
+    const int64_t cols4 = cols / 4;
+    const int64_t dst_ld4 = dst_ld / 4;
+    const int64_t total_f4 = rows * cols4;
+    int64_t blocks = (total_f4 + 255) / 256;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    copy_2d_to_mapped_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
+        (float4*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
+    check_launch("copy_2d_to_mapped");
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
@@ -362,22 +421,6 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     __syncthreads();
     if (threadIdx.x == 0) {
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
-    }
-}
-
-// The same publish, but the ring is STORED (the step's own number, known at
-// capture) instead of read-modify-written over PCIe - one store, no read of host memory from the GPU.
-__global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
-                                              const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
-                                              float* w_out, uint32_t* seq, uint32_t value) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-    for (int i = threadIdx.x; i < k; i += blockDim.x) { ids_out[i] = ids[i]; w_out[i] = w[i]; }
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence_system();
-        *(volatile uint32_t*) seq = value;
-        __threadfence_system();
     }
 }
 
@@ -456,4 +499,4 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     sync_if_needed(stream, "rms_norm_weighted");
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

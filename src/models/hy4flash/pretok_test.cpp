@@ -6,7 +6,7 @@
 #include <vector>
 
 int main() {
-    using aether::models::hy4flash::pretok_hy4;
+    using basalt::models::hy4flash::pretok_hy4;
     struct Case { const char* text; std::vector<std::string> pieces; };
     const std::vector<Case> cases = {
         {"Hello world", {"Hello", " world"}},

@@ -10,7 +10,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -124,4 +124,4 @@ void kda_front_rows(const float* ext, const float* conv, const float* a, const f
         fronts + 4 * n, hc, tok);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

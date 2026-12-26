@@ -31,7 +31,7 @@
 
 #include <cstdint>
 
-namespace aether::models::deepseek41::rows {
+namespace basalt::models::deepseek41::rows {
 
 // ---- codes ----------------------------------------------------------------------------------------------------
 
@@ -164,4 +164,4 @@ __device__ __forceinline__ void fp4p_values(uint32_t codes, uint32_t scale, floa
     for (int i = 0; i < n; ++i) k[i] = e2m1_value14(codes >> (4 * i)) * s;
 }
 
-}  // namespace aether::models::deepseek41::rows
+}  // namespace basalt::models::deepseek41::rows

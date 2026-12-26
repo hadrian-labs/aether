@@ -9,7 +9,7 @@
 // of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
 #pragma once
 
-#include "aether/models/gemma4/kernels.hpp"
+#include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 class Gemma4Model;
 struct Geometry;
@@ -100,6 +100,8 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {};
     cudaEvent_t pace_[2] = {};           // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    cudaStream_t moe_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
 };
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

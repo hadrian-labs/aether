@@ -1,15 +1,15 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "table_puts.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/models/qwen4exp/decode/gdn_head_split.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -17,7 +17,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 // A host-to-device upload in pieces of at most kSmallCopy bytes: a copy that small passes the expert copies queued on
@@ -68,13 +68,13 @@ bool Verifier::dm_sync(std::string& err) {
     const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
     bool put0 = false;
     if (moved0) {
-        aether::kernels::DmTablePut rp, tp;
+        basalt::kernels::DmTablePut rp, tp;
         rp.tab = reinterpret_cast<unsigned long long*>(d->res0);
         tp.tab = d->ptab0;
         const OnDevice on(device_);
         const TablePuts r = publish_table_puts(hits_.h_res, d->shadow0, slot_addr0, rp, tp, ch,
-                                               [&](const aether::kernels::DmTablePut& p) {
-                                                   return aether::kernels::dec_moe_table_put(p, cs_);
+                                               [&](const basalt::kernels::DmTablePut& p) {
+                                                   return basalt::kernels::dec_moe_table_put(p, cs_);
                                                });
         if (r == TablePuts::Failed) {
             err = "verify: device-planned MoE residency update";
@@ -129,7 +129,7 @@ bool Verifier::dm_sync(std::string& err) {
             return d->shadow1[i] >= 0 ? (unsigned long long) peer_->slot_address(d->shadow1[i]) : 0ull;
         };
         const OnDevice on(d->pdev);
-        if (ch.size() > (size_t) aether::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
+        if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
             std::vector<unsigned long long> pv;
             unsigned long long* p = pin_ptab1 + a;
             if (!pin) { pv.resize(b - a); p = pv.data(); }
@@ -141,15 +141,15 @@ bool Verifier::dm_sync(std::string& err) {
         } else {
             // the changed entries ride in kernel arguments: the peer window behind them on the stream never waits
             // for the refill copies queued ahead of it on the card's copy engine
-            aether::kernels::DmTablePut tp;
+            basalt::kernels::DmTablePut tp;
             tp.tab = d->ptab;
-            for (size_t k = 0; k < ch.size(); k += (size_t) aether::kernels::kDmTablePutMax) {
-                tp.n = (int) std::min(ch.size() - k, (size_t) aether::kernels::kDmTablePutMax);
+            for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
+                tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
                 for (int j = 0; j < tp.n; ++j) {
                     tp.idx[j] = ch[k + (size_t) j];
                     tp.val[j] = addr(ch[k + (size_t) j]);
                 }
-                if (!aether::kernels::dec_moe_table_put(tp, d->ps)) {
+                if (!basalt::kernels::dec_moe_table_put(tp, d->ps)) {
                     err = "verify: device-planned MoE peer table update";
                     return false;
                 }
@@ -175,7 +175,7 @@ bool Verifier::dm_sync(std::string& err) {
             return x.shadow[i] >= 0 ? (unsigned long long) x.peer->slot_address(x.shadow[i]) : 0ull;
         };
         const OnDevice on(x.dev);
-        if (ch.size() > (size_t) aether::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
+        if (ch.size() > (size_t) basalt::kernels::kDmTablePutMax * 4) {   // a wholesale change (the first window)
             std::vector<unsigned long long> pv(b - a);
             for (size_t i = a; i < b; ++i) pv[i - a] = addr(i);
             if (cudaMemcpyAsync(x.ptab + a, pv.data(), (b - a) * 8, cudaMemcpyHostToDevice, x.ps) != cudaSuccess) {
@@ -184,15 +184,15 @@ bool Verifier::dm_sync(std::string& err) {
             }
             continue;
         }
-        aether::kernels::DmTablePut tp;
+        basalt::kernels::DmTablePut tp;
         tp.tab = x.ptab;
-        for (size_t k = 0; k < ch.size(); k += (size_t) aether::kernels::kDmTablePutMax) {
-            tp.n = (int) std::min(ch.size() - k, (size_t) aether::kernels::kDmTablePutMax);
+        for (size_t k = 0; k < ch.size(); k += (size_t) basalt::kernels::kDmTablePutMax) {
+            tp.n = (int) std::min(ch.size() - k, (size_t) basalt::kernels::kDmTablePutMax);
             for (int j = 0; j < tp.n; ++j) {
                 tp.idx[j] = ch[k + (size_t) j];
                 tp.val[j] = addr(ch[k + (size_t) j]);
             }
-            if (!aether::kernels::dec_moe_table_put(tp, x.ps)) {
+            if (!basalt::kernels::dec_moe_table_put(tp, x.ps)) {
                 err = "verify: device-planned MoE table update of a further peer";
                 return false;
             }
@@ -247,4 +247,4 @@ bool Verifier::dm_fence(cudaStream_t s) {
     return cudaEventRecord(fence_ev_, cs_) == cudaSuccess && cudaStreamWaitEvent(s, fence_ev_, 0) == cudaSuccess;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

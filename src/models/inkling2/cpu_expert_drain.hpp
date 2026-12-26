@@ -1,7 +1,7 @@
 #pragma once
 
-#include "aether/core/progress.hpp"
-#include "aether/log.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 
@@ -10,7 +10,7 @@
 #include <cstdio>
 #include <mutex>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 // Admission to the windows that wait on the CPU experts. A call holds it from before its first such window until the
 // sync that ends them. The abort closes it before releasing the bell: no call enters after that, a call already in
@@ -58,15 +58,15 @@ public:
         const long long ms = (long long) std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start).count();
         if (idle && failed_ == cudaSuccess && !unjoined_) {
-            aether::log::info("aether inkling2", "the CPU experts' doorbell was aborted: the GPU finished in %lld ms", ms);
+            basalt::log::info("basalt inkling2", "the CPU experts' doorbell was aborted: the GPU finished in %lld ms", ms);
             return;
         }
         char why[96];
         if (!idle) std::snprintf(why, sizeof why, "%d calls still in flight", held_);
         else if (failed_ != cudaSuccess) std::snprintf(why, sizeof why, "%s on a call's closing sync", cudaGetErrorString(failed_));
         else std::snprintf(why, sizeof why, "a call left a fork of its windows unjoined");
-        aether::core::gpu_left_running().store(true);
-        aether::log::error("aether inkling2", "the CPU experts' doorbell was aborted: GPU completion unconfirmed after %lld ms (%s)", ms, why);
+        basalt::core::gpu_left_running().store(true);
+        basalt::log::error("basalt inkling2", "the CPU experts' doorbell was aborted: GPU completion unconfirmed after %lld ms (%s)", ms, why);
     }
 
 private:
@@ -78,4 +78,4 @@ private:
     bool unjoined_ = false;              // a call left with a fork of its windows outside its sync
 };
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

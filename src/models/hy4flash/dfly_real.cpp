@@ -1,10 +1,10 @@
 // src/models/hy4flash/dfly_real.cpp - the drafter's block pass on the real weights against a reference's outputs: the target's last
 // hidden state, the target's KV rows of layers 25, 29, .. and the expected block (vLLM's forward
 // in fp32). usage: hy4flash_dfly_real DIR DFLY.safetensors DENSE.safetensors
-//        hy4flash_dfly_real --pack PACK.aether DFLY.safetensors: the pack's dfly section as the loader places it, byte for byte against the file
-#include "aether/core/device_copy.hpp"
-#include "aether/core/loader.hpp"
-#include "aether/platform/file.hpp"
+//        hy4flash_dfly_real --pack PACK.basalt DFLY.safetensors: the pack's dfly section as the loader places it, byte for byte against the file
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/hy4flash/dfly.hpp"
 #include "models/hy4flash/pack.hpp"
 
@@ -20,8 +20,8 @@
 #include <string>
 #include <vector>
 
-using namespace aether::models::hy4flash;
-using aether::core::Json;
+using namespace basalt::models::hy4flash;
+using basalt::core::Json;
 
 namespace {
 
@@ -38,7 +38,7 @@ bool open_st(const std::string& path, St& s, const std::string& prefix) {
     f.read(h.data(), (std::streamsize) n);
     Json j;
     std::string err;
-    if (!aether::core::parse_json(h.data(), h.size(), j, err)) return false;
+    if (!basalt::core::parse_json(h.data(), h.size(), j, err)) return false;
     s.path = path;
     for (const auto& [name, v] : j.members) {
         if (name == "__metadata__" || name.rfind(prefix, 0) != 0) continue;
@@ -77,16 +77,16 @@ float bf(uint16_t b) {
 
 // The drafter as the engine loads it (dfly_plan and the loader) against the safetensors file it came from.
 static int check_pack(const std::string& pack_path, const std::string& dfly_path) {
-    aether::models::hy4flash::Pack pack;
+    basalt::models::hy4flash::Pack pack;
     std::string err;
-    if (!aether::models::hy4flash::open_pack(pack_path, pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    if (!basalt::models::hy4flash::open_pack(pack_path, pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     cudaFree(nullptr);
-    aether::core::LoadPlan plan;
-    const int fd = aether::platform::open_fd_utf8(pack_path);
+    basalt::core::LoadPlan plan;
+    const int fd = basalt::platform::open_fd_utf8(pack_path);
     std::unique_ptr<DflyWeights> w;
-    const aether::model::Result r = dfly_plan(pack, plan, plan.file_fd(fd), 0, w);
+    const basalt::model::Result r = dfly_plan(pack, plan, plan.file_fd(fd), 0, w);
     if (!r.ok() || !w) { std::fprintf(stderr, "dfly_plan: %s\n", r.message.c_str()); return 1; }
-    aether::core::Loader loader(8);
+    basalt::core::Loader loader(8);
     if (!loader.prepare({0}, err) || !loader.run(plan, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     cudaDeviceSynchronize();
     St dfly;
@@ -98,16 +98,16 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
         size_t diff = 0, n = (size_t) s.elems();
         if (s.f32) {
             std::vector<float> got(n);
-            aether::core::device_copy(got.data(), w->slot(s.name), n * 4, cudaMemcpyDeviceToHost);
+            basalt::core::device_copy(got.data(), w->slot(s.name), n * 4, cudaMemcpyDeviceToHost);
             for (size_t i = 0; i < n; ++i) diff += got[i] != bf(((const uint16_t*) raw.data())[i]);
         } else {   // as stored, or a projection as the loader rounds it to Q8_0
             std::vector<uint8_t> want = raw;
             if (s.q8) {
                 want.resize(s.bytes());
-                aether::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), n, want.data());
+                basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), n, want.data());
             }
             std::vector<uint8_t> got(want.size());
-            aether::core::device_copy(got.data(), w->slot(s.name), got.size(), cudaMemcpyDeviceToHost);
+            basalt::core::device_copy(got.data(), w->slot(s.name), got.size(), cudaMemcpyDeviceToHost);
             for (size_t i = 0; i < got.size(); ++i) diff += got[i] != want[i];
         }
         if (diff) { std::printf("MISMATCH %s: %zu of %zu differ\n", s.name.c_str(), diff, n); ++bad; }
@@ -140,22 +140,22 @@ int main(int argc, char** argv) {
         if (s.f32) {
             std::vector<float> v(raw.size() / 2);
             for (size_t i = 0; i < v.size(); ++i) v[i] = bf(((const uint16_t*) raw.data())[i]);
-            aether::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
         } else if (s.q8 || s.q4) {
             std::vector<uint8_t> q(s.bytes());
-            if (s.q4) aether::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), s.elems(), q.data());
-            else aether::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), s.elems(), q.data());
-            aether::core::device_copy(w.slot(s.name), q.data(), q.size(), cudaMemcpyHostToDevice);
-        } else aether::core::device_copy(w.slot(s.name), raw.data(), raw.size(), cudaMemcpyHostToDevice);
+            if (s.q4) basalt::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), s.elems(), q.data());
+            else basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), s.elems(), q.data());
+            basalt::core::device_copy(w.slot(s.name), q.data(), q.size(), cudaMemcpyHostToDevice);
+        } else basalt::core::device_copy(w.slot(s.name), raw.data(), raw.size(), cudaMemcpyHostToDevice);
     }
     const DflyTensor& hw = dense.t.at("lm_head.weight");
     void* head = nullptr;   // the head as the engine loads it: BF16 rounded to Q8_0
     {
         const std::vector<uint8_t> raw = read_at(dense_path, hw.offset, hw.bytes);
         std::vector<uint8_t> q(raw.size() / 2 / 32 * 34);
-        aether::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), raw.size() / 2, q.data());
+        basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), raw.size() / 2, q.data());
         cudaMalloc(&head, q.size());
-        aether::core::device_copy(head, q.data(), q.size(), cudaMemcpyHostToDevice);
+        basalt::core::device_copy(head, q.data(), q.size(), cudaMemcpyHostToDevice);
     }
     w.head_q8 = head;
     if (!w.pack_screen(nullptr, err)) { std::printf("%s\n", err.c_str()); return 1; }
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
 
     float* dhid = nullptr;
     cudaMalloc(&dhid, (size_t) E * 4);
-    aether::core::device_copy(dhid, hidb.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
+    basalt::core::device_copy(dhid, hidb.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
     auto tap = DflyTap::create(d, 2056, err);
     tap->begin_window(T - 1);
     tap->hidden(0, dhid, nullptr);
@@ -187,7 +187,7 @@ int main(int argc, char** argv) {
         const std::vector<uint8_t> b = slurp(dir + "/kv" + std::to_string(i) + ".u16");
         uint16_t* p = nullptr;
         cudaMalloc(&p, b.size());
-        aether::core::device_copy(p, b.data(), b.size(), cudaMemcpyHostToDevice);
+        basalt::core::device_copy(p, b.data(), b.size(), cudaMemcpyHostToDevice);
         dkv.push_back(p);
     }
     DflyRunner::Env env;

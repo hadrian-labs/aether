@@ -1,19 +1,15 @@
 // src/models/gemma4/pack.cpp - reads the Gemma 4 pack's meta section.
 #include "models/gemma4/pack.hpp"
 
+#include "basalt/model/pack_json.hpp"
+
 #include <sstream>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 namespace {
 
 using core::Json;
-
-std::vector<bool> bools(const Json* j) {
-    std::vector<bool> v;
-    if (j && j->is_array())
-        for (const Json& x : j->items) v.push_back(x.is_number() ? x.num() != 0 : x.b);
-    return v;
-}
+using namespace basalt::model::pack_json;
 
 }  // namespace
 
@@ -157,4 +153,4 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     return true;
 }
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

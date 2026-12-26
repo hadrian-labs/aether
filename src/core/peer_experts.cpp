@@ -1,125 +1,43 @@
-// src/core/peer_experts.cpp - see include/aether/core/peer_experts.hpp.
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/core/load_progress.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/core/window_clock.hpp"
+// src/core/peer_experts.cpp - the peer expert tier: open, close, fill, adapt, reassign, place, sleep and wake.
+#include "peer_experts_internal.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/core/window_clock.hpp"
 
-#include "aether/kernels/cpu/exl3_cpu.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/kernels/elementwise.hpp"
-#include "aether/kernels/exl3_kernels.hpp"
-#include "aether/kernels/iq_kernels.hpp"
-#include "aether/kernels/moe_ffn.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/quantize_act.hpp"
-#include "aether/kernels/wait_abort.hpp"
-#include "aether/platform/compiler.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/quantize_act.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <limits>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <stdexcept>
-#include <thread>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::core {
+namespace basalt::core {
 
 static bool g_peer_portable = false;
 void set_peer_portable(bool on) { g_peer_portable = on; }
 bool peer_portable() { return g_peer_portable; }
 
+int64_t peer_experts_detail::g_cap = basalt::kernels::cpu::MAXT * 16;   // entries per layer: MAXT tokens x up to 16 routed experts, unless the model asks for more
+
 namespace {
-
-constexpr int64_t kMetaMax = 1024;      // the most entries a tier can be asked to take (set_capacity)
-int64_t g_cap = aether::kernels::cpu::MAXT * 16;   // entries per layer: MAXT tokens x up to 16 routed experts, unless the model asks for more
-
-struct Meta {                           // one block, uploaded with one copy per layer
-    unsigned long long ptr[kMetaMax];
-    int32_t start[kMetaMax + 1];
-    int32_t dst[kMetaMax];
-    int32_t tok[kMetaMax];
-    int32_t count[4];                   // [0] groups, [1] entries
-    int32_t out_row[kMetaMax];          // multi-GPU: compact row -> entry row in the host `out`
-};
-
-// Compact packed Meta view inside h_meta_ / d_meta_ / h_fplan_ / d_fplan_ sized to `cap = n_tok * k`:
-// [count[4] (0..3) | ptr[cap] (4..4+2*cap-1) | start[cap+1] | dst[cap] | tok[cap] | out_row[cap]]
-// Cuts PCIe plan upload from 24,596 B -> 164..884 B (28x-150x smaller!) and puts count[0..3] at word 0.
-struct CompactMeta {
-    int32_t cap = 0;
-    int32_t ptr_off = 4;
-    int32_t start_off = 4;
-    int32_t dst_off = 4;
-    int32_t tok_off = 4;
-    int32_t out_row_off = 4;
-    int32_t total_words = 5;
-
-    static CompactMeta make(int64_t cap_in) {
-        CompactMeta cm;
-        cm.cap = (int32_t) std::max<int64_t>(1, cap_in);
-        cm.ptr_off = 4;
-        cm.start_off = cm.ptr_off + 2 * cm.cap;
-        cm.dst_off = cm.start_off + cm.cap + 1;
-        cm.tok_off = cm.dst_off + cm.cap;
-        cm.out_row_off = cm.tok_off + cm.cap;
-        cm.total_words = cm.out_row_off + cm.cap;
-        return cm;
-    }
-    int32_t* count(void* base) const { return (int32_t*) base; }
-    unsigned long long* ptr(void* base) const { return (unsigned long long*) ((uint32_t*) base + ptr_off); }
-    int32_t* start(void* base) const { return (int32_t*) ((uint32_t*) base + start_off); }
-    int32_t* dst(void* base) const { return (int32_t*) ((uint32_t*) base + dst_off); }
-    int32_t* tok(void* base) const { return (int32_t*) ((uint32_t*) base + tok_off); }
-    int32_t* out_row(void* base) const { return (int32_t*) ((uint32_t*) base + out_row_off); }
-};
-static_assert((4 + 6 * kMetaMax + 1) * 4 <= sizeof(Meta), "CompactMeta fits inside Meta");
-constexpr size_t kPlanBufBytes =
-    sizeof(Meta) > (size_t) (10 * kMetaMax + 16) * sizeof(uint32_t) ? sizeof(Meta)
-                                                                    : (size_t) (10 * kMetaMax + 16) * sizeof(uint32_t);
-
-bool is_exl3_layout(const aether::kernels::NativeExpertLayout& L) {
-    return aether::kernels::cpu::exl3_supported(L.gu_type) || aether::kernels::cpu::stq_pair_supported(L.gu_type) ||
-           aether::kernels::cpu::exl3_supported(L.d_type) || aether::kernels::cpu::stq_pair_supported(L.d_type);
-}
-
-/// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
-struct On {
-    int prev = 0;
-    explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) cudaSetDevice(dev); }
-    ~On() { int cur = 0; cudaGetDevice(&cur); if (cur != prev) cudaSetDevice(prev); }
-};
 
 /// Bytes of one token's activation row on the card: the q8_1 blocks, or the tile products' f16 / bf16 values (the wider).
 size_t act_row_bytes(int64_t n_embd) {
-    return std::max<size_t>((size_t) (n_embd / 32) * 36, aether::kernels::moe::tile_row_bytes(n_embd));
-}
-
-/// Whether the current device runs the tile products for L: the tiles are built for Blackwell (an Ada peer keeps q8_1).
-bool tile_layer(const aether::kernels::NativeExpertLayout& L) {
-    if (!aether::kernels::moe::tile_layout_ok(L)) return false;
-    int dev = 0, major = 0;
-    return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-           major >= 12;
-}
-
-/// A layer's experts for the plan block `dm` (device): the tile products on rows in `xh`, h in `scratch`, rows into `out`.
-void tile_experts(const aether::kernels::NativeExpertLayout& L, int n_expert, const Meta* dm, int pairs, const void* xh,
-                  void* scratch, float* out, cudaStream_t s) {
-    namespace moe = aether::kernels::moe;
-    const moe::TilePlan p{dm->ptr, dm->start, dm->count, dm->dst, dm->tok, pairs};
-    moe::gate_up_layout(L, n_expert, p, static_cast<const uint16_t*>(xh), static_cast<uint16_t*>(scratch), s);
-    moe::down_layout(L, n_expert, p, static_cast<const uint16_t*>(scratch), out, s);
-}
-
-bool ck(cudaError_t e, const char* what, std::string& err) {
-    if (e == cudaSuccess) return true;
-    err = std::string("peer experts: ") + what + ": " + cudaGetErrorString(e);
-    return false;
+    return std::max<size_t>((size_t) (n_embd / 32) * 36, basalt::kernels::moe::tile_row_bytes(n_embd));
 }
 
 }  // namespace
@@ -141,8 +59,6 @@ void PeerExperts::close() {
         if (d_meta_) cudaFree(d_meta_);
         if (d_q8_) cudaFree(d_q8_);
         if (d_scratch_) cudaFree(d_scratch_);
-        if (d_v8_descs_) cudaFree(d_v8_descs_);
-        if (d_prefill_x_) cudaFree(d_prefill_x_);
         if (h_x_) cudaFreeHost(h_x_);
         if (h_out_) cudaFreeHost(h_out_);
         if (h_meta_) cudaFreeHost(h_meta_);
@@ -160,7 +76,10 @@ void PeerExperts::close() {
         if (fetch_) cudaStreamDestroy(fetch_);
     }
     scratch_base_ = nullptr;
+    scratch_total_bytes_ = 0;
+    scratch_off_ = 0;
     scratch_.clear();
+    scratch_ptr_.clear();
     scratch_used_ = 0;
     fetch_ = nullptr;
     fetch_ev_ = nullptr;
@@ -170,6 +89,7 @@ void PeerExperts::close() {
     marks_made_ = 0;
     d_x_ = d_out_ = h_x_ = h_out_ = nullptr;
     d_meta_ = h_meta_ = d_scratch_ = nullptr;
+    d_scratch_bytes_ = 0;
     d_q8_ = nullptr;
     stream_ = refill_ = nullptr;
     refill_ev_ = evict_ev_ = nullptr;
@@ -178,23 +98,24 @@ void PeerExperts::close() {
     meta_map_ = nullptr;
     x_host_ = nullptr;
     x_map_ = nullptr;
-    xq_host_ = nullptr;
-    xq_map_ = nullptr;
-    armed_cap_ = 0;
     go_ = go_map_ = nullptr;
     go_seq_ = 0;
+    n_ff_ = 0;
+    armed_ = false;
+    armed_stq_ = false;
+    armed_layer_ = 0;
     queued_ = false;
+    plan_experts_.clear();
+    fplan_experts_.clear();
+    stq_gu_types_.clear();
+    stq_d_types_.clear();
+    stq_layer_.clear();
+    has_stq_layers_ = false;
     loaded_.clear();
     evicting_.clear();
     pending_.clear();
     loaned_ = 0;
     refill_skips_ = {};
-    n_ff_ = 0;
-    exl3_ready_ = false;
-    d_v8_descs_ = nullptr;
-    v8_descs_layers_ = v8_descs_experts_ = 0;
-    d_prefill_x_ = nullptr;
-    prefill_x_cap_ = 0;
     device_ = -1;
 }
 
@@ -202,18 +123,19 @@ namespace {
 
 size_t g_min_scratch = 0;
 
-size_t scratch_bytes(int64_t n_ff) {
-    return std::max<size_t>(g_min_scratch, aether::kernels::native_expert_scratch_bytes(g_cap, n_ff));
+}  // namespace
+
+size_t peer_experts_detail::scratch_bytes(int64_t n_ff) {
+    return std::max<size_t>(g_min_scratch, basalt::kernels::native_expert_scratch_bytes(g_cap, n_ff));
 }
 
-}  // namespace
 
 void PeerExperts::set_min_scratch(size_t bytes) { g_min_scratch = bytes; }
 void PeerExperts::set_capacity(int64_t entries) { g_cap = std::min<int64_t>(std::max<int64_t>(g_cap, entries), kMetaMax); }
 int64_t PeerExperts::capacity() { return g_cap; }
 
 uint64_t PeerExperts::device_overhead_bytes(int64_t n_embd, int64_t n_ff) {
-    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + sizeof(Meta) +
+    return (uint64_t) scratch_bytes(n_ff) + (uint64_t) g_cap * n_embd * sizeof(float) * 2 + kMetaBytes +
            (uint64_t) g_cap * act_row_bytes(n_embd);
 }
 
@@ -223,18 +145,15 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     if (!prepare(device, src, n_layers, n_expert, n_embd, n_ff, err)) return false;
     // the pairs the primary does not hold, in rank order, as many as fit
     On on(device);
-    size_t free_b = 0, total_b = 0;
-    if (!ck(aether::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
+    size_t budget_b = 0, total_b = 0;
     const uint64_t reserve = (uint64_t) std::max(reserve_mib, 128) << 20;
-    const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+    if (!ck(basalt::core::gpu_mem_info_after_reserve((size_t) reserve, &budget_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
+    const uint64_t budget = budget_b;
     std::vector<std::pair<int32_t, int32_t>> pick;
     uint64_t used = 0;
-    const auto& lay = aether::kernels::cpu::expert_layout();
     for (const auto& pr : ranked) {
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
-        // Mixed v8 FP4+MX8 peer tiles run high-occupancy NVFP4; keep MXFP8 experts on primary/CPU.
-        if (lay.is_per_expert_fp4_mx8(pr.first) && lay.gu_type(pr.first, pr.second) == 46) continue;
-        const uint64_t b256 = slot_bytes(pr.first, pr.second);
+        const uint64_t b256 = slot_bytes(pr.first);
         if (used + b256 > budget) break;
         if (max_slots > 0 && (int64_t) pick.size() >= max_slots) break;
         used += b256;
@@ -244,25 +163,18 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
 }
 
 uint64_t PeerExperts::slot_bytes(int64_t layer) {
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     const uint64_t b = lay.blob_bytes(layer);
-    return lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
-}
-
-uint64_t PeerExperts::slot_bytes(int64_t layer, int64_t expert) {
-    const auto& lay = aether::kernels::cpu::expert_layout();
-    const uint64_t b = lay.blob_size(layer, expert);
     return lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
 }
 
 bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff,
                           std::string& err) {
     close();
-    // PeerExperts::launch() feeds q8_1 activations with a uniform per-layer layout and does not support EXL3/STQ
-    // packs (models using open_plain + launch_v8_exl3 opt into EXL3/STQ peer execution directly via open_plain).
-    for (const auto& f : aether::kernels::cpu::expert_layout().fmt)
-        if (aether::kernels::cpu::exl3_supported(f.gu_type) || aether::kernels::cpu::exl3_supported(f.d_type) ||
-            aether::kernels::cpu::stq_pair_supported(f.gu_type) || aether::kernels::cpu::stq_pair_supported(f.d_type)) {
+    // the peer path feeds q8_1 activations and has no EXL3 kernels (the load refuses these packs earlier)
+    for (const auto& f : basalt::kernels::cpu::expert_layout().fmt)
+        if (basalt::kernels::cpu::exl3_supported(f.gu_type) || basalt::kernels::cpu::exl3_supported(f.d_type) ||
+            basalt::kernels::cpu::stq_pair_supported(f.gu_type) || basalt::kernels::cpu::stq_pair_supported(f.d_type)) {
             err = "peer experts: EXL3/STQ experts are not supported (use single GPU or --gpu-mode split)";
             return false;
         }
@@ -276,7 +188,6 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     n_embd_ = n_embd;
-    n_ff_ = n_ff;
     src_ = &src;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
     hold_.assign((size_t) (n_layers * n_expert), 0);
@@ -284,7 +195,6 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     device_ = device;
     // scratch first, so the slots take what is really left
     const size_t scratch = scratch_bytes(n_ff);
-    exl3_ready_ = false;
     const bool alloc_ok =
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
@@ -292,18 +202,19 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaEventCreateWithFlags(&evict_ev_, cudaEventDisableTiming), "event", err) &&
         ck(cudaHostAlloc((void**) &h_x_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
         ck(cudaHostAlloc((void**) &h_out_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
-        ck(cudaHostAlloc(&h_meta_, kPlanBufBytes, cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
+        ck(cudaHostAlloc(&h_meta_, kMetaBytes, cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
         ck(cudaMalloc((void**) &d_x_, (size_t) g_cap * n_embd * sizeof(float)), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, (size_t) g_cap * n_embd * sizeof(float)), "result", err) &&
-        ck(cudaMalloc(&d_meta_, kPlanBufBytes), "plan", err) &&
+        ck(cudaMalloc(&d_meta_, kMetaBytes), "plan", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
+    if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
 
 bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows,
-                             std::string& err, bool need_exl3) {
+                             std::string& err) {
     close();
     n_layers_ = n_layers;
     n_expert_ = n_expert;
@@ -313,14 +224,8 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
     device_ = device;
-    aether::kernels::wait_abort_init();
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
-    size_t scratch = aether::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
-    exl3_ready_ = false;
-    if (need_exl3 && n_embd > 0 && n_ff > 0 && n_embd % 128 == 0 && n_ff % 128 == 0) {
-        scratch = std::max(scratch, aether::kernels::exl3_expert_scratch_bytes(g_cap, n_embd, n_ff));
-        exl3_ready_ = true;
-    }
+    const size_t scratch = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
     constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows
     marks_.assign(kMarks, nullptr);
     bool made = true;
@@ -330,11 +235,11 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "read stream", err) &&
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&
-        ck(cudaHostAlloc(&h_meta_, kPlanBufBytes, cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
+        ck(cudaHostAlloc(&h_meta_, kMetaBytes, cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
         ck(cudaHostGetDevicePointer(&meta_map_, h_meta_, 0), "mapped plan", err) &&
         ck(cudaHostAlloc((void**) &go_, 64, cudaHostAllocPortable | cudaHostAllocMapped), "plan word", err) &&
         ck(cudaHostGetDevicePointer((void**) &go_map_, go_, 0), "mapped plan word", err) &&
-        ck(cudaMalloc(&d_meta_, kPlanBufBytes), "plan", err) &&
+        ck(cudaMalloc(&d_meta_, kMetaBytes), "plan", err) &&
         ck(cudaMalloc((void**) &d_x_, row_bytes * g_cap), "input", err) &&
         ck(cudaMalloc((void**) &d_out_, row_bytes * g_cap), "rows", err) &&
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activation rows", err) &&
@@ -343,14 +248,45 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
         close();
         return false;
     }
+    d_scratch_bytes_ = scratch;
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
+    if (!preload_kernels(err)) { close(); return false; }
+    return true;
+}
+
+bool PeerExperts::ensure_stq_scratch(std::string& err) {
+    if (device_ < 0 || n_embd_ <= 0 || n_ff_ <= 0) return true;
+    const size_t need = basalt::kernels::exl3_expert_scratch_bytes((int) g_cap, n_embd_, n_ff_);
+    if (d_scratch_ != nullptr && d_scratch_bytes_ >= need) return true;
+    On on(device_);
+    if (queued_ && !idle(err)) return false;
+    void* next = nullptr;
+    if (!ck(cudaMalloc(&next, need), "stq scratch", err)) return false;
+    if (d_scratch_) cudaFree(d_scratch_);
+    d_scratch_ = next;
+    d_scratch_bytes_ = need;
+    return true;
+}
+
+bool PeerExperts::set_stq_layer(int64_t layer, std::vector<int> gu_types, std::vector<int> d_types, std::string& err) {
+    if (layer < 0 || layer >= n_layers_) return true;
+    if (!ensure_stq_scratch(err)) return false;
+    if ((int64_t) stq_gu_types_.size() < n_layers_) {
+        stq_gu_types_.resize((size_t) n_layers_);
+        stq_d_types_.resize((size_t) n_layers_);
+        stq_layer_.assign((size_t) n_layers_, 0);
+    }
+    stq_gu_types_[(size_t) layer] = std::move(gu_types);
+    stq_d_types_[(size_t) layer] = std::move(d_types);
+    stq_layer_[(size_t) layer] = 1;
+    has_stq_layers_ = true;
     return true;
 }
 
 uint64_t PeerExperts::room() const {
     On on(device_);
     size_t free_b = 0, total_b = 0;
-    return aether::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
+    return basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
 }
 
 bool PeerExperts::open_slots(const std::vector<int64_t>& slot_bytes, std::string& err) {
@@ -378,7 +314,6 @@ int64_t PeerExperts::mark_in() {
     if (marks_.empty()) return -1;
     On on(device_);
     cudaEventRecord(marks_[(size_t) (marks_made_ % (int64_t) marks_.size())], refill_);
-    (void) cudaStreamQuery(refill_);   // submit refill copies immediately under WDDM batching
     return marks_made_++;
 }
 
@@ -406,14 +341,14 @@ bool PeerExperts::prepare_for_copy_pump(std::string& err) {
 }
 
 bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err) {
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     const int device = device_;
     const int64_t n_layers = n_layers_, n_expert = n_expert_;
     ExpertSource& src = *src_;
     On on(device);
     if (pick.empty()) { err = "peer experts: no room or no expert left for the peer"; close(); return false; }
     std::vector<int64_t> sizes;
-    for (const auto& pr : pick) sizes.push_back((int64_t) lay.blob_size(pr.first, pr.second));
+    for (const auto& pr : pick) sizes.push_back((int64_t) lay.blob_bytes(pr.first));
     // in segments, so a sleep can give the slots' VRAM back and take it again at the same addresses
     cache_.set_segment_bytes(512ll << 20);
     const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
@@ -445,10 +380,10 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
 }
 
 bool PeerExperts::verify_fill(std::string& err) {
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     if (!cache_.verify_slot(res_[(size_t) (first_.first * n_expert_ + first_.second)], src_->blob(first_.first, first_.second), err,
-                            (int64_t) lay.blob_size(first_.first, first_.second))) {
+                            (int64_t) lay.blob_bytes(first_.first))) {
         err = "peer experts: " + err;
         return false;
     }
@@ -457,833 +392,26 @@ bool PeerExperts::verify_fill(std::string& err) {
 
 bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out) {
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) {
         err = "peer experts: only native packs are supported";
         return false;
     }
     const auto& f = lay.fmt[(size_t) layer];
-    auto L = aether::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
+    auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
     L.gate_softcap = f.gate_softcap;
     L.up_softcap = f.up_softcap;
     L.gelu = f.gelu;
+    if (f.relu2_cap > 0.f) basalt::kernels::native_expert_gateless(L, f.relu2_cap);
     return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
 }
-
-bool PeerExperts::plan(int64_t layer, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind, int& groups,
-                       int& rows, std::string& err, int64_t compact_cap) {
-    row_of_.clear();
-    groups = rows = 0;
-    const int64_t n = n_tok * k;
-    bool ok = n <= g_cap;
-    if (!ok) err = "peer experts: window too large";
-    unsigned long long* m_ptr = nullptr;
-    int32_t *m_start = nullptr, *m_dst = nullptr, *m_tok = nullptr, *m_count = nullptr, *m_out_row = nullptr;
-    if (compact_cap > 0) {
-        const CompactMeta cm = CompactMeta::make(compact_cap);
-        m_ptr = cm.ptr(h_meta_);
-        m_start = cm.start(h_meta_);
-        m_dst = cm.dst(h_meta_);
-        m_tok = cm.tok(h_meta_);
-        m_count = cm.count(h_meta_);
-        m_out_row = cm.out_row(h_meta_);
-    } else {
-        Meta& m = *(Meta*) h_meta_;
-        m_ptr = m.ptr;
-        m_start = m.start;
-        m_dst = m.dst;
-        m_tok = m.tok;
-        m_count = m.count;
-        m_out_row = m.out_row;
-    }
-    // distinct experts in routing order; each one's entries become compact rows
-    for (int64_t i = 0; ok && kind && i < n; ++i) {
-        if (kind[i] != 2) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) { seen = true; break; }
-        if (seen) continue;
-        const int32_t slot = res_[(size_t) (layer * n_expert_ + ids[i])];
-        if (slot < 0) {
-            err = "peer experts: an entry was planned for the peer but is not resident";
-            ok = false;
-            groups = rows = 0;
-            row_of_.clear();
-            break;
-        }
-        m_ptr[groups] = (unsigned long long) cache_.device_slot(slot);
-        m_start[groups] = rows;
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 2 && ids[j] == ids[i]) {
-                m_dst[rows] = rows;
-                m_tok[rows] = (int32_t) (j / k);
-                m_out_row[rows] = (int32_t) j;
-                row_of_.push_back((int32_t) j);
-                ++rows;
-            }
-        ++groups;
-    }
-    m_start[groups] = rows;
-    m_count[0] = groups;
-    m_count[1] = rows;
-    m_count[2] = 0;
-    m_count[3] = groups;
-    experts_ += groups;
-    entries_ += rows;
-    return ok;
-}
-
-namespace {
-
-/// Whether two layouts run the same grouped kernels.
-bool same_kernels(const aether::kernels::NativeExpertLayout& a, const aether::kernels::NativeExpertLayout& b) {
-    return a.gu_type == b.gu_type && a.up_type == b.up_type && a.d_type == b.d_type && a.n_embd == b.n_embd &&
-           a.n_ff == b.n_ff && (a.swiglu_limit > 0.0f) == (b.swiglu_limit > 0.0f) &&
-           (a.gate_softcap > 0.0f) == (b.gate_softcap > 0.0f) && a.gelu == b.gelu;
-}
-
-}  // namespace
-
-bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int64_t n_tok, int64_t k, int64_t grid_groups,
-                      std::string& err, const void* xq) {
-    if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (queued_ && !idle(err)) return false;   // the last share has read its plan and its scratch slots
-    if (scratch_used_ > 0 && fetch_ev_ != nullptr) {
-        On on(device_);
-        if (cudaEventQuery(fetch_ev_) == cudaErrorNotReady &&
-            !ck(cudaEventSynchronize(fetch_ev_), "scratch fetch sync", err))
-            return false;
-    }
-    scratch_used_ = 0;
-    fetched_groups_ = fetched_rows_ = 0;
-    const int64_t cap = n_tok * k;
-    if (cap <= 0 || cap > g_cap) { err = "peer experts: window too large"; return false; }
-    On on(device_);
-    const cudaStream_t s = stream_;
-    if (x != x_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-        x_host_ = x;
-    }
-    const bool use_exl3 = is_exl3_layout(L);
-    if (use_exl3 && !exl3_ready_) {
-        err = "peer experts: EXL3/STQ launch on card without EXL3 scratch allocation";
-        return false;
-    }
-    const bool use_tile = !use_exl3 && tile_layer(L);
-    const bool use_q8 = !use_exl3 && !use_tile && xq != nullptr && (n_embd_ % 32 == 0);
-    if (use_q8 && xq != xq_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &xq_map_, const_cast<void*>(xq), 0), "mapped q8 activations", err)) return false;
-        xq_host_ = xq;
-    }
-    const CompactMeta cm = CompactMeta::make(cap);
-    // a lazy module load of a kernel queued behind the word would wait for the card, and the card for the word: a
-    // layout's kernels first run once over an empty plan (mapped words left 0)
-    if (std::none_of(loaded_.begin(), loaded_.end(), [&](const kernels::NativeExpertLayout& o) { return same_kernels(o, L); })) {
-        const int32_t* none = (const int32_t*) (go_map_ + 8);
-        if (use_exl3) {
-            aether::kernels::copy_q8_1_and_meta_if_active(x_map_, d_x_, 1, meta_map_, d_meta_, 4, none, cm.count(d_meta_), s);
-            aether::kernels::exl3_expert_grouped(L, cm.ptr(d_meta_), none, none, cm.dst(d_meta_), cm.tok(d_meta_), 1, 1,
-                                                 d_x_, d_scratch_, d_out_, s, 1, L.swiglu_limit);
-        } else if (use_tile) {
-            aether::kernels::moe::rows_xh(L, x_map_, 1, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
-            const aether::kernels::moe::TilePlan w{cm.ptr(d_meta_), none, none, cm.dst(d_meta_), cm.tok(d_meta_), 1};
-            aether::kernels::moe::warm_layout(L, (int) n_expert_, w, (uint16_t*) d_q8_, (uint16_t*) d_scratch_, d_out_, s);
-        } else {
-            if (use_q8)
-                aether::kernels::copy_q8_1_and_meta_if_active(xq_map_, d_q8_, 1, meta_map_, d_meta_, 4, none, cm.count(d_meta_), s);
-            else
-                aether::kernels::quantize_q8_1_rows_copy(x_map_, 1, n_embd_, d_q8_, nullptr, nullptr, 0, s);
-            aether::kernels::native_expert_grouped(L, cm.ptr(d_meta_), none, none, cm.dst(d_meta_), cm.tok(d_meta_), 1, 1,
-                                                   d_q8_, d_scratch_, d_out_, s, 1);
-        }
-        aether::kernels::scatter_rows_f32(d_out_, rows_map_, cm.out_row(d_meta_), 1, n_embd_, s, none);
-        loaded_.push_back(L);
-    }
-    // x / xq (pinned, portable, mapped) and the compact plan are read where they are, so the share never waits behind
-    // a slot copy on the card's copy engines; when groups + fetched_groups == 0, copy_q8_1_and_meta_if_active skips
-    // reading both arrays over PCIe completely.
-    aether::kernels::wait_word(go_map_, ++go_seq_, s);
-    if (use_exl3) {
-        const int x_words = (int) ((size_t) n_tok * (size_t) n_embd_);
-        aether::kernels::copy_q8_1_and_meta_if_active(x_map_, d_x_, x_words, meta_map_, d_meta_, cm.total_words,
-                                                      cm.count(meta_map_), cm.count(d_meta_), s);
-        aether::kernels::exl3_expert_grouped(L, cm.ptr(d_meta_), cm.start(d_meta_), cm.count(d_meta_), cm.dst(d_meta_),
-                                             cm.tok(d_meta_), cap, cap, d_x_, d_scratch_, d_out_, s,
-                                             std::min(cap, std::max<int64_t>(1, grid_groups)), L.swiglu_limit);
-    } else if (use_tile) {
-        aether::kernels::moe::rows_xh(L, x_map_, (int) n_tok, (uint16_t*) d_q8_, meta_map_, d_meta_, cm.total_words, s);
-        const aether::kernels::moe::TilePlan p{cm.ptr(d_meta_), cm.start(d_meta_), cm.count(d_meta_),
-                                               cm.dst(d_meta_), cm.tok(d_meta_), (int) cap};
-        aether::kernels::moe::gate_up_layout(L, (int) n_expert_, p, (const uint16_t*) d_q8_, (uint16_t*) d_scratch_, s);
-        aether::kernels::moe::down_layout(L, (int) n_expert_, p, (const uint16_t*) d_scratch_, d_out_, s);
-    } else {
-        if (use_q8) {
-            const int q8_words = (int) ((size_t) n_tok * (size_t) (n_embd_ / 32) * 36 / 4);
-            aether::kernels::copy_q8_1_and_meta_if_active(xq_map_, d_q8_, q8_words, meta_map_, d_meta_, cm.total_words,
-                                                          cm.count(meta_map_), cm.count(d_meta_), s);
-        } else {
-            aether::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, cm.total_words, s);
-        }
-        aether::kernels::native_expert_grouped(L, cm.ptr(d_meta_), cm.start(d_meta_), cm.count(d_meta_), cm.dst(d_meta_),
-                                               cm.tok(d_meta_), cap, cap, d_q8_, d_scratch_, d_out_, s,
-                                               std::min(cap, std::max<int64_t>(1, grid_groups)));
-    }
-    aether::kernels::scatter_rows_f32(d_out_, rows_map_, cm.out_row(d_meta_), cap, n_embd_, s, cm.count(d_meta_) + 1);
-    (void) cudaStreamQuery(s);   // submit armed kernels immediately under WDDM batching
-    armed_ = queued_ = true;
-    armed_tok_ = n_tok;
-    armed_k_ = k;
-    armed_cap_ = cap;
-    armed_L_ = L;
-    return true;
-}
-
-bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, std::string& err) {
-    if (!armed_) return true;
-    int groups = 0, rows = 0;
-    bool ok = plan(layer, ids, armed_tok_, armed_k_, kind, groups, rows, err, armed_cap_);
-    if (ok && scratch_used_ > 0) ok = plan_fetched(ids, armed_tok_ * armed_k_, kind, err);
-    // count[3] > 0 tells copy_q8_1_and_meta_if_active that either resident OR fetched peer work needs activations.
-    CompactMeta::make(armed_cap_).count(h_meta_)[3] = groups + fetched_groups_;
-    std::atomic_ref<uint32_t>(*go_).store(go_seq_, std::memory_order_release);   // the plan before the word
-    armed_ = false;
-    launched_rows_ = rows;
-    launched_direct_ = true;
-    return ok;
-}
-
-bool PeerExperts::open_scratch(int n, uint64_t bytes, std::string& err) {
-    On on(device_);
-    const uint64_t stride = (bytes + 255) / 256 * 256;
-    const bool ok = ck(cudaMalloc((void**) &scratch_base_, stride * (uint64_t) n), "scratch slots", err) &&
-                    ck(cudaStreamCreateWithFlags(&fetch_, cudaStreamNonBlocking), "fetch stream", err) &&
-                    ck(cudaEventCreateWithFlags(&fetch_ev_, cudaEventDisableTiming), "fetch event", err) &&
-                    ck(cudaHostAlloc(&h_fplan_, kPlanBufBytes, cudaHostAllocPortable | cudaHostAllocMapped), "fetched plan staging", err) &&
-                    ck(cudaHostGetDevicePointer(&fplan_map_, h_fplan_, 0), "mapped fetched plan", err) &&
-                    ck(cudaMalloc(&d_fplan_, kPlanBufBytes), "fetched plan", err);
-    if (!ok) return false;   // no slot to fetch into; close() frees what was taken
-    scratch_bytes_ = stride;
-    scratch_.assign((size_t) n, -1);
-    return true;
-}
-
-const uint8_t* PeerExperts::fetch(int64_t expert, const uint8_t* src, uint64_t bytes) {
-    if (scratch_used_ >= (int) scratch_.size() || bytes > scratch_bytes_) return nullptr;
-    const int s = scratch_used_++;
-    scratch_[(size_t) s] = expert;
-    uint8_t* dst = scratch_base_ + (uint64_t) s * scratch_bytes_;
-    On on(device_);
-    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, fetch_);
-    cudaEventRecord(fetch_ev_, fetch_);
-    (void) cudaStreamQuery(fetch_);   // submit fetch immediately: WDDM can hold queued work until queried, deadlocking stream_
-    return dst;
-}
-
-bool PeerExperts::fetched(int64_t expert) const {
-    for (int s = 0; s < scratch_used_; ++s)
-        if (scratch_[(size_t) s] == expert) return true;
-    return false;
-}
-
-bool PeerExperts::fetch_busy() const {
-    return scratch_used_ > 0 && fetch_ev_ != nullptr && cudaEventQuery(fetch_ev_) == cudaErrorNotReady;
-}
-
-bool PeerExperts::plan_fetched(const int32_t* ids, int64_t n, const int32_t* kind, std::string& err) {
-    const CompactMeta cm = CompactMeta::make(armed_cap_ > 0 ? armed_cap_ : n);
-    unsigned long long* m_ptr = cm.ptr(h_fplan_);
-    int32_t* m_start = cm.start(h_fplan_);
-    int32_t* m_dst = cm.dst(h_fplan_);
-    int32_t* m_tok = cm.tok(h_fplan_);
-    int32_t* m_count = cm.count(h_fplan_);
-    int32_t* m_out_row = cm.out_row(h_fplan_);
-    int groups = 0, rows = 0;
-    for (int64_t i = 0; kind && i < n; ++i) {
-        if (kind[i] != 3) continue;
-        bool seen = false;
-        for (int64_t j = 0; j < i && !seen; ++j) seen = kind[j] == 3 && ids[j] == ids[i];
-        if (seen) continue;
-        int s = 0;
-        while (s < scratch_used_ && scratch_[(size_t) s] != ids[i]) ++s;
-        if (s == scratch_used_) {
-            err = "peer experts: an entry was planned in a scratch slot that holds no such expert";
-            return false;
-        }
-        m_ptr[groups] = (unsigned long long) (scratch_base_ + (uint64_t) s * scratch_bytes_);
-        m_start[groups] = rows;
-        for (int64_t j = i; j < n; ++j)
-            if (kind[j] == 3 && ids[j] == ids[i]) {
-                m_dst[rows] = rows;
-                m_tok[rows] = (int32_t) (j / armed_k_);
-                m_out_row[rows] = (int32_t) j;
-                ++rows;
-            }
-        ++groups;
-    }
-    m_start[groups] = rows;
-    m_count[0] = groups;
-    m_count[1] = rows;
-    m_count[2] = 0;
-    m_count[3] = groups;
-    experts_ += groups;
-    entries_ += rows;
-    fetched_groups_ = groups;
-    fetched_rows_ = rows;
-    return true;
-}
-
-bool PeerExperts::run_fetched(std::string& err) {
-    if (fetched_rows_ == 0) return true;
-    On on(device_);
-    const cudaStream_t s = stream_;
-    const CompactMeta cm = CompactMeta::make(armed_cap_);
-    if (!ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched experts", err)) return false;
-    // the compact plan alone (no rows to quantize: the share left its activations on the card), read where it is
-    if (is_exl3_layout(armed_L_)) {
-        if (!exl3_ready_) {
-            err = "peer experts: fetched EXL3/STQ launch on card without EXL3 scratch allocation";
-            return false;
-        }
-        aether::kernels::copy_q8_1_and_meta_if_active(nullptr, nullptr, 0, fplan_map_, d_fplan_, cm.total_words,
-                                                      cm.count(fplan_map_), cm.count(d_fplan_), s);
-        aether::kernels::exl3_expert_grouped(armed_L_, cm.ptr(d_fplan_), cm.start(d_fplan_), cm.count(d_fplan_),
-                                             cm.dst(d_fplan_), cm.tok(d_fplan_), fetched_groups_, fetched_rows_,
-                                             d_x_, d_scratch_, d_out_, s, fetched_groups_, armed_L_.swiglu_limit);
-    } else if (tile_layer(armed_L_)) {
-        aether::kernels::moe::rows_xh(armed_L_, nullptr, 0, nullptr, fplan_map_, d_fplan_, cm.total_words, s);
-        const aether::kernels::moe::TilePlan p{cm.ptr(d_fplan_), cm.start(d_fplan_), cm.count(d_fplan_),
-                                               cm.dst(d_fplan_), cm.tok(d_fplan_), fetched_rows_};
-        aether::kernels::moe::gate_up_layout(armed_L_, (int) n_expert_, p, (const uint16_t*) d_q8_, (uint16_t*) d_scratch_, s);
-        aether::kernels::moe::down_layout(armed_L_, (int) n_expert_, p, (const uint16_t*) d_scratch_, d_out_, s);
-    } else {
-        aether::kernels::quantize_q8_1_rows_copy(nullptr, 0, n_embd_, nullptr, fplan_map_, d_fplan_, cm.total_words, s);
-        aether::kernels::native_expert_grouped(armed_L_, cm.ptr(d_fplan_), cm.start(d_fplan_), cm.count(d_fplan_),
-                                               cm.dst(d_fplan_), cm.tok(d_fplan_), fetched_groups_, fetched_rows_,
-                                               d_q8_, d_scratch_, d_out_, s, fetched_groups_);
-    }
-    aether::kernels::scatter_rows_f32(d_out_, rows_map_, cm.out_row(d_fplan_), fetched_rows_, n_embd_, s, cm.count(d_fplan_) + 1);
-    (void) cudaStreamQuery(s);
-    launched_rows_ += fetched_rows_;
-    queued_ = true;
-    fetched_groups_ = fetched_rows_ = 0;
-    return true;
-}
-
-bool PeerExperts::begin_v8_share(std::string& err) {
-    if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (queued_ && !idle(err)) return false;
-    if (scratch_used_ > 0 && fetch_ev_ != nullptr) {
-        On on(device_);
-        if (cudaEventQuery(fetch_ev_) == cudaErrorNotReady &&
-            !ck(cudaEventSynchronize(fetch_ev_), "scratch fetch sync", err))
-            return false;
-    }
-    scratch_used_ = 0;
-    fetched_groups_ = fetched_rows_ = 0;
-    launched_rows_ = 0;
-    launched_direct_ = true;
-    return true;
-}
-
-bool PeerExperts::launch_v8_exl3(const float* x, int64_t n_tok, const unsigned long long* grp_ptr, const int32_t* grp_start,
-                                 const int* grp_gu_type, const int* grp_d_type, int ng, const int32_t* ent_tok,
-                                 const int32_t* ent_out_row, int ne, float swiglu_limit, bool fetched, bool copy_x,
-                                 std::string& err) {
-    if (ng <= 0 || ne <= 0) return true;
-    if (!exl3_ready_) {
-        err = "peer experts: v8 EXL3 launch on card without EXL3 scratch allocation";
-        return false;
-    }
-    if (copy_x && (!x || n_tok <= 0 || n_tok > g_cap)) {
-        err = "peer experts: v8 activation batch out of range";
-        return false;
-    }
-    if (ng > g_cap || ne > g_cap || ng > kMetaMax || ne > kMetaMax) {
-        err = "peer experts: v8 window too large";
-        return false;
-    }
-    if (fetched && (!h_fplan_ || !d_fplan_ || !fplan_map_)) {
-        err = "peer experts: fetched v8 launch without open scratch slots";
-        return false;
-    }
-    if (!rows_map_) {
-        err = "peer experts: v8 launch requires open_plain mapped rows";
-        return false;
-    }
-    On on(device_);
-    const cudaStream_t s = stream_;
-    if (fetched && !ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched v8 experts", err)) return false;
-    if (copy_x && x != x_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-        x_host_ = x;
-    }
-    const size_t vec_bytes = aether::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
-    uint32_t vec_off[kMetaMax], dn_off[kMetaMax];
-    size_t up_off_of[kMetaMax];
-    for (int g = 0; g < ng; ++g) {
-        const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(grp_gu_type[g], grp_d_type[g], n_embd_, n_ff_);
-        if (lb.bytes == 0 || lb.bytes < vec_bytes) {
-            err = "peer experts: invalid EXL3/STQ expert type in v8 window";
-            return false;
-        }
-        vec_off[g] = (uint32_t) (lb.bytes - vec_bytes);
-        dn_off[g] = (uint32_t) lb.down_off;
-        up_off_of[g] = lb.up_off;
-    }
-    int32_t gu_idx[kMetaMax], d_idx[kMetaMax];
-    constexpr int kMaxRateBuckets = 32;
-    kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
-    int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
-    bool gdone[kMetaMax] = {}, ddone[kMetaMax] = {};
-    for (int g0 = 0; g0 < ng; ++g0) {
-        if (!gdone[g0]) {
-            if (n_gu >= kMaxRateBuckets) {
-                err = "peer experts: too many distinct STQ gate/up rates in v8 window";
-                return false;
-            }
-            const int t = grp_gu_type[g0];
-            const int off = gpos;
-            for (int g = g0; g < ng; ++g)
-                if (!gdone[g] && grp_gu_type[g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
-            gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
-        }
-        if (!ddone[g0]) {
-            if (n_d >= kMaxRateBuckets) {
-                err = "peer experts: too many distinct STQ down rates in v8 window";
-                return false;
-            }
-            const int t = grp_d_type[g0];
-            const int off = dpos;
-            for (int g = g0; g < ng; ++g)
-                if (!ddone[g] && grp_d_type[g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
-            d_b[n_d++] = {t, off, dpos - off, 0};
-        }
-    }
-    void* const h_buf = fetched ? h_fplan_ : h_meta_;
-    void* const d_buf = fetched ? d_fplan_ : d_meta_;
-    void* const m_buf = fetched ? fplan_map_ : meta_map_;
-    auto* hw = (uint32_t*) h_buf;
-    const int off_ptr = 4;
-    const int off_start = off_ptr + 2 * ng;
-    const int off_dst = off_start + ng + 1;
-    const int off_tok = off_dst + ne;
-    const int off_out_row = off_tok + ne;
-    const int off_vec = off_out_row + ne;
-    const int off_dn = off_vec + ng;
-    const int off_gui = off_dn + ng;
-    const int off_di = off_gui + ng;
-    const int total_words = off_di + ng;
-    if ((size_t) total_words * sizeof(uint32_t) > kPlanBufBytes) {
-        err = "peer experts: v8 plan exceeds staging buffer";
-        return false;
-    }
-    hw[0] = (uint32_t) ng;
-    hw[1] = (uint32_t) ne;
-    hw[2] = 0;
-    hw[3] = (uint32_t) ng;
-    std::memcpy(hw + off_ptr, grp_ptr, (size_t) ng * sizeof(unsigned long long));
-    std::memcpy(hw + off_start, grp_start, (size_t) (ng + 1) * sizeof(int32_t));
-    auto* h_dst = (int32_t*) (hw + off_dst);
-    for (int r = 0; r < ne; ++r) h_dst[r] = r;
-    std::memcpy(hw + off_tok, ent_tok, (size_t) ne * sizeof(int32_t));
-    std::memcpy(hw + off_out_row, ent_out_row, (size_t) ne * sizeof(int32_t));
-    std::memcpy(hw + off_vec, vec_off, (size_t) ng * sizeof(uint32_t));
-    std::memcpy(hw + off_dn, dn_off, (size_t) ng * sizeof(uint32_t));
-    std::memcpy(hw + off_gui, gu_idx, (size_t) ng * sizeof(int32_t));
-    std::memcpy(hw + off_di, d_idx, (size_t) ng * sizeof(int32_t));
-    std::atomic_thread_fence(std::memory_order_release);
-    const int x_words = copy_x ? (int) ((size_t) n_tok * (size_t) n_embd_) : 0;
-    try {
-        aether::kernels::copy_q8_1_and_meta_if_active(copy_x ? x_map_ : nullptr, copy_x ? d_x_ : nullptr, x_words,
-                                                      m_buf, d_buf, total_words,
-                                                      (const int32_t*) m_buf, (int32_t*) d_buf, s);
-        auto* dp = (uint32_t*) d_buf;
-        aether::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, (const unsigned long long*) (dp + off_ptr),
-                                                (const int32_t*) (dp + off_start), (const int32_t*) dp,
-                                                (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
-                                                dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
-                                                (const int32_t*) (dp + off_di), d_b, n_d, ne, d_x_, d_scratch_, d_out_, s,
-                                                swiglu_limit);
-        aether::kernels::scatter_rows_f32(d_out_, rows_map_, (const int32_t*) (dp + off_out_row), ne, n_embd_, s);
-        (void) cudaStreamQuery(s);   // flush to WDDM immediately so peer compute overlaps with primary GPU and CPU
-    } catch (const std::exception& e) {
-        err = std::string("peer experts: v8 exl3 launch: ") + e.what();
-        return false;
-    }
-    experts_ += ng;
-    entries_ += ne;
-    launched_rows_ += ne;
-    launched_direct_ = true;
-    queued_ = true;
-    return true;
-}
-
-bool PeerExperts::set_v8_descs(const kernels::Exl3ExpertDesc* descs, int64_t n_layers, int64_t n_expert,
-                               std::string& err) {
-    if (!descs || n_layers <= 0 || n_expert <= 0 || device_ < 0) return true;
-    On on(device_);
-    if (d_v8_descs_) {
-        cudaFree(d_v8_descs_);
-        d_v8_descs_ = nullptr;
-    }
-    const size_t bytes = (size_t) n_layers * (size_t) n_expert * sizeof(kernels::Exl3ExpertDesc);
-    if (!ck(cudaMalloc((void**) &d_v8_descs_, bytes), "v8 descriptors", err) ||
-        !ck(cudaMemcpy(d_v8_descs_, descs, bytes, cudaMemcpyHostToDevice), "v8 descriptors copy", err)) {
-        if (d_v8_descs_) {
-            cudaFree(d_v8_descs_);
-            d_v8_descs_ = nullptr;
-        }
-        return false;
-    }
-    v8_descs_layers_ = n_layers;
-    v8_descs_experts_ = n_expert;
-    return true;
-}
-
-bool PeerExperts::launch_v8_exl3_dev(int64_t layer, const float* x, int64_t n_tok, const unsigned long long* grp_ptr,
-                                     const int32_t* grp_start, int ng, const int32_t* ent_tok,
-                                     const int32_t* ent_out_row, const int32_t* ent_eid, int ne, float swiglu_limit,
-                                     bool fetched, bool copy_x, std::string& err) {
-    if (ng <= 0 || ne <= 0) return true;
-    if (!exl3_ready_ || !d_v8_descs_ || layer < 0 || layer >= v8_descs_layers_) {
-        err = "peer experts: v8_dev EXL3 launch without descriptors or scratch";
-        return false;
-    }
-    if (copy_x && (!x || n_tok <= 0 || n_tok > g_cap)) {
-        err = "peer experts: v8_dev activation batch out of range";
-        return false;
-    }
-    if (ng > g_cap || ne > g_cap || ng > kMetaMax || ne > kMetaMax) {
-        err = "peer experts: v8_dev window too large";
-        return false;
-    }
-    if (fetched && (!h_fplan_ || !d_fplan_ || !fplan_map_)) {
-        err = "peer experts: fetched v8_dev launch without open scratch slots";
-        return false;
-    }
-    if (!rows_map_) {
-        err = "peer experts: v8_dev launch requires open_plain mapped rows";
-        return false;
-    }
-    On on(device_);
-    const cudaStream_t s = stream_;
-    if (fetched && !ck(cudaStreamWaitEvent(s, fetch_ev_, 0), "fetched v8_dev experts", err)) return false;
-    if (copy_x && x != x_host_) {
-        if (!ck(cudaHostGetDevicePointer((void**) &x_map_, const_cast<float*>(x), 0), "mapped activations", err)) return false;
-        x_host_ = x;
-    }
-    void* const h_buf = fetched ? h_fplan_ : h_meta_;
-    void* const d_buf = fetched ? d_fplan_ : d_meta_;
-    void* const m_buf = fetched ? fplan_map_ : meta_map_;
-    auto* hw = (uint32_t*) h_buf;
-    // Layout: [count[4] | ptr(2*ng) | start(ng+1) | dst(ne) | tok(ne) | out_row(ne) | eid(ne)]
-    const int off_ptr = 4;
-    const int off_start = off_ptr + 2 * ng;
-    const int off_dst = off_start + ng + 1;
-    const int off_tok = off_dst + ne;
-    const int off_out_row = off_tok + ne;
-    const int off_eid = off_out_row + ne;
-    const int total_words = off_eid + ne;
-    if ((size_t) total_words * sizeof(uint32_t) > kPlanBufBytes) {
-        err = "peer experts: v8_dev plan exceeds staging buffer";
-        return false;
-    }
-    hw[0] = (uint32_t) ng;
-    hw[1] = (uint32_t) ne;
-    hw[2] = 0;
-    hw[3] = (uint32_t) ng;
-    std::memcpy(hw + off_ptr, grp_ptr, (size_t) ng * sizeof(unsigned long long));
-    std::memcpy(hw + off_start, grp_start, (size_t) (ng + 1) * sizeof(int32_t));
-    auto* h_dst = (int32_t*) (hw + off_dst);
-    for (int r = 0; r < ne; ++r) h_dst[r] = r;
-    std::memcpy(hw + off_tok, ent_tok, (size_t) ne * sizeof(int32_t));
-    std::memcpy(hw + off_out_row, ent_out_row, (size_t) ne * sizeof(int32_t));
-    std::memcpy(hw + off_eid, ent_eid, (size_t) ne * sizeof(int32_t));
-    std::atomic_thread_fence(std::memory_order_release);
-    const int x_words = copy_x ? (int) ((size_t) n_tok * (size_t) n_embd_) : 0;
-    try {
-        aether::kernels::copy_q8_1_and_meta_if_active(copy_x ? x_map_ : nullptr, copy_x ? d_x_ : nullptr, x_words,
-                                                      m_buf, d_buf, total_words,
-                                                      (const int32_t*) m_buf, (int32_t*) d_buf, s);
-        auto* dp = (uint32_t*) d_buf;
-        const kernels::Exl3ExpertDesc* layer_descs = d_v8_descs_ + (size_t) layer * (size_t) v8_descs_experts_;
-        {
-            aether::kernels::PdlScope pdl(true, false);
-            aether::kernels::exl3_expert_grouped_v8_dev(
-                n_embd_, n_ff_, layer_descs, (const int32_t*) (dp + off_eid),
-                (const unsigned long long*) (dp + off_ptr), (const int32_t*) (dp + off_start),
-                (const int32_t*) dp, (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
-                ng, ne, d_x_, d_scratch_, d_out_, s, ng, swiglu_limit);
-        }
-        aether::kernels::scatter_rows_f32(d_out_, rows_map_, (const int32_t*) (dp + off_out_row), ne, n_embd_, s);
-        (void) cudaStreamQuery(s);
-    } catch (const std::exception& e) {
-        err = std::string("peer experts: v8_dev exl3 launch: ") + e.what();
-        return false;
-    }
-    experts_ += ng;
-    entries_ += ne;
-    launched_rows_ += ne;
-    launched_direct_ = true;
-    queued_ = true;
-    return true;
-}
-
-bool PeerExperts::run_prefill_v8_exl3(int64_t layer, const float* h_x, int T, const unsigned long long* grp_ptr,
-                                      const int32_t* grp_start, const int* grp_gu_type, const int* grp_d_type, int ng,
-                                      const int32_t* ent_tok, const int32_t* ent_eid, int ne, float swiglu_limit,
-                                      float* h_out_rows, std::string& err) {
-    if (ng <= 0 || ne <= 0) return true;
-    if (!exl3_ready_) {
-        err = "peer experts: prefill v8 EXL3 on card without EXL3 scratch";
-        return false;
-    }
-    if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
-    if (queued_ && !idle(err)) return false;
-    On on(device_);
-    const cudaStream_t s = stream_;
-    if (T > prefill_x_cap_) {
-        if (d_prefill_x_) {
-            cudaFree(d_prefill_x_);
-            d_prefill_x_ = nullptr;
-            prefill_x_cap_ = 0;
-        }
-        if (!ck(cudaMalloc((void**) &d_prefill_x_, (size_t) T * (size_t) n_embd_ * sizeof(float)),
-                "prefill activation buffer", err))
-            return false;
-        prefill_x_cap_ = T;
-    }
-    if (!ck(cudaMemcpyAsync(d_prefill_x_, h_x, (size_t) T * (size_t) n_embd_ * sizeof(float), cudaMemcpyHostToDevice, s),
-            "prefill activations H2D", err))
-        return false;
-    const int64_t max_sub = std::min<int64_t>(g_cap, kMetaMax);
-    const bool use_dev = d_v8_descs_ != nullptr && ent_eid != nullptr && layer >= 0 && layer < v8_descs_layers_;
-    const size_t vec_bytes = aether::kernels::cpu::exl3_vec_bytes(n_embd_, n_ff_);
-    size_t meta_off = 0;   // byte offset inside h_meta_ / d_meta_ (multiple non-overlapping plans before syncing)
-
-    // Flatten into sub-batches of <= max_sub groups and <= max_sub entries (splitting any single expert > max_sub rows).
-    std::vector<unsigned long long> s_ptr;
-    std::vector<int32_t> s_start, s_tok, s_eid;
-    std::vector<int> s_gu, s_d;
-    s_ptr.reserve((size_t) max_sub);
-    s_start.reserve((size_t) max_sub + 1);
-    s_tok.reserve((size_t) max_sub);
-    s_eid.reserve((size_t) max_sub);
-    s_gu.reserve((size_t) max_sub);
-    s_d.reserve((size_t) max_sub);
-
-    int out_base = 0;
-    auto flush_sub = [&]() -> bool {
-        const int sng = (int) s_ptr.size();
-        const int sne = (int) s_tok.size();
-        if (sng == 0 || sne == 0) return true;
-        s_start.push_back(sne);
-        const int off_ptr = 4;
-        const int off_start = off_ptr + 2 * sng;
-        const int off_dst = off_start + sng + 1;
-        const int off_tok = off_dst + sne;
-        int total_words = 0;
-        if (use_dev) {
-            total_words = off_tok + sne + sne;   // + eid(sne)
-        } else {
-            total_words = off_tok + sne + 4 * sng;   // + vec, dn, gui, di
-        }
-        const size_t plan_bytes = (((size_t) total_words * sizeof(uint32_t)) + 63u) & ~size_t(63u);
-        if (plan_bytes > kPlanBufBytes) {
-            err = "peer experts: prefill sub-batch plan exceeds staging buffer";
-            return false;
-        }
-        if (meta_off + plan_bytes > kPlanBufBytes) {
-            if (!ck(cudaStreamSynchronize(s), "prefill plan wrap sync", err)) return false;
-            meta_off = 0;
-        }
-        auto* hw = (uint32_t*) ((uint8_t*) h_meta_ + meta_off);
-        auto* dp = (uint32_t*) ((uint8_t*) d_meta_ + meta_off);
-        hw[0] = (uint32_t) sng;
-        hw[1] = (uint32_t) sne;
-        hw[2] = 0;
-        hw[3] = (uint32_t) sng;
-        std::memcpy(hw + off_ptr, s_ptr.data(), (size_t) sng * sizeof(unsigned long long));
-        std::memcpy(hw + off_start, s_start.data(), (size_t) (sng + 1) * sizeof(int32_t));
-        auto* h_dst = (int32_t*) (hw + off_dst);
-        for (int r = 0; r < sne; ++r) h_dst[r] = r;
-        std::memcpy(hw + off_tok, s_tok.data(), (size_t) sne * sizeof(int32_t));
-        if (use_dev) {
-            const int off_eid = off_tok + sne;
-            std::memcpy(hw + off_eid, s_eid.data(), (size_t) sne * sizeof(int32_t));
-            if (!ck(cudaMemcpyAsync(dp, hw, (size_t) total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, s),
-                    "prefill v8_dev plan H2D", err))
-                return false;
-            const kernels::Exl3ExpertDesc* layer_descs = d_v8_descs_ + (size_t) layer * (size_t) v8_descs_experts_;
-            aether::kernels::PdlScope pdl(true, false);
-            aether::kernels::exl3_expert_grouped_v8_dev(
-                n_embd_, n_ff_, layer_descs, (const int32_t*) (dp + off_eid),
-                (const unsigned long long*) (dp + off_ptr), (const int32_t*) (dp + off_start),
-                (const int32_t*) dp, (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
-                sng, sne, d_prefill_x_, d_scratch_, d_out_, s, sng, swiglu_limit);
-        } else {
-            uint32_t vec_off[kMetaMax], dn_off[kMetaMax];
-            size_t up_off_of[kMetaMax];
-            for (int g = 0; g < sng; ++g) {
-                const kernels::NativeExpertLayout lb = kernels::exl3_expert_layout(s_gu[(size_t) g], s_d[(size_t) g], n_embd_, n_ff_);
-                if (lb.bytes == 0 || lb.bytes < vec_bytes) {
-                    err = "peer experts: invalid EXL3/STQ expert type in prefill sub-batch";
-                    return false;
-                }
-                vec_off[g] = (uint32_t) (lb.bytes - vec_bytes);
-                dn_off[g] = (uint32_t) lb.down_off;
-                up_off_of[g] = lb.up_off;
-            }
-            int32_t gu_idx[kMetaMax], d_idx[kMetaMax];
-            constexpr int kMaxRateBuckets = 32;
-            kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
-            int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
-            bool gdone[kMetaMax] = {}, ddone[kMetaMax] = {};
-            for (int g0 = 0; g0 < sng; ++g0) {
-                if (!gdone[g0]) {
-                    if (n_gu >= kMaxRateBuckets) {
-                        err = "peer experts: too many distinct STQ gate/up rates in prefill sub-batch";
-                        return false;
-                    }
-                    const int t = s_gu[(size_t) g0], off = gpos;
-                    for (int g = g0; g < sng; ++g)
-                        if (!gdone[g] && s_gu[(size_t) g] == t) { gdone[g] = true; gu_idx[gpos++] = g; }
-                    gu_b[n_gu++] = {t, off, gpos - off, up_off_of[g0]};
-                }
-                if (!ddone[g0]) {
-                    if (n_d >= kMaxRateBuckets) {
-                        err = "peer experts: too many distinct STQ down rates in prefill sub-batch";
-                        return false;
-                    }
-                    const int t = s_d[(size_t) g0], off = dpos;
-                    for (int g = g0; g < sng; ++g)
-                        if (!ddone[g] && s_d[(size_t) g] == t) { ddone[g] = true; d_idx[dpos++] = g; }
-                    d_b[n_d++] = {t, off, dpos - off, 0};
-                }
-            }
-            const int off_vec = off_tok + sne;
-            const int off_dn = off_vec + sng;
-            const int off_gui = off_dn + sng;
-            const int off_di = off_gui + sng;
-            std::memcpy(hw + off_vec, vec_off, (size_t) sng * sizeof(uint32_t));
-            std::memcpy(hw + off_dn, dn_off, (size_t) sng * sizeof(uint32_t));
-            std::memcpy(hw + off_gui, gu_idx, (size_t) sng * sizeof(int32_t));
-            std::memcpy(hw + off_di, d_idx, (size_t) sng * sizeof(int32_t));
-            if (!ck(cudaMemcpyAsync(dp, hw, (size_t) total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, s),
-                    "prefill v8 plan H2D", err))
-                return false;
-            aether::kernels::exl3_expert_grouped_v8(
-                n_embd_, n_ff_, (const unsigned long long*) (dp + off_ptr),
-                (const int32_t*) (dp + off_start), (const int32_t*) dp,
-                (const int32_t*) (dp + off_dst), (const int32_t*) (dp + off_tok),
-                dp + off_vec, dp + off_dn, (const int32_t*) (dp + off_gui), gu_b, n_gu,
-                (const int32_t*) (dp + off_di), d_b, n_d, sne, d_prefill_x_, d_scratch_, d_out_, s, swiglu_limit);
-        }
-        if (!ck(cudaMemcpyAsync(h_out_rows + (size_t) out_base * (size_t) n_embd_, d_out_,
-                                (size_t) sne * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, s),
-                "prefill outputs D2H", err))
-            return false;
-        meta_off += plan_bytes;
-        out_base += sne;
-        s_ptr.clear();
-        s_start.clear();
-        s_tok.clear();
-        s_eid.clear();
-        s_gu.clear();
-        s_d.clear();
-        return true;
-    };
-
-    try {
-        for (int g = 0; g < ng; ++g) {
-            int r = grp_start[g];
-            const int r_end = grp_start[g + 1];
-            while (r < r_end) {
-                const int64_t avail_r = max_sub - (int64_t) s_tok.size();
-                if (avail_r <= 0 || (int64_t) s_ptr.size() >= max_sub) {
-                    if (!flush_sub()) return false;
-                    continue;
-                }
-                const int take = (int) std::min<int64_t>((int64_t) (r_end - r), avail_r);
-                s_ptr.push_back(grp_ptr[g]);
-                s_start.push_back((int32_t) s_tok.size());
-                if (grp_gu_type) s_gu.push_back(grp_gu_type[g]);
-                if (grp_d_type) s_d.push_back(grp_d_type[g]);
-                for (int k = 0; k < take; ++k) {
-                    s_tok.push_back(ent_tok[r + k]);
-                    if (ent_eid) s_eid.push_back(ent_eid[r + k]);
-                }
-                r += take;
-            }
-        }
-        if (!flush_sub()) return false;
-    } catch (const std::exception& e) {
-        err = std::string("peer experts: prefill v8 exl3: ") + e.what();
-        return false;
-    }
-    return ck(cudaStreamSynchronize(s), "prefill v8 sync", err);
-}
-
-bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids,
-                                int64_t n_tok, int64_t k, const int32_t* kind, std::string& err, float* out) {
-    const bool direct = out != nullptr;
-    launched_direct_ = false;
-    launched_rows_ = 0;
-    int groups = 0, rows = 0;
-    if (!plan(layer, ids, n_tok, k, kind, groups, rows, err)) return false;
-    if (groups == 0) return true;
-    launched_rows_ = rows;
-    On on(device_);
-    const cudaStream_t s = stream_;
-    // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
-    if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
-    if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
-        !ck(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(Meta), cudaMemcpyHostToDevice, s), "plan", err))
-        return false;
-    Meta* dm = (Meta*) d_meta_;
-    if (is_exl3_layout(L)) {
-        if (!exl3_ready_) {
-            err = "peer experts: EXL3/STQ launch on card without EXL3 scratch allocation";
-            return false;
-        }
-        aether::kernels::exl3_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows,
-                                             d_x_, d_scratch_, d_out_, s, groups, L.swiglu_limit);
-    } else if (tile_layer(L)) {
-        aether::kernels::moe::rows_xh(L, d_x_, (int) n_tok, (uint16_t*) d_q8_, nullptr, nullptr, 0, s);
-        tile_experts(L, (int) n_expert_, dm, rows, d_q8_, d_scratch_, d_out_, s);
-    } else {
-        aether::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s);
-        aether::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
-        aether::kernels::native_expert_grouped(L, dm->ptr, dm->start, dm->count, dm->dst, dm->tok, groups, rows, d_q8_,
-                                               d_scratch_, d_out_, s);
-        aether::kernels::native_grouped_set_mma_hint(false);
-    }
-    if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
-        try {
-            aether::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, n_embd_, s);
-        } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
-        launched_direct_ = true;
-        return true;
-    }
-    return ck(cudaMemcpyAsync(h_out_, d_out_, (size_t) rows * n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, s),
-              "results", err);
-}
-
 bool PeerExperts::idle(std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     {
         On on(device_);
-        // spin briefly on the stream, then yield and kick fetch_ if needed so WDDM never starves
+        // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
-        unsigned spins = 0;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
-            if (++spins < 256u) {
-                aether::platform::cpu_relax();
-            } else {
-                if ((spins & 255u) == 0u && scratch_used_ > 0 && fetch_ != nullptr)
-                    (void) cudaStreamQuery(fetch_);
-                std::this_thread::yield();
-            }
         }
         if (!ck(e, "finish", err)) return false;
     }
@@ -1312,7 +440,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         inflight.assign((size_t) (n_layers_ * n_expert_), 0);
         for (const auto& p : pending_) inflight[(size_t) p.first] = 1;
     }
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
     std::vector<Swap> swaps;
     std::vector<std::pair<float, int32_t>> cand, vict;
@@ -1322,16 +450,12 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const float* u = usage + l * n_expert_;
         const int32_t* r0 = res0 + l * n_expert_;
         const int32_t* r1 = res_.data() + l * n_expert_;
-        const bool mix_fp4_mx8 = lay.is_per_expert_fp4_mx8(l);
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e) {
             if (r1[e] >= 0) {
                 // A second copy serves no extra routes while another tier covers this expert.
                 if (!hold_[(size_t) (l * n_expert_ + e)]) vict.emplace_back(r0[e] >= 0 ? -1.0f : u[e], e);
             }
-            else if (r0[e] < 0 && u[e] >= 2.0f && (inflight.empty() || !inflight[(size_t) (l * n_expert_ + e)])) {
-                if (mix_fp4_mx8 && lay.gu_type(l, e) == 46) continue;
-                cand.emplace_back(u[e], e);
-            }
+            else if (r0[e] < 0 && u[e] >= 2.0f && (inflight.empty() || !inflight[(size_t) (l * n_expert_ + e)])) cand.emplace_back(u[e], e);
         }
         if (cand.empty() || vict.empty()) continue;
         std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -1340,7 +464,6 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
                           [](auto& a, auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < nc; ++i) {
             if (cand[i].first < vict[i].first + 1.5f) break;
-            if (lay.blob_size(l, cand[i].second) != lay.blob_size(l, vict[i].second)) continue;
             swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
         }
     }
@@ -1357,9 +480,9 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
             uint64_t off = kHasPlace;
             if (!fsrc_->has_resident(s.layer, s.out)) {
-                uint8_t* dst = fsrc_->spare_take(s.layer, off, s.out);
+                uint8_t* dst = fsrc_->spare_take(s.layer, off);
                 if (dst == nullptr) continue;
-                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_size(s.layer, s.out),
+                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
                     fsrc_->spare_return(s.layer, off);
                     return false;
@@ -1367,28 +490,21 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             }
             evicting_.push_back({s.layer, s.in, s.out, slot, off});
         }
-        if (evicting_.empty()) return true;
-        const bool rec_ok = ck(cudaEventRecord(evict_ev_, refill_), "evict event", err);
-        if (rec_ok) (void) cudaStreamQuery(refill_);
-        return rec_ok;
+        return evicting_.empty() || ck(cudaEventRecord(evict_ev_, refill_), "evict event", err);
     }
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
-        if (slot < 0 || slot >= cache_.slots() || b == nullptr) continue;
-        const int64_t sz = (int64_t) lay.blob_size(s.layer, s.in);
-        if (sz > cache_.bytes_of((int64_t) slot + 1) - cache_.bytes_of((int64_t) slot)) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) sz, cudaMemcpyHostToDevice,
+        if (slot < 0 || b == nullptr) continue;
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
-    const bool rec_ok = ck(cudaEventRecord(refill_ev_, refill_), "refill event", err);
-    if (rec_ok) (void) cudaStreamQuery(refill_);
-    return rec_ok;
+    return ck(cudaEventRecord(refill_ev_, refill_), "refill event", err);
 }
 
 std::vector<size_t> PeerExperts::incoming() const {
@@ -1435,28 +551,21 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
         if (x.slot == slot) { ++refill_skips_.source_in_flight; return true; }  // issue_pending retires its victim
         if (x.layer == lout && x.in == out) { ++refill_skips_.destination_in_flight; return true; }
     }
-    const auto& lay = aether::kernels::cpu::expert_layout();
-    if (lay.blob_size(layer, in) != lay.blob_size(lout, out)) return true;
-    if (lay.is_per_expert_fp4_mx8(lout) && lay.gu_type(lout, out) == 46) return true;
-    if (slot >= cache_.slots() ||
-        (int64_t) lay.blob_size(lout, out) > cache_.bytes_of((int64_t) slot + 1) - cache_.bytes_of((int64_t) slot))
-        return true;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
-    if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_size(lout, out), cudaMemcpyHostToDevice,
+    if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_bytes(lout), cudaMemcpyHostToDevice,
                             refill_), "reassign", err))
         return false;
     res_[i_in] = kNotResident;
     pending_.emplace_back((int32_t) i_out, slot);
     ++swaps_;
-    const bool rec_ok = ck(cudaEventRecord(refill_ev_, refill_), "reassign event", err);
-    if (rec_ok) (void) cudaStreamQuery(refill_);
-    return rec_ok;
+    return ck(cudaEventRecord(refill_ev_, refill_), "reassign event", err);
 }
 
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) aether::kernels::cpu::expert_layout().blob_size(layer, expert),
+    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
                                   stream), "copy to the primary", err);
 }
 
@@ -1475,33 +584,17 @@ bool PeerExperts::lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& 
 
 bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
     if (lent.empty()) return true;
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     for (const auto& [i, slot] : lent) {
-        const int64_t l = (int64_t) i / n_expert_, e = (int64_t) i % n_expert_;
-        if (slot < 0 || slot >= cache_.slots()) {
-            err = "peer experts: give back slot out of range";
-            return false;
-        }
-        if (lay.is_per_expert_fp4_mx8(l) && lay.gu_type(l, e) == 46) {
-            err = "peer experts: cannot place MXFP8 expert into NVFP4 peer slot";
-            return false;
-        }
-        const int64_t cap = cache_.bytes_of((int64_t) slot + 1) - cache_.bytes_of((int64_t) slot);
-        const int64_t sz = (int64_t) lay.blob_size(l, e);
-        if (sz > cap) {
-            err = "peer experts: expert blob exceeds peer slot capacity";
-            return false;
-        }
+        const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) sz, cudaMemcpyHostToDevice, refill_),
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
                 "give back", err))
             return false;
     }
-    const bool rec_ok = ck(cudaEventRecord(refill_ev_, refill_), "give back event", err);
-    if (rec_ok) (void) cudaStreamQuery(refill_);
-    return rec_ok;
+    return ck(cudaEventRecord(refill_ev_, refill_), "give back event", err);
 }
 
 bool PeerExperts::give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err) {
@@ -1521,37 +614,25 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to place from"; return false; }
     if (!asleep_.empty()) { err = "peer experts: the tier is asleep"; return false; }
     apply_pending(true);
-    const auto& lay = aether::kernels::cpu::expert_layout();
     std::vector<int32_t> holder((size_t) cache_.slots(), -1);   // slot -> residency index
     for (size_t i = 0; i < res_.size(); ++i)
         if (res_[i] >= 0 && res_[i] < (int32_t) holder.size()) holder[(size_t) res_[i]] = (int32_t) i;
-    std::vector<uint8_t> used_slot(holder.size(), 0);
-    std::vector<uint8_t> used_exp(res_.size(), 0);
     std::vector<std::pair<int32_t, int32_t>> change;
-    for (const auto& [slot, i] : want) {
-        if (slot < 0 || slot >= (int32_t) holder.size() || i < 0 || (size_t) i >= res_.size()) continue;
-        if (holder[(size_t) slot] == i || used_slot[(size_t) slot] || used_exp[(size_t) i]) continue;
-        const int64_t l = (int64_t) i / n_expert_, e = (int64_t) i % n_expert_;
-        // Mixed v8 peer tiles run high-occupancy NVFP4; never place MXFP8 or oversized blobs into a peer slot.
-        if (lay.is_per_expert_fp4_mx8(l) && lay.gu_type(l, e) == 46) continue;
-        const int64_t cap = cache_.bytes_of((int64_t) slot + 1) - cache_.bytes_of((int64_t) slot);
-        if ((int64_t) lay.blob_size(l, e) > cap) continue;
-        if (src_->blob(l, e) == nullptr) continue;
-        used_slot[(size_t) slot] = 1;
-        used_exp[(size_t) i] = 1;
-        change.emplace_back(slot, i);
-    }
+    for (const auto& [slot, i] : want)
+        if (slot >= 0 && slot < (int32_t) holder.size() && i >= 0 && (size_t) i < res_.size() && holder[(size_t) slot] != i)
+            change.emplace_back(slot, i);
     for (const auto& [slot, i] : change) {   // every expert leaving or changing slot stops being resident first
         if (holder[(size_t) slot] >= 0) res_[(size_t) holder[(size_t) slot]] = kNotResident;
         if (res_[(size_t) i] >= 0) res_[(size_t) i] = kNotResident;
     }
-    if (change.empty()) return true;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     std::vector<std::pair<int32_t, int32_t>> done;
     for (const auto& [slot, i] : change) {
-        const int64_t l = (int64_t) i / n_expert_, e = (int64_t) i % n_expert_;
+        const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
+        if (b == nullptr) continue;
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
                 "place", err))
             return false;
         done.emplace_back(slot, i);
@@ -1564,24 +645,15 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
 }
 
 bool PeerExperts::sleep(std::string& err) {
-    if (!asleep_.empty()) {   // asleep already; a wake that failed may have mapped segments again: they go back too
-        On on(device_);
-        return cache_.shrink(0, err);
-    }
+    if (!asleep_.empty()) return true;
     if (fsrc_ != nullptr) { err = "peer experts: an exclusive tier has no RAM copy to come back from"; return false; }
     if (!cache_.segmented()) { err = "peer experts: the tier is one allocation"; return false; }
     apply_pending(true);
     if (!lend(0, asleep_, err)) return false;
     On on(device_);
     if (cache_.shrink(0, err)) return true;
-    // a refused release may have unmapped the tail's segments before it: the memory mapped again holds nothing, so every
-    // expert is copied back. A failure here leaves the tier asleep (nothing resident) until the next wake.
-    std::string e2;
-    if (!cache_.grow(std::numeric_limits<int64_t>::max(), e2) || !give_back(asleep_, e2) || !give_back_wait(asleep_, e2)) {
-        (void) cudaStreamSynchronize(refill_);   // copies already queued still read the RAM the caller unregisters next
-        (void) cudaGetLastError();
-        err += "; the tier stays asleep: " + e2;
-    }
+    std::string e2;   // the slots kept their bytes: they are the tier again
+    give_back_wait(asleep_, e2);
     return false;
 }
 
@@ -1595,12 +667,12 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
     // every source and destination looked up here: the thread only copies
     struct Copy { const uint8_t* src; uint8_t* dst; uint64_t bytes; };
     std::vector<Copy> copies;
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const auto& [i, slot] : asleep_) {
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_size(l, e)});
+        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_bytes(l)});
     }
     std::sort(copies.begin(), copies.end(),
               [](const Copy& x, const Copy& y) { return std::less<const uint8_t*>()(x.src, y.src); });
@@ -1639,7 +711,7 @@ bool PeerExperts::issue_pending(bool wait) {
     if (wait) cudaEventSynchronize(evict_ev_);
     else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
     // the victims are in RAM now: they are computed from there while their slots take the incoming experts
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const Evict& x : evicting_) {
         const bool placed = x.off == kHasPlace;
         // the slot may have been reassigned or its victim promoted since the round was planned
@@ -1653,9 +725,9 @@ bool PeerExperts::issue_pending(bool wait) {
             continue;
         }
         if (b == nullptr ||
-            cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_size(x.layer, x.in), cudaMemcpyHostToDevice,
+            cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_bytes(x.layer), cudaMemcpyHostToDevice,
                             refill_) != cudaSuccess) {
-            aether::log::warn("aether", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
+            basalt::log::warn("basalt", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
                          (int) x.in);
             continue;
         }
@@ -1664,10 +736,7 @@ bool PeerExperts::issue_pending(bool wait) {
         ++swaps_;
     }
     evicting_.clear();
-    if (pending_.empty()) return true;
-    const bool rec_ok = cudaEventRecord(refill_ev_, refill_) == cudaSuccess;
-    if (rec_ok) (void) cudaStreamQuery(refill_);
-    return rec_ok;
+    return pending_.empty() || cudaEventRecord(refill_ev_, refill_) == cudaSuccess;
 }
 
 void PeerExperts::apply_pending(bool wait) {
@@ -1685,4 +754,4 @@ void PeerExperts::apply_pending(bool wait) {
     pending_.clear();
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

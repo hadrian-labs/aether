@@ -23,8 +23,9 @@
 // DeepSeek-V4.1 wo_a for decode: all 8 groups (and every token) of the block-diagonal projection in one launch.
 // Each output row runs the arithmetic of native_q5_k_mmvq / native_q6_k_mmvq / native_q8_0_mmvq with one column
 // (same q8_1 activation, same per-block order, same cross-warp and shuffle reduction), so the results are bitwise equal.
-#include "aether/kernels/dp4a.hpp"
-#include "aether/models/deepseek41/attn.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
 
 #include <cuda_fp16.h>
@@ -34,7 +35,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 namespace {
 
 constexpr int QK = 256;
@@ -294,6 +295,11 @@ void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStrea
 }  // namespace
 
 bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream) {
+    if (type == 46) {
+        if (n_tokens < 1) throw std::invalid_argument("wo_a_grouped: tokens");
+        kernels::native_mxfp8_mmvq_grouped(wo_a, xq, oa, kAttnGroupIn, kAttnOutRank, kAttnGroups, n_tokens, stream);
+        return true;
+    }
     const auto s = static_cast<cudaStream_t>(stream);
     if (type != 14 && type != 13 && type != 8) return false;
     if (n_tokens < 1 || n_tokens > 8) throw std::invalid_argument("wo_a_grouped: tokens");
@@ -304,4 +310,4 @@ bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_t
     return true;
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

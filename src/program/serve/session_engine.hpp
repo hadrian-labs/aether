@@ -2,12 +2,12 @@
 #pragma once
 
 #include "request.hpp"
-#include "aether/model/adapter.hpp"
+#include "basalt/model/adapter.hpp"
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
 /// Serves until QUIT or stdin closes; returns the process exit code.
-int run_session(CommonOptions& o, aether::core::ModelFile& file, const aether::model::ModelAdapter& adapter,
-                aether::model::Started& started);
+int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
+                basalt::model::Started& started);
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

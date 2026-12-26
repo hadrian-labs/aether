@@ -2,12 +2,12 @@
 // check it without linking the model.
 #pragma once
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/model/adapter.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <string>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 
 /// The architecture name the GGUF metadata (and so the pack's `gguf_kv`) carries.
 inline constexpr const char* kGgufArch = "hy_v4_flash";
@@ -44,4 +44,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

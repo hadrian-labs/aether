@@ -12,8 +12,8 @@
 #include <string>
 #include <vector>
 
-using namespace aether;
-using namespace aether::models::inkling2;
+using namespace basalt;
+using namespace basalt::models::inkling2;
 
 namespace {
 

@@ -1,8 +1,8 @@
 // DeepSeek-V4.1 vision encoder on one CUDA device. Weights stay bf16 as stored; the residual stream, attention scores
 // and aligner output are fp32; the inputs of the products are bf16. Attention runs one head at a time as two products
 // around a row softmax. The graph follows llama.cpp's mtmd deepseek4v encoder (MIT).
-#include "aether/core/device_copy.hpp"
-#include "aether/models/deepseek41/vision.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/models/deepseek41/vision.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 
 namespace {
 
@@ -173,14 +173,14 @@ struct VisionEncoder::Impl {
 
     // A failed cudaMalloc stays the thread's last error, which the next launch check would read as its own: it is cleared.
     template <class T>
-    T* upload(const aether::vision::TensorRef* t) {
+    T* upload(const basalt::vision::TensorRef* t) {
         void* p = nullptr;
         if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
             cudaGetLastError();
             return nullptr;
         }
         owned.push_back(p);
-        if (aether::core::device_copy(p, t->data, t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
+        if (basalt::core::device_copy(p, t->data, t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) return nullptr;
         return (T*) p;
     }
     template <class T>
@@ -201,8 +201,8 @@ struct VisionEncoder::Impl {
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
     }
 
-    bool load(const aether::vision::Mmproj& m, std::string& e) {
-        using aether::vision::TensorRef;
+    bool load(const basalt::vision::Mmproj& m, std::string& e) {
+        using basalt::vision::TensorRef;
         const auto& hp = m.hp();
         if (hp.embd != E || hp.heads != H || hp.ffn != F || hp.patch != kVisionPatch || hp.merge != 3 || hp.layers < 1) {
             e = "unexpected projector hyper-parameters";
@@ -336,7 +336,7 @@ bool VisionBlas::open(std::string& err) {
     return ok;
 }
 
-bool VisionEncoder::init(const aether::vision::Mmproj& mp, VisionBlas& blas, std::string& err) {
+bool VisionEncoder::init(const basalt::vision::Mmproj& mp, VisionBlas& blas, std::string& err) {
     if (!blas.open(err)) return false;
     impl_->blas = blas.impl_->blas;
     if (!impl_->load(mp, err)) {
@@ -364,7 +364,7 @@ bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl,
         return false;
     }
     if (!reserve(pl, err)) return false;
-    aether::core::device_copy(s.d_rows, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice);
+    basalt::core::device_copy(s.d_rows, rows.data(), rows.size() * sizeof(float), cudaMemcpyHostToDevice);
     // patch embedding (fp32 product) + bias
     s.gemm(CUDA_R_32F, s.d_rows, kVisionPatchValues, s.wpatch, kVisionPatchValues, s.x, E, n, E, kVisionPatchValues);
     k_bias_add<<<blocks((size_t) n * E), 256>>>(s.x, s.bpatch, (size_t) n * E, E);
@@ -405,7 +405,7 @@ bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl,
     k_bias_add<<<blocks((size_t) ng * s.proj), 256>>>(s.aout, s.b2, (size_t) ng * s.proj, s.proj);
     k_assemble<<<ntok, 256>>>(s.aout, s.start, s.endv, s.nl, s.dout, pl.lw, pl.lh, s.proj);
     out.resize((size_t) ntok * s.proj);
-    const cudaError_t ce = aether::core::device_copy(out.data(), s.dout, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    const cudaError_t ce = basalt::core::device_copy(out.data(), s.dout, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
     if (!ok || ce != cudaSuccess) {
         err = ok ? std::string("encode failed: ") + cudaGetErrorString(ce) : "a product failed";
         return false;
@@ -413,4 +413,4 @@ bool VisionEncoder::encode(const std::vector<float>& rows, const VisionPlan& pl,
     return true;
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

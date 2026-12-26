@@ -1,12 +1,12 @@
 // src/model/gpu_check.cpp - the several-GPUs conformance check (gpu_check.hpp): a run's logits and greedy tokens, recorded and compared.
-#include "aether/model/gpu_check.hpp"
+#include "basalt/model/gpu_check.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
-namespace aether::model {
+namespace basalt::model {
 
 namespace {
 
@@ -138,4 +138,4 @@ std::string gpu_compare_line(const GpuCompare& c) {
     return b;
 }
 
-}  // namespace aether::model
+}  // namespace basalt::model

@@ -1,14 +1,16 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
-#include "aether/core/device_copy.hpp"
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
+#include "tp_prompt_coord.hpp"
 
 #include <system_error>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 namespace {
 // The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
@@ -72,10 +74,10 @@ struct Engine::LoanEvents {
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
-    const aether::core::OnDevice on(p.dev);
+    const basalt::core::OnDevice on(p.dev);
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) aether::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
         if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
             return false;
         if (assign) rt_.host_res[(size_t) i] = slot;
@@ -84,7 +86,7 @@ bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
 }
 
 bool PromptRead::refill_wait(PfPart& p, std::string& e) {
-    const aether::core::OnDevice on(p.dev);
+    const basalt::core::OnDevice on(p.dev);
     if (!p.cache->sync_queued(e)) return false;
     p.lent.clear();
     p.lent_chunk = 0;
@@ -108,7 +110,7 @@ bool PromptRead::refill_one(PfPart& p, std::string& e) {
 // rows from the region
 void PromptRead::free_own(PfPart& p) {
     if (p.own == nullptr) return;
-    const aether::core::OnDevice on(p.dev);
+    const basalt::core::OnDevice on(p.dev);
     (void) cudaDeviceSynchronize();
     (void) cudaFree(p.own);
     rt_.repro_prompt_note(p.cache, 0);
@@ -121,9 +123,9 @@ void PromptRead::free_own(PfPart& p) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool PromptRead::refill(std::string& e) {
-    int64_t n_lent = 0, n_parts = 0;
+    int64_t n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
-        if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+        if (!p.lent.empty()) ++n_parts;
     if (n_parts > 1) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -156,12 +158,12 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
         const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
         const uint8_t* blob = src.resident_blob(layer, id);
         if (blob == nullptr || !src.pinned(layer, id) || xcache.device_slot(slot) == nullptr ||
-            host_res[(size_t) expert] != aether::core::kNotResident)
+            host_res[(size_t) expert] != basalt::core::kNotResident)
             return false;   // pageable or file-backed copies keep the synchronous path
         blobs.push_back(blob);
     }
 
-    const aether::core::OnDevice on(0);
+    const basalt::core::OnDevice on(0);
     if (job.stream == nullptr) {
         if (cudaStreamCreateWithFlags(&job.stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -193,7 +195,7 @@ bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
     }
     p.lent.clear();
     p.lent_chunk = 0;
-    aether::log::info("aether batch", "async loan return: %zu slots, batch %zu", job.state.entries.size(), kLoanReturnBatch);
+    basalt::log::info("basalt batch", "async loan return: %zu slots, batch %zu", job.state.entries.size(), kLoanReturnBatch);
     return true;
 }
 
@@ -203,7 +205,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
         job.copy_error = cudaGetErrorString(device);
         return;
     }
-    const auto& layout = aether::kernels::cpu::expert_layout();
+    const auto& layout = basalt::kernels::cpu::expert_layout();
     size_t batch = 0;
     for (size_t first = 0; first < job.state.entries.size();) {
         const size_t last = loan_return_batch_end(first, job.state.entries.size());
@@ -239,7 +241,7 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
 bool Engine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
     if (!job.state.active() && !job.residency_pending) return true;
-    const aether::core::OnDevice on(0);
+    const basalt::core::OnDevice on(0);
     cudaError_t upload_error = cudaSuccess;
     auto upload = [&] {
         const cudaError_t status = res_put(d_res);
@@ -258,11 +260,11 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
         if (const auto restored = job.state.finish(wait, events, host_res, upload)) {
             const std::string& copy_error = job.copy_error.empty() ? events.error : job.copy_error;
             if (!copy_error.empty() || upload_error != cudaSuccess) {
-                aether::log::warn("aether batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
+                basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
                                   *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
                                   upload_error == cudaSuccess ? "ok" : cudaGetErrorString(upload_error));
             } else {
-                aether::log::info("aether batch", "async loan return: restored %zu slots, %zu windows before full publication",
+                basalt::log::info("basalt batch", "async loan return: restored %zu slots, %zu windows before full publication",
                                   *restored, job.windows);
             }
             job.recorded.store(0, std::memory_order_relaxed);
@@ -280,17 +282,29 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
 uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
-    static const bool keep_loan = aether::core::exp_flag("beside_loan", 0) == 1;
-    if (keep_loan) return 0;
+    // A part the verify windows read lays out no prompt buffers.
+    if (tokens <= o.short_read) return 0;
+    // A parked conversation only releases room for the prompt above the held KV floor.
+    if (!park_frees_vram(0)) return 0;
+    const int64_t chunk = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
+    return own_chunk_shortfall(chunk).value_or(0);
+}
+
+std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
+    if (pf_parts.empty()) return 0;
+    if (pf_parts.size() != 1 || !stages.empty()) return std::nullopt;
+    if (pf_parts[0].first < 0) return 0;
+    static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
+    if (keep_loan) return std::nullopt;
     PfPart& p = pf_parts[0];
-    const aether::core::OnDevice on(p.dev);
-    const int64_t want = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
-    const uint64_t need = want > 0 ? aether::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
-    if (need == 0 || p.own_bytes >= need) return 0;
+    const basalt::core::OnDevice on(p.dev);
+    const uint64_t need = chunk > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk) : 0;
+    if (need == 0) return std::nullopt;
+    if (p.own_bytes >= need) return 0;
     size_t free_b = 0, total_b = 0;
-    if (aether::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
-        return 0;
+        return std::nullopt;
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
@@ -305,7 +319,7 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
 bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
     // As at the chunk boundaries: the latch is drained so an error is named where it was first seen, and the
     // read fails on it.
-    if (!aether::core::cuda_drain_error("an error was first seen at the prompt read's lend")) {
+    if (!basalt::core::cuda_drain_error("an error was first seen at the prompt read's lend")) {
         e = "a CUDA error was pending at the prompt read's lend";
         return false;
     }
@@ -314,10 +328,17 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // an idle engine.
     beside_ = false;   // a read owns the card: the slots wait for it (the shared engine reads one prompt at a time)
     if (rt_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+    // Idle conversations parked for this read still back their cells, because a loan was out. A part longer than the loan's
+    // chunk gives the loan back and takes that room before it plans its own.
+    if (rt_.stages.empty() && tokens > rt_.o.prefill_chunk && rt_.trims_due()) {
+        if (!refill(e)) return false;
+        rt_.trims_due_apply();
+        rt_.room_take();
+    }
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
-    aether::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
-    struct RingReset { ~RingReset() { aether::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
+    basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
+    struct RingReset { ~RingReset() { basalt::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
     // what this segment needs, capped by the configured chunk: a request lends only what its own
     // prompt needs, so a large chunk costs a short prompt nothing
     // A bare `auto` reads a prompt in equal chunks of at most this many tokens: past a few thousand tokens
@@ -338,7 +359,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         loan_lim = rt_.kLendCapDecoding;
         // the RAM-backed slots are the cache's last ones: those still live after the KV took its share
         if (rt_.src.complement_ready())
-            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_lent_slots() -
+            loan_lim = std::min<int64_t>(loan_lim, std::max<int64_t>(0, rt_.src.resident_backed_top() -
                                                                          (rt_.xcache.full_slots() - rt_.xcache.slots())));
     }
     if (loan_lim != std::numeric_limits<int64_t>::max() && !rt_.pf_parts.empty() && rt_.pf_parts[0].first >= 0) {
@@ -351,7 +372,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }));
             cap = std::min(cap, lc);
         } else {
-            aether::prefill::Prefill::set_ring_depth(kFullRing);
+            basalt::prefill::Prefill::set_ring_depth(kFullRing);
         }
     }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
@@ -373,10 +394,10 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         return false;
     }
     bool any = false;
-    const int ring_now = (int) aether::prefill::Prefill::ring_slots_for(want);
+    const int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
     // `--exp beside_loan=1`: a read beside the decoding slots lends cache slots even when the card has room for its
     // buffers of its own, so the two ways are measured on one binary
-    static const bool keep_loan = aether::core::exp_flag("beside_loan", 0) == 1;
+    static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     for (PfPart& p : rt_.pf_parts) {
         if (p.first < 0) continue;
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
@@ -386,9 +407,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         // when every expert is resident - the same case in which the card has room.)  One prompt path only: with
         // stages the read is exclusive and lends as idle.
         if (!keep_loan && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
-            const aether::core::OnDevice on_own(p.dev);
+            const basalt::core::OnDevice on_own(p.dev);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
-            const uint64_t need = aether::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+            const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
@@ -399,7 +420,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
-                mem_read = aether::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
                 const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
                 bool kept = false;
@@ -411,7 +432,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                     p.own = ptr;
                     p.own_bytes = need;
                     rt_.repro_prompt_note(p.cache, (uint64_t) need);
-                    aether::log::info("aether batch", "a read keeps its buffers in %.2f "
+                    basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
                                          "GiB of memory of its own and lends no cache slot",
                                       (double) need / 1073741824.0);
                 }
@@ -428,7 +449,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
                     if (!p.sp->relayout(want, p.own, need, e)) {
                         // the layout did not bind on the region: the read lends cache slots below
-                        aether::log::warn("aether batch", "a read cannot lay its buffers "
+                        basalt::log::warn("basalt batch", "a read cannot lay its buffers "
                                              "out in memory of its own (%s): lending cache slots", e.c_str());
                         free_own(p);
                         e.clear();
@@ -444,8 +465,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
-            if (!mem_read && aether::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-            aether::log::info("aether batch", "a read lends cache slots for a part of "
+            if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+            basalt::log::info("basalt batch", "a read lends cache slots for a part of "
                                  "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
                                  "of it stays free",
                               (long long) tokens, (long long) want, (double) need / 1073741824.0,
@@ -472,7 +493,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!refill_one(p, e)) return false;
             for (const auto& t : again) p.lent.emplace_back(t);
         }
-        const aether::core::OnDevice on(p.dev);
+        const basalt::core::OnDevice on(p.dev);
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
             rt_.ba_join();   // no adaptive copy lands in a slot it moves
             if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
@@ -499,7 +520,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 const size_t i = (size_t) (l * rt_.g.n_expert + ex);
                 if (rt_.host_res[i] >= first) {
                     p.lent.emplace_back((int32_t) i, rt_.host_res[i]);
-                    rt_.host_res[i] = aether::core::kNotResident;
+                    rt_.host_res[i] = basalt::core::kNotResident;
                     any = true;
                 }
             }
@@ -512,8 +533,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
 
 bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     progress_ = progress;
+    basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
-    const auto on_chunk = [this](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
+    const auto on_chunk = [this, &head](const float* R_rows_in, int64_t T, int64_t p0, std::string& ce) -> bool {
         const float* R_rows = R_rows_in;
         std::vector<int32_t> nxt((size_t) T);
         for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = ids[(size_t) (p0 + t + 1)];
@@ -523,19 +545,20 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         // from its window on: the rows before it (cut to whole prefill groups) are never read, so they are not copied;
         // the rest go over in blocks through one pinned buffer, cut at the same group boundaries as one call would use.
         bool bounced = false;
-        const int owner = rt_.mtp_on ? rt_.mtp_store_for_slot(slot_) : -1;   // the store the slot decodes from
-        const int64_t first_needed = rt_.mtp_on ? rt_.mtp.prompt_first_needed(last + 1) : 0;
+        const int owner = rt_.mtp_store_for_slot(slot_);
+        const int64_t first_needed = rt_.mtp.prompt_first_needed(last + 1);
         if (rt_.multi_gpu && rt_.mtp_on && !rt_.stages.empty()) {
             static constexpr int64_t kBounceRows = 2048;   // a multiple of the prefill group (kVerifySegMaxT at most)
-            static_assert(kBounceRows % aether::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
+            static_assert(kBounceRows % basalt::kernels::kVerifySegMaxT == 0, "a block holds whole prefill groups");
             // the bounced prefill runs the drafter's prefill graphs too: the base table, as below
             const bool ok = drafter_prefill_at_base(rt_.vis_sel_off_,
                 [&](int32_t off) { rt_.vis_table_shift(off); },
                 [&] {
                     const int64_t HCN = (int64_t) rt_.g.hc * rt_.g.n_embd;
                     const int64_t G = rt_.mtp.prefill_group();
-                    const int64_t r0 = aether::core::split_bounce_first_row(first_needed, p0, T, G);
-                    if (r0 > 0 && !rt_.mtp.prefill_store(owner, R_rows_in, nxt.data(), r0, p0, ce, first_needed)) return false;   // never dereferenced
+                    const int64_t r0 = basalt::core::split_bounce_first_row(first_needed, p0, T, G);
+                    if (r0 > 0 && !rt_.mtp.prefill_store(owner, R_rows_in, nxt.data(), r0, p0, ce, first_needed))
+                        return false;   // skipped rows are never dereferenced
                     const int64_t blk = kBounceRows / G * G;
                     const size_t cap = (size_t) (kBounceRows * HCN) * sizeof(float);
                     if (cap > rt_.rows_host_bytes_) {
@@ -555,14 +578,15 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                         const int64_t n = std::min<int64_t>(blk, T - off);
                         const size_t nbytes = (size_t) (n * HCN) * sizeof(float);
                         {
-                            const aether::core::OnDevice on(rt_.stages.back()->dev);
+                            const basalt::core::OnDevice on(rt_.stages.back()->dev);
                             if (cudaMemcpy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
                                 (void) cudaGetLastError();
                                 ce = "mtp prefill: copying the rows off the last stage failed";
                                 return false;
                             }
                         }
-                        if (!rt_.mtp.prefill_store(owner, static_cast<const float*>(rt_.rows_host_), nxt.data() + off, n, p0 + off, ce, first_needed)) return false;
+                        if (!rt_.mtp.prefill_store(owner, static_cast<const float*>(rt_.rows_host_), nxt.data() + off,
+                                                   n, p0 + off, ce, first_needed)) return false;
                     }
                     return true;
                 });
@@ -579,21 +603,23 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                            [&] { return rt_.mtp.prefill_store(owner, R_rows, nxt.data(), T, p0, ce, first_needed); })) return false;
         }
         if (rt_.df_on) {   // the block drafter's context: the chunk's last rows, the ones its window can still reach
-            const int64_t nt = rt_.sp.dflash2_tap_rows(T);
+            const int64_t nt = head.dflash2_tap_rows(T);
             const int64_t tail = p0 + T - nt;
             if (nt < T) rt_.dflash2.skip_prompt_gap(rt_.df_read_sess, tail);
-            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce)) return false;
+            const basalt::core::OnDevice on_df(0);
+            if (!rt_.dflash2.commit(1, rt_.df_read_sess, 0, (int) nt, tail, nullptr, ce,
+                                    rt_.multi_gpu ? head.last_dflash2_taps() : nullptr))
+                return false;
         }
         if (rt_.dm_on) {   // the DMTP drafter's context: the same chunk rows
             const int64_t nt = rt_.sp.dflash2_tap_rows(T);
             if (!rt_.dmtp.commit(1, rt_.df_read_sess, 0, (int) nt, p0 + T - nt, nullptr, ce)) return false;
         }
         if (progress_) progress_(p0 + T);
-        aether::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
-        aether::core::progress_beat();
+        basalt::core::progress_at("reading the prompt (batched), done up to token", p0 + T);
+        basalt::core::progress_beat();
         return true;
     };
-    aether::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     bool ok = lend(b0 - a0, e, split.chunk, split.head);
@@ -602,7 +628,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
         else ok = read_part(a0, b0, e);
         if (!ok && !ran) {   // the split could not start: the main card reads the part
-            aether::log::warn("aether serve", "%s; read on CUDA0", e.c_str());
+            basalt::log::warn("basalt serve", "%s; read on CUDA0", e.c_str());
             e.clear();
             ok = read_part(a0, b0, e);
         }
@@ -613,6 +639,63 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
 
 // the whole part on the main card, in the prompt path's own chunks
 bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
+    if (rt_.tp.active) {
+        rt_.tp_recover(true);
+        // Run Rank 0 and Rank 1 concurrently over the FULL prompt [a0, b0) so async next-chunk PLE prefetching
+        // overlaps GPU compute, while synchronizing cancellation at every chunk/layer boundary via `TpChunkBarrier`
+        // and sharing Rank 0's gathered PLE rows with Rank 1 via `TpPleShare` (zero duplicate SSD reads).
+        basalt::prefill::TpPleShare ple_share;
+        const auto stop_fn = rt_.sp.should_stop;
+        rt_.sp.set_tp_ple_share(&ple_share);
+        rt_.tp.sp.set_tp_ple_share(&ple_share);
+        rt_.tp.sp.embd_rows = rt_.sp.embd_rows;
+        rt_.tp.sp.set_head_chunk(0);
+        rt_.sp.set_head_chunk(0);
+        struct Restore {
+            basalt::prefill::Prefill& sp0;
+            basalt::prefill::Prefill& sp1;
+            std::function<bool()> fn;
+            ~Restore() {
+                sp0.set_tp_ple_share(nullptr);
+                sp1.set_tp_ple_share(nullptr);
+                sp0.should_stop = std::move(fn);
+                sp1.should_stop = nullptr;
+                sp1.embd_rows = nullptr;
+            }
+        } restore{rt_.sp, rt_.tp.sp, stop_fn};
+
+        const int64_t total = b0 - a0;
+        return run_tp_prompt_pair(
+            stop_fn,
+            [this](auto&& fn) { rt_.tp.pf_runner.run(std::forward<decltype(fn)>(fn)); },
+            [this] { rt_.tp.pf_runner.join(); },
+            [this, a0, total](const std::function<bool()>& sync_stop, std::string& e0) {
+                rt_.sp.should_stop = sync_stop;
+                return rt_.sp.run(ids + a0, total, a0, e0);
+            },
+            [this, a0, total](const std::function<bool()>& sync_stop, std::string& e1) {
+                const basalt::core::OnDevice on1(rt_.tp.dev);
+                rt_.tp.sp.should_stop = sync_stop;
+                return rt_.tp.sp.run(ids + a0, total, a0, e1);
+            },
+            [&ple_share] { ple_share.abort(); },
+            [this](int rank) { basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[rank]); },
+            [this](std::string& drain_err) {
+                const cudaError_t s0 = cudaDeviceSynchronize();
+                cudaError_t s1 = cudaSuccess;
+                {
+                    const basalt::core::OnDevice on1(rt_.tp.dev);
+                    s1 = cudaDeviceSynchronize();
+                }
+                if (s0 != cudaSuccess || s1 != cudaSuccess) {
+                    drain_err = std::string("TP=2 prefill cancel drain: ") +
+                                cudaGetErrorString(s0 != cudaSuccess ? s0 : s1);
+                    return false;
+                }
+                return true;
+            },
+            e);
+    }
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }
@@ -625,7 +708,7 @@ void Engine::release_kept_own() {
     // a read claims its slot before it can lend a kept region, so the reclaim is ordered against the claim: swap the
     // regions out under the claim's lock - a read that claims after this finds them gone and lends fresh ones - then
     // give them back off the lock, where the device sync and the free run.
-    struct Freed { void* ptr; int dev; const aether::core::ExpertCache* cache; };
+    struct Freed { void* ptr; int dev; const basalt::core::ExpertCache* cache; };
     std::vector<Freed> freed;
     if (!reading_claims.reclaim_if_no_read([&] {
             for (PfPart& p : pf_parts) {
@@ -638,7 +721,7 @@ void Engine::release_kept_own() {
             }
         })) return;
     for (const Freed& f : freed) {
-        const aether::core::OnDevice on(f.dev);
+        const basalt::core::OnDevice on(f.dev);
         (void) cudaDeviceSynchronize();
         (void) cudaFree(f.ptr);
         repro_prompt_note(f.cache, 0);
@@ -653,11 +736,11 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
         for (PfPart& p : rt_.pf_parts) {
             if (p.lent.empty()) continue;
             // a -1 part is CUDA0, whose number startup captured: the thread may sit on a stage's device
-            const aether::core::OnDevice on(p.dev >= 0 ? p.dev : rt_.home_dev());
+            const basalt::core::OnDevice on(p.dev >= 0 ? p.dev : rt_.home_dev());
             // an ordinary split read's drain is steady-state traffic and stays quiet; an unfinished read's is
             // named - the line is the witness that the device was drained before the loan went back
             if (!rt_.loan_part_complete_)
-                aether::log::info("aether batch", "draining the device before a stopped or failed read's loan goes back");
+                basalt::log::info("basalt batch", "draining the device before a stopped or failed read's loan goes back");
             const cudaError_t s = cudaDeviceSynchronize();
             if (s != cudaSuccess) {
                 e = std::string("the read's own work, before the loan return: ") + cudaGetErrorString(s);
@@ -673,4 +756,4 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
     return true;
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

@@ -1,20 +1,20 @@
 #pragma once
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/kernels/hc_fused.hpp"
-#include "aether/models/qwen4exp/kernels/gr.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
-#include "aether/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include <string>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 
 struct Verifier::WindowRecorder {
     WindowRecorder(Verifier& v, int T, cudaStream_t cs, std::string& err) : v_(v), T(T), cs(cs), err(err) {}
@@ -52,14 +52,14 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
+    const bool dm = v_.tail_on() && T <= v_.dm_rows_ && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
     // the fused read: Flash-Next's widths, and the 2048-wide shape's build of it (no router there)
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
-                        (aether::models::qwen4exp::shape_is_flash() ||
-                         aether::models::qwen4exp::shape_index() == aether::models::qwen4exp::kA3bShape);
+                        (basalt::models::qwen4exp::shape_is_flash() ||
+                         basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
@@ -87,4 +87,4 @@ struct Verifier::WindowRecorder {
     bool fuse_head_gr = false;
 };
 
-}  // namespace aether::core
+}  // namespace basalt::core

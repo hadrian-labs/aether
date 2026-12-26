@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 
 class DsModel;
 
@@ -77,6 +77,9 @@ public:
 
     /// The next of the `windows` the drafter was made for; -1 when all are taken.
     int open_window();
+    /// Allocates and packs the drafter's Q6_K verify-head buffers after ExpertTier::attach(). When `!head_on_main`,
+    /// allocates `owned_vproxy` only if `allow_owned` is true (zero expert slots displaced on the drafter card).
+    void attach_vhead_proxy(bool allow_owned);
 
     /// Slot (0..n_target_layers) the main model's layer `il` fills in the feature rows, or -1.
     int feature_slot(int il) const;
@@ -95,10 +98,6 @@ public:
     /// writes them) has passed, at low priority beside the window; `commit` then moves the accepted ones into window
     /// `w`. False when they cannot be staged here (another card), with nothing started.
     bool stage(int w, int64_t pos0, int n_rows, const float* features, void* ready, std::string& err);
-    /// Cross-GPU async staging: copies `n_rows` target features from pinned host `pinned_features` (ready once `ready`
-    /// passes on the main card) to the drafter's card and projects them onto `stage_st` while the main card finishes
-    /// its final layers + output head.
-    bool stage_host(int w, int64_t pos0, int n_rows, const float* pinned_features, void* ready, std::string& err);
     /// The first `n_rows` staged rows of window `w` from position pos0 into its rings, as `inject` of their features
     /// would leave them. False (nothing done) when those rows were not staged.
     bool commit(int w, int64_t pos0, int n_rows, std::string& err);
@@ -124,4 +123,4 @@ private:
     std::unique_ptr<Impl> p_;
 };
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

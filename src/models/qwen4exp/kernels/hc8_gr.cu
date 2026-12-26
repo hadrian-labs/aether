@@ -7,8 +7,8 @@
 //   up   : mixed[d] = mean_c xn[c,d] * sigmoid(q_up[c*n_embd + d] . lo), and R' into R_out
 //
 // Every token's values come from the same operations in the same order whatever the token count.
-#include "aether/models/qwen4exp/kernels/fused_gr.hpp"
-#include "aether/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -16,9 +16,9 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int MT = kHc8MaxT;
@@ -319,14 +319,14 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     const bool have = hc8_view(a[0].w_up, vu) && (!inj || hc8_view(a[0].w_inject, vi));
     if (!have) {
         if (vd.owned || vu.owned) {
-            aether::log::error("aether", "hc8_gr_read: a read's matrices are not all 8-bit copies");
+            basalt::log::error("basalt", "hc8_gr_read: a read's matrices are not all 8-bit copies");
             std::exit(1);
         }
         return false;
     }
     if (n_tok > MT || hc < 1 || hc > MAX_HC || vd.cols != D || vu.rows != D || vu.cols != vd.rows || vd.rows > MAX_LR ||
         (inj && (vi.rows != hc || vi.cols != D)) || n_embd % G8 != 0) {
-        aether::log::error("aether", "hc8_gr_read: unsupported geometry (%d tokens, n_embd %lld, hc %lld, lr %d)", n_tok,
+        basalt::log::error("basalt", "hc8_gr_read: unsupported geometry (%d tokens, n_embd %lld, hc %lld, lr %d)", n_tok,
                      (long long) n_embd, (long long) hc, vd.rows);
         std::exit(1);
     }
@@ -336,7 +336,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         if (!x.R || !x.w_norm || !x.lo || !x.rs || !x.mixed || (inj && !x.inject_out) || x.apply != a[0].apply ||
             (x.apply && (!x.bo_prev || !x.inj_prev || !x.R_out)) || x.w_down != a[0].w_down || x.w_up != a[0].w_up ||
             x.w_inject != a[0].w_inject || x.w_norm != a[0].w_norm) {
-            aether::log::error("aether", "hc8_gr_read: invalid arguments for token %d", t);
+            basalt::log::error("basalt", "hc8_gr_read: invalid arguments for token %d", t);
             std::exit(1);
         }
         p.R[t] = x.R; p.R_out[t] = x.R_out; p.bo[t] = x.bo_prev; p.inj_prev[t] = x.inj_prev;
@@ -374,10 +374,10 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     static_assert(TILE == 8, "one instantiation per token count below a tile");
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "hc8_gr_read: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

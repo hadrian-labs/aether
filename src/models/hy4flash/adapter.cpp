@@ -2,20 +2,20 @@
 // loads the pack into a Hy4Model.
 #include "models/hy4flash/adapter.hpp"
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/log.hpp"
-#include "aether/core/model_file.hpp"
-#include "aether/model/flags.hpp"
-#include "aether/model/route_flags.hpp"
-#include "aether/program/json_scan.hpp"
-#include "aether/program/options.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/log.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/model/flags.hpp"
+#include "basalt/model/route_flags.hpp"
+#include "basalt/program/json_scan.hpp"
+#include "basalt/program/options.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
 #include "models/hy4flash/meta.hpp"
 #include "models/hy4flash/model.hpp"
 
 #include <string_view>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 namespace {
 
 constexpr float kRoutePriorBare = 0.01f;   // --route-prior alone: on the biased score (a sigmoid plus its bias)
@@ -88,8 +88,7 @@ program::grammar::ReplyForm make_reply_form(const std::string& suf) {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(const char* name) : name_(name) {}
-    const char* arch() const override { return name_; }
+    const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Hy4Model>(); }
@@ -118,41 +117,21 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"hy_v4", pretok_hy4}; }
     int max_slots() const override { return kBatchRows; }   // one row each of a batch window
-    // the latent caches and the slots' state back from each card's KV pool (--kv-pool off is refused at the flags)
+    // the latent caches and the slots' state back from each card's KV pool (--kv-pool full|N holds a floor of it)
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { Hy4Model::plan_memory(ask, out); }
 
-    // --kv (the sparse layers' latent rows, fp16 by default or fp8), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
-        if (model::parse_route_flag(a, args, o.route, code)) return true;
-        if (a == "--diag-rows") {
-            o.diag_rows = std::atoi(args.next("--diag-rows"));
-            return true;
-        }
-        if (a == "--kv") {
-            o.kv = args.next("--kv");
-            return true;
-        }
-        if (a == "--ple-io") {
-            o.ple_io = args.next("--ple-io");
-            return true;
-        }
-        return dfly_parse_flag(a, args, o);
-    }
+    // --kv (the sparse layers' latent rows, fp16 by default, fp8 or f32), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
+
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"f32"}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "f32") {
-            aether::log::error("aether hy4flash", "--kv %s: the latent caches are fp16 (the default) or fp8", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
         if (o.ple_io != "direct" && o.ple_io != "ram") {
-            aether::log::error("aether hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
-            return 2;
-        }
-        if (!o.kv_pool) {
-            aether::log::error("aether hy4flash", "--kv-pool off: Hy4-flash's caches always back from each card's KV pool");
+            basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
         dfly_finish_flags(o);
@@ -164,7 +143,7 @@ public:
             const core::Json* used = geo ? geo->get("expert_used_count") : nullptr;
             top_k = used ? (int) used->num() : 0;
         }
-        return model::finish_route_flags(o, top_k, kRoutePriorBare, "aether hy4flash");
+        return model::finish_route_flags(o, top_k, kRoutePriorBare, "basalt hy4flash");
     }
 
     // The pack's own special tokens, by name: their suffix differs between the packs (the test pack's GGUF carries a hash, the
@@ -174,18 +153,15 @@ public:
         return {{"<\xef\xbd\x9c" "hy_end:*\xef\xbd\x9c>"}, "<\xef\xbd\x9c" "hy_start:*\xef\xbd\x9c>",
                 "<\xef\xbd\x9c" "hy_image\xe2\x96\x81pad:*\xef\xbd\x9c>", "", "", ""};
     }
-
-private:
-    const char* name_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() {
     // The test pack made from the AngelSlim GGUF keeps that file's `general.architecture` (hy_v4_flash) in its gguf_kv, which is
-    // what the registry looks an adapter up by; the same adapter answers to it. Packs written with hy4flash need no alias.
-    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(kGgufArch));
-    return std::make_unique<Adapter>("hy4flash");
+    // what the registry looks an adapter up by; the same adapter is found by it and still reports kArch.
+    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(), kGgufArch);
+    return std::make_unique<Adapter>();
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

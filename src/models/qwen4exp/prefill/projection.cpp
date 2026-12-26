@@ -1,13 +1,13 @@
 #include "state.hpp"
 #include "layout.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
-#include "aether/models/qwen4exp/prefill/gemm.hpp"
-#include "aether/models/qwen4exp/prefill/kernels.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/log.hpp"
 #include <string>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 namespace detail {
@@ -93,4 +93,4 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
 
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

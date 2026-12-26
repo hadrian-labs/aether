@@ -1,20 +1,20 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
-#include "aether/core/expert_source.hpp"
-#include "aether/core/expert_tier.hpp"
-#include "aether/models/qwen4exp/decode/expert_dispatch.hpp"
-#include "aether/core/load_progress.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/core/pinned.hpp"
-#include "aether/platform/file.hpp"
-#include "aether/platform/direct_file.hpp"
-#include "aether/platform/memory.hpp"
-#include "aether/platform/system.hpp"
-#include "aether/kernels/elementwise.hpp"
-#include "aether/kernels/quantize_act.hpp"
-#include "aether/models/qwen4exp/kernels/s2_expert_grouped.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/core/expert_source.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/core/pinned.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
@@ -33,9 +33,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::core {
+namespace basalt::core {
 
 // ================================ THE ADAPTER ================================
 
@@ -59,7 +59,7 @@ void expert_pool_dispatch(void* user, const float*, const int32_t*, const float*
     ExpertDispatch& d = *(ExpertDispatch*) user;
     if (d.failed) return;   // a previous layer already failed; do not make it worse
 
-    using namespace aether::kernels::cpu;
+    using namespace basalt::kernels::cpu;
     // Clause 3: the blob's internal offsets are compile-time constants, so a mismatched geometry does not
     // produce a wrong answer - it produces a walk off the end of the blob into the next expert's bytes, which
     // is finite and plausible.  Refuse, name the number, and let the driver report it.
@@ -80,7 +80,7 @@ namespace {
 // are fixed arrays of this many entries: every row of the widest window the verifier holds (kVerifyMaxT) with the model's
 // 10 routed experts must fit, since a window planned for the zero-doorbell graph runs on this dispatch whenever an
 // expert leaves VRAM before it runs.  A larger k is refused at run time rather than written past them.
-constexpr int64_t kMaxWindowRows = aether::kernels::kVerifyMaxT;
+constexpr int64_t kMaxWindowRows = basalt::kernels::kVerifyMaxT;
 constexpr int64_t kMaxWindowEntries = kMaxWindowRows * 10;
 // entries of one group the grouped GPU kernels take (s2_expert_grouped.cu's GMAX)
 constexpr int kGroupMaxEntries = 8;
@@ -88,7 +88,7 @@ constexpr int kGroupMaxEntries = 8;
 
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out) {
-    using namespace aether::kernels::cpu;
+    using namespace basalt::kernels::cpu;
     if (d.failed) return;
     if (n_tok < 1 || n_tok > kMaxWindowRows) {
         d.failed = true;
@@ -130,7 +130,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c0 = std::chrono::steady_clock::now();
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+            if (ids[i] >= 0 && ids[i] < d.n_expert)
+                d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += d.usage_weight;
     // ---- the GPU's share, decided and published FIRST so the GPU starts while the CPU works.  Distinct experts in
     // routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     if (n <= kMaxWindowEntries) advise_routed(d, ids, n);
@@ -260,14 +261,14 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
     }
-    const bool peer_ok = d.peer != nullptr && n <= aether::core::PeerExperts::capacity();
+    const bool peer_ok = d.peer != nullptr && n <= basalt::core::PeerExperts::capacity();
     if (d.peer != nullptr && !ext && !peer_ok)   // a wide window: the peer's entries run on the CPU, from the host's blob
         for (int64_t i = 0; i < n; ++i)
             if (kind[i] == 2) kind[i] = -1;
     if (peer_ok && !ext) {         // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
         if (!d.peer->launch(d.layers, x_f, ids, n_tok, k, kind, perr, out)) {
-            aether::log::error("aether", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
+            basalt::log::error("basalt", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts could not be launched";
             d.fail_layer = d.layers;
@@ -280,34 +281,23 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     for (int64_t i = 0; i < n; ++i)
         if (kind[i] < 0) { any_cpu = true; break; }
     const auto c1 = std::chrono::steady_clock::now();
-    const bool per_exp = native && lay.has_per_expert(d.layers);
-    const bool per_exp_had = per_exp && lay.nvfp4_hadamard == 16 && lay.is_per_expert_fp4_mx8(d.layers);
-    std::vector<uint8_t> nact_had;
-    NativeFmt fp4_had_fmt{};
     if (any_cpu) {
-        if (per_exp_had) {
-            std::string ferr;
-            const auto& lf = lay.fmt[(size_t) d.layers];
-            native_fmt(40, 40, lf.n_embd, lf.n_ff, fp4_had_fmt, ferr, lf.swiglu_limit, 40);
-            nact_had.resize((size_t) std::max<int64_t>(n_tok, MAXT) * act_stride);
-        }
         // a token whose experts all run on a GPU (CUDA0 or the peer) needs no CPU activation
         for (int64_t t = 0; t < n_tok; ++t) {
             bool cpu = false;   // an id of -1 (dropped by the route tail skip) needs no activation
             for (int64_t j = t * k; j < (t + 1) * k; ++j) cpu |= kind[j] < 0 && ids[j] >= 0;
             if (!cpu) continue;
-            if (native && aether::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
+            if (native && basalt::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
-            else if (native) {
+            else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * act_stride);
-                if (per_exp_had)
-                    native_quant_act(fp4_had_fmt, x_f + (size_t) t * H, nact_had.data() + (size_t) t * act_stride);
-            } else
+            else
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
         }
     }
     const auto c2 = std::chrono::steady_clock::now();
     int njobs = 0;
+    const bool per_exp = native && lay.has_per_expert(d.layers);
     std::vector<NativeFmt> per_fmts;
     if (per_exp) per_fmts.reserve((size_t) n);
     for (int64_t t = 0; t < n_tok; ++t)
@@ -376,8 +366,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             ExpertJobMulti& jb = d.jobs_multi[(size_t) jo];
             jb.act[jb.nt] = &d.act_multi[(size_t) t];
-            const bool use_had = per_exp_had && lay.gu_type(d.layers, e) == 40;
-            jb.nact[jb.nt] = native ? (use_had ? nact_had.data() : d.nact_multi.data()) + (size_t) t * act_stride : nullptr;
+            jb.nact[jb.nt] = native ? d.nact_multi.data() + (size_t) t * act_stride : nullptr;
             jb.out[jb.nt] = row;
             ++jb.nt;
             ++d.multi_entries;
@@ -390,7 +379,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (peer_ok && !ext) {         // multi-GPU: the second GPU's rows, into the same mapped rows
         std::string perr;
         if (!d.peer->finish(out, perr)) {
-            aether::log::error("aether", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
+            basalt::log::error("basalt", "%s (layer %lld)", perr.c_str(), (long long) d.layers);
             d.failed = true;
             d.fail = "the peer GPU's experts failed";
             d.fail_layer = d.layers;
@@ -441,7 +430,7 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
                 // count of distinct experts moved rather than of looks.
                 const uint8_t* b = d.src->blob(d.layers, e);
                 std::string ferr;
-                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) aether::kernels::cpu::expert_layout().blob_size(d.layers, e))) {
+                if (b == nullptr || !d.cache->fill_slot(cand, b, cs, ferr, (int64_t) basalt::kernels::cpu::expert_layout().blob_size(d.layers, e))) {
                     d.failed = true;
                     d.fail = "the expert cache could not fill a slot";
                     d.fail_layer = d.layers;
@@ -487,9 +476,9 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
             return;
         }
         // the layer's width: its activation row, the q8_0 blocks and the scales are sized by it (token_path.cpp)
-        aether::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale,
-                                              (int64_t) aether::kernels::cpu::expert_layout().fmt[(size_t) d.layers].n_embd, cs);
-        aether::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
+        basalt::kernels::quantize_q8_0_scaled(d.mixed, d.x_q8_0_hit, d.x_q8_0_hit_scale,
+                                              (int64_t) basalt::kernels::cpu::expert_layout().fmt[(size_t) d.layers].n_embd, cs);
+        basalt::kernels::moe_hit_grouped_s2(d.cache_base, d.d_slot, d.d_dst, d.n_hits, d.cache_blob,
                 d.x_q8_0_hit, d.hit_scratch, d.hit_out, cs, d.x_q8_0_hit_scale);
         d.hit_pending = true;
         if (d.hit_done != nullptr) {
@@ -511,9 +500,9 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         if (cudaEventQuery((cudaEvent_t) d.hit_done) == cudaSuccess) ++d.hit_ready;
         else ++d.hit_late;
     }
-    aether::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
+    basalt::kernels::add_inplace(d.parts_out, d.hit_out, d.parts_elems, cs);
 }
 
 // ================================ THE RESIDENT ARENA ================================
 
-}  // namespace aether::core
+}  // namespace basalt::core

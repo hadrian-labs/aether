@@ -1,18 +1,24 @@
 #pragma once
 
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <string>
 
-namespace aether::core::verify_detail {
+namespace basalt::core::verify_detail {
 
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// A bias can promote a token outside the head's exact shortlist, even on a greedy row.
+inline bool needs_exact_head(const basalt::kernels::SamplerParams& sp, int vocab, bool sampled) {
+    using namespace basalt::kernels;
+    return sp.logit_bias != nullptr || (sampled && sampler_list_len(sp.top_k, vocab) > kSamplerNarrowMax);
+}
 
 struct Bump {
     uint8_t* base = nullptr;
@@ -30,8 +36,8 @@ inline bool mapped(size_t bytes, void** h, void** d) {
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
-inline aether::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
-    aether::kernels::QsaShapes s = aether::kernels::qsa_real_shapes();
+inline basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g) {
+    basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head;
     s.n_head_kv = g.n_head_kv;
     s.head_dim = g.head_dim;
@@ -62,9 +68,9 @@ constexpr int kCommitBlocks = 32;
 // the blocks of a window's GDN commit: few enough that the drafts beside it find SMs free
 constexpr int kCommitSegBlocks = 128;
 // the segment tables reach the device as int32 words (copy_i32_from_mapped): a row's words follow its struct's size
-constexpr int64_t kSegRowWords = (int64_t) (sizeof(aether::kernels::SegRow) / sizeof(int32_t));
-constexpr int64_t kQsaSegWords = (int64_t) (sizeof(aether::kernels::QsaSeg) / sizeof(int32_t));
-static_assert(sizeof(aether::kernels::SegRow) % sizeof(int32_t) == 0 && sizeof(aether::kernels::QsaSeg) % sizeof(int32_t) == 0,
+constexpr int64_t kSegRowWords = (int64_t) (sizeof(basalt::kernels::SegRow) / sizeof(int32_t));
+constexpr int64_t kQsaSegWords = (int64_t) (sizeof(basalt::kernels::QsaSeg) / sizeof(int32_t));
+static_assert(sizeof(basalt::kernels::SegRow) % sizeof(int32_t) == 0 && sizeof(basalt::kernels::QsaSeg) % sizeof(int32_t) == 0,
               "a segment table row is whole int32 words");
 extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
@@ -74,4 +80,4 @@ inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048; }
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
 double card_bandwidth(int dev);
 
-}  // namespace aether::core::verify_detail
+}  // namespace basalt::core::verify_detail

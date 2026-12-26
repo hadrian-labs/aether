@@ -38,7 +38,7 @@
 //     which IS "stable descending argsort, ties by ascending index" - the same order a repeated-maximum loop
 //     produces - computed in ONE parallel pass over the experts instead of k serial ones.  It is O(n^2)
 //     comparisons and that is the right trade here: n = 512 and every comparison is independent.
-#include "aether/models/qwen4exp/kernels/router_top10.hpp"
+#include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
@@ -47,9 +47,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int RT_MAX_THREADS = 512;
@@ -191,11 +191,11 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
                   void* stream, bool renorm) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
     if (k > 64) {
-        aether::log::error("aether", "router_top10: k %d exceeds the kernel's 64", k);
+        basalt::log::error("basalt", "router_top10: k %d exceeds the kernel's 64", k);
         std::exit(1);
     }
     if (n_expert > RT_MAX_THREADS * 64) {
-        aether::log::error("aether", "router_top10: n_expert %d is past the kernel's %d", n_expert,
+        basalt::log::error("basalt", "router_top10: n_expert %d is past the kernel's %d", n_expert,
                      RT_MAX_THREADS * 64);
         std::exit(1);
     }
@@ -223,16 +223,16 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         logits, n_tokens, n_expert, k, ids, weights, renorm);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "router_top10 launch: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) {
         const cudaError_t s = cudaDeviceSynchronize();
         if (s != cudaSuccess) {
-            aether::log::error("aether", "router_top10: %s", cudaGetErrorString(s));
+            basalt::log::error("basalt", "router_top10: %s", cudaGetErrorString(s));
             std::exit(1);
         }
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

@@ -1,30 +1,33 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
-#include "aether/core/device_copy.hpp"
-#include "aether/core/load_progress.hpp"
-#include "aether/models/qwen4exp/decode/dflash2.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/kernels/gdn_window.hpp"
-#include "aether/models/qwen4exp/kernels/native_ple_postops.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
-#include "aether/kernels/sampler.hpp"
-#include "aether/core/progress.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/kernels/wait_abort.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
-#include "aether/log.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/gdn_window.hpp"
+#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/kernels/wait_abort.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 uint64_t Verifier::batch_graph_charge() const {
@@ -34,7 +37,7 @@ uint64_t Verifier::batch_graph_charge() const {
 
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
                            std::string& err) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     int R = 0;
@@ -46,13 +49,16 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     for (int s = 0; s < S; ++s) {
         bool dup = false;
         for (int u = 0; u < s; ++u) dup = dup || slots[u] == slots[s];
-        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup || (lens != nullptr && lens[s] < 1)) {
-            err = "verify: a batch segment's slot is out of range or twice, or its length is empty";
+        // a segment never takes more rows than its kernel holds: the start clamps windows to kSegMaxT
+        // (session.cpp's max_window), so this catches a wider segment where it is staged
+        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup ||
+            (lens != nullptr && (lens[s] < 1 || lens[s] > kSegMaxT))) {
+            err = "verify: a batch segment's slot is out of range or twice, or its length is outside 1..kSegMaxT";
             return false;
         }
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
-    if (aether::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
     const ModelGeometry& g = *g_;
     for (int s = 0; s < S; ++s)
         if (pos0[s] < 0 || pos0[s] + (lens != nullptr ? lens[s] : 1) > slots_[(size_t) slots[s]]->max_cells) {
@@ -80,7 +86,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const int64_t CB = 2 + max_t_;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const bool do_ple = ss_->ple.ready() && ple_stage();
+    const bool do_ple = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
@@ -159,16 +165,109 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
 
 bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
                                  PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (gs_live_ && !gs_move(false, err)) return false;
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
+    if (tp_peer_ != nullptr) {
+        {
+            const OnDevice on1(tp_peer_->device_);
+            if (!tp_peer_->stage_batch(rows, lens, S, tokens, pos, err)) return false;
+        }
+        order_after_commit();
+        if (wait_ev_ != nullptr) {
+            cudaEvent_t wv = wait_ev_;
+            wait_ev_ = nullptr;
+            if (cudaStreamWaitEvent(cs_, wv, 0) != cudaSuccess) {
+                err = std::string("verify: batch wait event: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        set_head_keep(batch_head_keep(R));
+        if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+        const Clock::time_point run0 = Clock::now();
+        {
+            const OnDevice on1(tp_peer_->device_);
+            tp_peer_->order_after_commit();
+            if (tp_peer_->h_plan_err_ != nullptr) *(volatile uint32_t*) tp_peer_->h_plan_err_ = 0;
+            const cudaError_t le1 = cudaGraphLaunch(tp_peer_->exec_bm_[tp_peer_->bkey(tp_peer_->last_cap_)], tp_peer_->cs_);
+            if (le1 != cudaSuccess) {
+                err = std::string("verify: batch launch (tp2 rank 1): ") + cudaGetErrorString(le1);
+                return false;
+            }
+            (void) cudaStreamQuery(tp_peer_->cs_);
+        }
+        const cudaError_t le0 = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
+        if (le0 != cudaSuccess) {
+            tp_peer_->release_gpu_waits(5000);
+            err = std::string("verify: batch launch (tp2 rank 0): ") + cudaGetErrorString(le0);
+            return false;
+        }
+        (void) cudaStreamQuery(cs_);
+        if (ple_defer_n_ > 0) {
+            const size_t n = ple_defer_n_;
+            ple_defer_n_ = 0;
+            if (!ss_->ple.table->gather_batch(ple_defer_keys_.data(), n, h_ple_, err)) {
+                ar_handoff();
+                tp_peer_->ar_handoff();
+                (void) cudaStreamSynchronize(cs_);
+                { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+                return false;
+            }
+            std::memcpy(tp_peer_->h_ple_, h_ple_, (size_t) last_cap_ * (size_t) g.n_embd * sizeof(float));
+        }
+        ar_handoff();
+        tp_peer_->ar_handoff();
+        if (!sample_rows(R, err, false)) return false;
+        if (taps_hook_) {
+            const std::function<void()> f = std::move(taps_hook_);
+            taps_hook_ = nullptr;
+            f();
+        }
+        progress_at("verify batch (tp2): waiting for GPUs to finish the window", R);
+        const cudaError_t se0 = cudaStreamSynchronize(cs_);
+        cudaError_t se1 = cudaSuccess;
+        {
+            const OnDevice on1(tp_peer_->device_);
+            se1 = cudaStreamSynchronize(tp_peer_->cs_);
+        }
+        ms_stage_run += ms_since(run0);
+        if (!window_intact(err)) return false;
+        if (basalt::kernels::tp_sync_timed_out(*tp_sync_) || basalt::kernels::tp_sync_timed_out(*tp_peer_->tp_sync_)) {
+            err = "tensor mode: an all-reduce between the cards timed out in this window; the link resets before the next one";
+            return false;
+        }
+        if (se0 != cudaSuccess) { err = std::string("verify batch (tp2 rank 0): ") + cudaGetErrorString(se0); return false; }
+        if (se1 != cudaSuccess) { err = std::string("verify batch (tp2 rank 1): ") + cudaGetErrorString(se1); return false; }
+        if (!basalt::core::cuda_drain_error("the batch window's end")) {
+            err = "verify batch (tp2): an error latched at the window's end";
+            return false;
+        }
+        if (!ar_plan_intact(err)) return false;
+        if (prof_on_) collect_profile();
+        ++windows;
+        ++tp_peer_->windows;
+        for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
+        progress_at("decode");
+        progress_beat();
+        return true;
+    }
     const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
+    if (wait_ev_ != nullptr) {
+        cudaEvent_t wv = wait_ev_;
+        wait_ev_ = nullptr;
+        if (cudaStreamWaitEvent(cs_, wv, 0) != cudaSuccess) {
+            if (dm) { release_gpu_waits(5000); (void) peer_released(); }
+            err = std::string("verify: batch wait event: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
@@ -200,7 +299,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
         while (*seq < want) {
-            aether::platform::cpu_relax();
+            basalt::platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
@@ -220,20 +319,20 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 return false;
             }
         }
-        aether::platform::load_fence();   // the ring was seen: what it covers is read after it
+        basalt::platform::load_fence();   // the ring was seen: what it covers is read after it
         const Clock::time_point b = Clock::now();
         cur_layer_ = want - 1;
         set_plan_slot();
         progress_at("verify batch: the CPU experts of layer", l);
         if (dm) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
-            const aether::kernels::DmRing& Rg = dm_->h_ring[k];
+            const basalt::kernels::DmRing& Rg = dm_->h_ring[k];
             sink_.ext_kind = Rg.kind;
             if (pool != nullptr) pool(user, dm_->h_x + (size_t) k * dm_->x_stride, Rg.ids, R, ss_->k, h_ymiss_, l);
             sink_.ext_kind = nullptr;
         } else if (pool != nullptr) pool(user, h_x_, h_ids_, R, ss_->k, h_ymiss_, l);
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        aether::platform::store_fence();
+        basalt::platform::store_fence();
         if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
@@ -258,7 +357,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
-    if (!aether::core::cuda_drain_error("the batch window's end")) {
+    if (!basalt::core::cuda_drain_error("the batch window's end")) {
         err = "verify batch: an error latched at the window's end";
         return false;
     }
@@ -328,32 +427,59 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
             }
         }
     commit_next_keep_.assign(n_keep != nullptr ? n_keep : nullptr, n_keep != nullptr ? n_keep + last_nseg_ : nullptr);
+    // tensor mode: rank 1's verifier commits the same rows (its own KV and states) beside rank 0's
+    if (tp_peer_ != nullptr && !tp_peer_->commit_slots_begin(n_keep, err)) return false;
     return true;
 }
 
 bool Verifier::commit_slots_end(std::string& err) {
-    const OnDevice on_device(device_);
-    commit_pending_ = false;
-    if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
-    const cudaError_t se = cudaStreamSynchronize(cs_);
-    if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+    {
+        const OnDevice on_device(device_);
+        commit_pending_ = false;
+        if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+    }
+    if (tp_peer_ != nullptr && !tp_peer_->commit_slots_end(err)) return false;
     ms_commit += ms_since(commit_t0_);
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);
 }
 
-bool Verifier::sample_rows(int S, std::string& err, bool sync) {
-    bool any = false, wide = false;
+int Verifier::batch_head_keep(int S) const {
+    using namespace basalt::kernels;
+    if (S <= 0 || last_cap_ > kQwenHeadKeepMaxT) return 0;
+    bool all_greedy = true;
+    bool any_greedy = false;
+    int max_k = 1;
     for (int t = 0; t < S; ++t) {
-        const aether::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
-        wide = wide || (!sp.greedy && sp.temperature > 0.0f &&
-                        aether::kernels::sampler_list_len(sp.top_k, (int) n_vocab_) > aether::kernels::kSamplerNarrowMax);
+        const SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
+        if (sp.logit_bias != nullptr) return 0;
+        if (sp.n_drawn > 0) return 0;
+        if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
+            (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
+            return 0;
+        const bool greedy = phase_.active() ? (phase_.think_temperature <= 0.0f) : (sp.greedy || sp.temperature <= 0.0f);
+        if (greedy) {
+            any_greedy = true;
+        } else {
+            all_greedy = false;
+            const int k = sampler_list_len(sp.top_k, (int) n_vocab_);
+            if (k > TpSync::kHeadMaxK) return 0;
+            if (k > max_k) max_k = k;
+        }
     }
-    if (wide && !exact_head_rows(S, err)) return false;
+    if (all_greedy) return 1;
+    if (any_greedy) return 0;   // mixed greedy + sampled: tp_head_finish only writes m_out for keep == 1 or keep == 0
+    return max_k;
+}
+
+bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     // one launch for the sampled rows: each row its own slot's params and position, as its one-row call had
-    std::vector<aether::kernels::SamplerParams> rows((size_t) S);
-    bool pen_any = false;
+    std::vector<basalt::kernels::SamplerParams> rows((size_t) S);
+    bool any = false, pen_any = false, exact = false;
     for (int t = 0; t < S; ++t) {
-        aether::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+        basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
+        exact = exact || needs_exact_head(sp, (int) n_vocab_, !sp.greedy && sp.temperature > 0.0f);
 
         bind_batch_drawn_row(sp, t, h_segb_[t].j, h_segb_[t].n, tok_);
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
@@ -364,19 +490,20 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         pen_any = pen_any || pen;
         rows[(size_t) t] = sp;
     }
-    const bool batched = aether::kernels::sample_rows_supported(rows.data(), S, (int) n_vocab_, cs_);
+    if (exact && !exact_head_rows(S, err)) return false;
+    const bool batched = basalt::kernels::sample_rows_supported(rows.data(), S, (int) n_vocab_, cs_);
     if (batched) {
-        aether::kernels::sample_rows_sorted(head_logits_, S, (int) n_vocab_, pen_any ? bh_d_ : nullptr,
+        basalt::kernels::sample_rows_sorted(head_logits_, S, (int) n_vocab_, pen_any ? bh_d_ : nullptr,
                                             pen_any ? bh_len_ : 0, rows.data(), m_out_, cs_);
         any = true;
     }
     for (int t = 0; t < S; ++t) {
-        const aether::kernels::SamplerParams& sp = rows[(size_t) t];
+        const basalt::kernels::SamplerParams& sp = rows[(size_t) t];
         const bool pen = sp.penalty_last_n > 0;
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        if (greedy && !pen) continue;   // the recorded greedy pick stands
+        if (greedy && !pen && sp.logit_bias == nullptr) continue;   // the recorded greedy pick stands
         if (batched && !greedy) continue;
-        aether::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
+        basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
                                        pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
                                        m_out_ + t, cs_);
         any = true;
@@ -385,4 +512,4 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     return true;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

@@ -1,5 +1,5 @@
-// src/platform/cpu.cpp - see include/aether/platform/cpu.hpp.
-#include "aether/platform/cpu.hpp"
+// src/platform/cpu.cpp - see include/basalt/platform/cpu.hpp.
+#include "basalt/platform/cpu.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -14,7 +14,7 @@
 #include <vector>
 
 #if defined(_WIN32)
-#include "aether/platform/win.hpp"
+#include "basalt/platform/win.hpp"
 #else
 #include <pthread.h>
 #include <sched.h>
@@ -25,7 +25,7 @@
 #endif
 #endif
 
-namespace aether::platform {
+namespace basalt::platform {
 
 std::string arm_cpu_name(const std::string& cpuinfo) {
     struct Part { unsigned impl, part; const char* name; };
@@ -251,7 +251,7 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
+std::vector<std::vector<int>> cpu_l3_groups(bool) {
     std::vector<std::vector<int>> groups;
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
@@ -259,29 +259,15 @@ std::vector<std::vector<int>> cpu_l3_groups() {
     std::vector<char> buf(len);
     if (!GetLogicalProcessorInformationEx(RelationCache, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len))
         return groups;
-    // Collect physical-core primary logical processors so SMT siblings never collide on the same Zen/Intel core.
-    const CpuTopology topo = detect_cpu_topology(/*skip_first=*/false, CpuAffinity::All);
-    std::vector<uint8_t> is_primary;
-    for (int cpu : topo.worker_cores) {
-        if (cpu >= 0) {
-            if ((size_t) cpu >= is_primary.size()) is_primary.resize((size_t) cpu + 1, 0);
-            is_primary[(size_t) cpu] = 1;
-        }
-    }
     for (DWORD off = 0; off < len;) {
         const auto* info = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*) (buf.data() + off);
         if (info->Relationship == RelationCache && info->Cache.Level == 3 &&
             (info->Cache.Type == CacheUnified || info->Cache.Type == CacheData)) {
             const GROUP_AFFINITY& a = info->Cache.GroupMask;
-            std::vector<int> all_g, pri_g;
+            std::vector<int> g;
             for (int i = 0; i < 64; ++i)
-                if (a.Mask & ((KAFFINITY) 1 << i)) {
-                    const int lp = (int) a.Group * 64 + i;
-                    all_g.push_back(lp);
-                    if ((size_t) lp < is_primary.size() && is_primary[(size_t) lp]) pri_g.push_back(lp);
-                }
-            std::vector<int>& pick = !pri_g.empty() ? pri_g : all_g;
-            if (!pick.empty()) groups.push_back(std::move(pick));
+                if (a.Mask & ((KAFFINITY) 1 << i)) g.push_back((int) a.Group * 64 + i);
+            if (!g.empty()) groups.push_back(std::move(g));
         }
         off += info->Size;
     }
@@ -544,13 +530,19 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
+std::vector<std::vector<int>> cpu_l3_groups(bool respect_affinity) {
     std::vector<std::vector<int>> groups;
+    std::vector<unsigned long> allowed_mask;
+    std::vector<int> allowed;
+    if (respect_affinity && detail::get_thread_affinity(allowed_mask, &allowed) != 0) return groups;
+    const auto eligible = [&](size_t cpu) {
+        return !respect_affinity || std::binary_search(allowed.begin(), allowed.end(), (int) cpu);
+    };
     std::set<std::vector<int>> seen;
     std::vector<char> online, mark;
     if (!read_cpu_list("/sys/devices/system/cpu/online", online)) return groups;
     for (size_t c = 0; c < online.size(); ++c) {
-        if (!online[c]) continue;
+        if (!online[c] || !eligible(c)) continue;
         // the cache whose level is 3 among the CPU's index<N> entries
         for (int idx = 0; idx < 8; ++idx) {
             const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index" + std::to_string(idx);
@@ -560,8 +552,8 @@ std::vector<std::vector<int>> cpu_l3_groups() {
             if (level != 3 || !read_cpu_list((dir + "/shared_cpu_list").c_str(), mark)) continue;
             std::vector<int> g;
             for (size_t k = 0; k < mark.size(); ++k)
-                if (mark[k]) g.push_back((int) k);
-            if (seen.insert(g).second) groups.push_back(std::move(g));
+                if (mark[k] && eligible(k)) g.push_back((int) k);
+            if (!g.empty() && seen.insert(g).second) groups.push_back(std::move(g));
             break;
         }
     }
@@ -604,4 +596,4 @@ bool cpu_has_arm_dotprod() { return false; }
 bool cpu_has_arm_i8mm() { return false; }
 #endif
 
-}  // namespace aether::platform
+}  // namespace basalt::platform

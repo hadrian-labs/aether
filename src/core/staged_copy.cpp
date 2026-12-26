@@ -1,12 +1,12 @@
-// src/core/staged_copy.cpp - see include/aether/core/staged_copy.hpp.
-#include "aether/core/staged_copy.hpp"
+// src/core/staged_copy.cpp - see include/basalt/core/staged_copy.hpp.
+#include "basalt/core/staged_copy.hpp"
 
-#include "aether/core/host_plan.hpp"
-#include "aether/core/on_device.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/core/on_device.hpp"
 
 #include <algorithm>
 
-namespace aether::core {
+namespace basalt::core {
 
 StagedCopy::~StagedCopy() { release(); }
 
@@ -207,4 +207,4 @@ bool StagedCopy::wait(std::string& err) {
     return true;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

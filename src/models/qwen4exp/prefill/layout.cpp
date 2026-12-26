@@ -1,31 +1,32 @@
 #include "state.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "layout.hpp"
-#include "aether/prefill/i8_gemm.hpp"
-#include "aether/ggml/ggml.h"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/kernels/cpu/pool.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
-#include "aether/models/qwen4exp/kernels/kv_stream.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q4.hpp"
-#include "aether/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "aether/models/qwen4exp/decode/layer.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_select.hpp"
-#include "aether/models/qwen4exp/prefill/gemm.hpp"
-#include "aether/models/qwen4exp/prefill/moe_fused.hpp"
-#include "aether/models/qwen4exp/prefill/moe_fused_iq.hpp"
-#include "aether/prefill/moe_mmq.hpp"
-#include "aether/prefill/moe_fp4.hpp"
-#include "aether/prefill/moe_mxfp8.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/models/qwen4exp/prefill/kernels.hpp"
-#include "aether/log.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -34,42 +35,41 @@
 #include <memory>
 #include <utility>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
-int g_fp4_terms = 1;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
     if (!fused::enabled()) return false;
-    const aether::kernels::cpu::ExpertLayout& lay = aether::kernels::cpu::expert_layout();
+    const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) return true;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
     // not cover would run MMQ in them at the full chunk and overflow them.  A pack with such a layer keeps MMQ's
     // buffers; its covered layers still take the fused kernels.
     static const bool all = [&lay] {
         for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
+            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type, (int) f.n_embd, (int) f.n_ff)) return false;
         return !lay.fmt.empty();
     }();
     return all;
 }
 
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
-void take_stage(Alloc& o, const core::SessionState& ss, const aether::kernels::QsaShapes& s,
-                aether::kernels::KvHostPools& st, bool& ok) {
+void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
+                basalt::kernels::KvHostPools& st, bool& ok) {
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
     if (q0.kv_mode != 1) return;
     const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
     if (q0.kv_k8v5) {
-        st.k_q80 = o.take<uint8_t>(rows * aether::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim), ok);
-        st.v_q51 = o.take<uint8_t>(rows * aether::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim), ok);
+        st.k_q80 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim), ok);
+        st.v_q51 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim), ok);
     } else if (q0.kv_q4) {
-        st.k_q4 = o.take<uint8_t>(rows * aether::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
-        st.v_q4 = o.take<uint8_t>(rows * aether::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+        st.k_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+        st.v_q4 = o.take<uint8_t>(rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
     } else if (q0.kv_int8) {
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.v_q = o.take<int8_t>(rows * s.head_dim, ok);
@@ -80,8 +80,8 @@ void take_stage(Alloc& o, const core::SessionState& ss, const aether::kernels::Q
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
 }
-aether::kernels::QsaAttnPools pools_of(const aether::kernels::KvHostPools& h, const int32_t* table) {
-    aether::kernels::QsaAttnPools p;
+basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table) {
+    basalt::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
     p.k_q4 = h.k_q4; p.v_q4 = h.v_q4; p.k_q80 = h.k_q80; p.v_q51 = h.v_q51;
     p.page_table = table;
@@ -124,12 +124,17 @@ uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
     return std::max({a.used, e.used, hc_bf16 ? moe_bytes + x.used : 0});
 }
 // The QSA layer's rows in BF16 and the attention without an FP32 output: the default int8 / FP16 KV (no rotation, no
-// hybrid, no Q4 or K8V5 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
+// hybrid, no Q4 or K8V5 pools) or NVFP4 on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
 // kernels' fallbacks.
-bool qsa_bf16_layout(const core::SessionState& ss, const aether::kernels::QsaShapes& s, int64_t cap) {
+bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaShapes& s, int64_t cap) {
     const core::QsaState& q = ss.qsa_states[ss.qsa_primary()];
-    return !q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5 && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
-           s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
+    const bool fp4_ok = q.kv_fp4 && !q.kv_hybrid && !q.kv_k8v5 &&
+                        basalt::kernels::qsa_prompt_union_nvfp4_ready() &&
+                        (q.kv_mode == 1 ||
+                         (q.k_q4 && q.v_q4 && (((uintptr_t) q.k_q4 | (uintptr_t) q.v_q4) & 15) == 0));
+    const bool kv_ok = (!q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5) || fp4_ok;
+    return kv_ok && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
+           s.n_head_kv >= 1 && s.n_head_kv <= 2 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
 }
 // The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles; in both the partitioned
 // select's candidates, of at least kSelectSlice queries at the capacity's depth.  A short chunk at a long context
@@ -138,13 +143,13 @@ bool qsa_bf16_layout(const core::SessionState& ss, const aether::kernels::QsaSha
 constexpr int64_t kSelectSlice = 64;
 uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks, bool bf) {
     const uint64_t rows = bf ? std::max<uint64_t>((uint64_t) T * ZV * sizeof(uint16_t),
-                                                   aether::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512)
+                                                   basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512)
                              : (uint64_t) T * ZV * sizeof(float);
-    return std::max(rows, aether::kernels::qsa_block_topk_part_scratch_bytes(std::min<int64_t>((int64_t) T, kSelectSlice),
+    return std::max(rows, basalt::kernels::qsa_block_topk_part_scratch_bytes(std::min<int64_t>((int64_t) T, kSelectSlice),
                                                                               max_blocks));
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const aether::kernels::QsaShapes& s, bool bf) {
+                       const basalt::kernels::QsaShapes& s, bool bf) {
     Alloc a; a.count_only = true; bool ok = true;
     if (bf) {
         a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 2 * ZV, ok); a.take<uint16_t>(T * ZV, ok);
@@ -159,15 +164,15 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
-    a.take<float>((size_t) attn_batch * aether::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+    a.take<float>((size_t) attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
     return a.used;
 }
 const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
-        const auto& lay = aether::kernels::cpu::expert_layout();
-        // Prefill::peer_bytes calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
-        const auto& sh = aether::models::qwen4exp::active_shape();
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        // Prefill::peer_memory calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
+        const auto& sh = basalt::models::qwen4exp::active_shape();
         const int64_t plan_n = sh.embd;
         const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;
         const bool on = mmq::built();
@@ -177,21 +182,6 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
-            // v8 per-expert NVFP4 + MXFP8 mixed layer (2048 x 512)
-            if (lay.native && lay.is_per_expert_fp4_mx8(l) && lay.fmt[(size_t) l].n_embd == plan_n &&
-                lay.fmt[(size_t) l].n_ff == plan_ff) {
-                if (p.mx8.empty()) p.mx8.assign(p.layer.size(), 0);
-                if (p.mixed_v8.empty()) p.mixed_v8.assign(p.layer.size(), 0);
-                p.mx8[(size_t) l] = 1;
-                p.mx8_any = true;
-                p.mixed_v8[(size_t) l] = 1;
-                p.mixed_v8_any = true;
-                p.layer[(size_t) l] = 1;
-                p.any = true;
-                p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, plan_ff, plan_n));
-                p.d_max = std::max(p.d_max, mmq::matrix_bytes(GGML_TYPE_NVFP4, plan_n, plan_ff));
-                continue;
-            }
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&
@@ -208,7 +198,7 @@ const MmqPlan& mmq_plan() {
             if (!mmq::fits(gt, ut == gt ? 2 * plan_ff : plan_ff) || !mmq::fits(ut, plan_ff) || !mmq::fits(dt, plan_n)) {
                 // Q6_K experts never take the FP16 path: a build without their MMQ instance refuses the pack
                 if (gt == 14 || dt == 14) {
-                    aether::log::error("aether", "prefill: layer %lld has Q6_K experts and no MMQ kernel takes them", (long long) l);
+                    basalt::log::error("basalt", "prefill: layer %lld has Q6_K experts and no MMQ kernel takes them", (long long) l);
                     std::exit(1);
                 }
                 p.fallback = true;
@@ -240,31 +230,25 @@ struct MoeBufs { size_t gu, h, xq, hq; };
 // in Xq (the layer's token planes) and Hq (H planes).
 bool fp4_pack() {
     static const bool any = [] {
-        const auto& lay = aether::kernels::cpu::expert_layout();
+        const auto& lay = basalt::kernels::cpu::expert_layout();
         if (!lay.native) return false;
-        for (size_t l = 0; l < lay.fmt.size(); ++l) {
-            const auto& f = lay.fmt[l];
-            if ((f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) ||
-                lay.is_per_expert_fp4_mx8((int64_t) l))
-                return true;
-        }
+        for (const auto& f : lay.fmt)
+            if (f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) return true;
         return false;
     }();
     return any;
 }
 size_t fp4_x_bytes(size_t tokens, int64_t /*ne*/) {
-    return al256(fp4::token_bytes((int64_t) tokens, fp4_terms() * N)) + al256(tokens * sizeof(float));
+    return al256(fp4::token_bytes((int64_t) tokens, N)) + al256(tokens * sizeof(float));
 }
 size_t fp4_h_bytes(size_t rows) {
-    const size_t tables = fp4_terms() == 2 ? al256((size_t) 3 * (MMQ_GROUP + 1) * 4) + al256(MMQ_GROUP * sizeof(unsigned long long))
-                                           : al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
-    return al256(fp4::a4_bytes((int64_t) rows, fp4_terms() * FF, MMQ_GROUP)) +
-           al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) + tables;
+    return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
+           al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
     static const bool all = [] {
-        const auto& lay = aether::kernels::cpu::expert_layout();
+        const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
         if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
         for (size_t l = 0; l < lay.fmt.size(); ++l)
@@ -275,56 +259,30 @@ bool fp4_every_layer() {
     }();
     return all;
 }
-// Every layer's experts are either NVFP4 (on the FP4 tensor-core path at T >= FP4_MIN_TOKENS) or MXFP8 (on the FP8
-// tensor-core path at every chunk size), with at least one NVFP4 layer.  No layer runs MMQ for T >= FP4_MIN_TOKENS,
-// so mixed NVFP4 + MXFP8 packs can keep the host-sync-free flat NVFP4 kernel on all NVFP4 layers while MXFP8 layers
-// take mx8_flat.
-bool fp4_or_mx8_every_layer() {
-    static const bool all = [] {
-        const auto& lay = aether::kernels::cpu::expert_layout();
-        const MmqPlan& mp = mmq_plan();
-        if (!lay.native || lay.fmt.empty() || (!mp.any && !mp.mx8_any) || mp.layer.size() < lay.fmt.size()) return false;
-        bool any_fp4 = false;
-        for (size_t l = 0; l < lay.fmt.size(); ++l) {
-            const bool is_mix = mp.mixed_v8_any && l < mp.mixed_v8.size() && mp.mixed_v8[l];
-            const bool is_fp4 = is_mix || (mp.layer[l] && lay.fmt[l].gu_type == GGML_TYPE_NVFP4 &&
-                                lay.fmt[l].d_type == GGML_TYPE_NVFP4 && lay.fmt[l].tail != 0);
-            const bool is_mx8 = mp.mx8_any && l < mp.mx8.size() && mp.mx8[l];
-            if (!is_fp4 && !is_mx8) return false;
-            if (is_fp4) any_fp4 = true;
-        }
-        return any_fp4;
-    }();
-    return all;
-}
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
-// Works for both uniform NVFP4 packs and mixed NVFP4 + MXFP8 packs (each NVFP4 layer runs fp4_fused, each MXFP8 layer
-// runs mx8_flat, and moe_bufs/dm_floats take the union of both paths' scratch).
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && !fused_ring() && fp4_or_mx8_every_layer() && ring_slots(T) > STAGE &&
+    return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by
 // the layer's absolute row, so the cap also covers that chunk's rows.
 size_t group_rows_cap(size_t T) {
-    if (!(fp4_or_mx8_every_layer() && (int64_t) T >= FP4_MIN_TOKENS))
-        return T * K;
+    if (!(fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS)) return T * K;
     return std::min(T * K, std::max(T, (size_t) (FP4_MIN_TOKENS - 1) * K));
 }
 // The floats of Dm, the down products' rows.  The flat FP4 path's TMA down writes BF16 slot rows (T * K of N) and the
-// slots' assignment table after them (expert_fp4.cpp); MXFP8 layers and chunks below the streamed walk write FP32 rows.
+// slots' assignment table after them (expert_fp4.cpp); a chunk below the streamed walk's size runs MMQ's FP32 rows.
 size_t dm_floats(size_t T, bool fp4_fused) {
-    const size_t bf16_rows = al256(T * K * N * sizeof(uint16_t)) + al256(T * K * sizeof(int32_t));
-    if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF) || mmq_plan().mx8_any)
-        return std::max<size_t>(T * K * N, (bf16_rows + 3) / 4);
+    if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF)) return T * K * N;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
+    const size_t bf16_rows = al256(T * K * N * sizeof(uint16_t)) + al256(T * K * sizeof(int32_t));
     return std::max<size_t>(ts * K * N, (bf16_rows + 3) / 4);
 }
 MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (fp4_fused) {
-        // MMQ runs only on chunks below FP4_MIN_TOKENS (fp4_fused_layout guarantees fp4_or_mx8_every_layer());
+        // MMQ runs only on chunks below FP4_MIN_TOKENS (fp4_fused_layout guarantees fp4_every_layer());
         // chunks in [FP4_MIN_TOKENS, stream_all_min()) run Group::compute_fp4 using fp4_x_bytes/fp4_h_bytes/gr.
         const size_t qt = (size_t) std::min<int64_t>((int64_t) T, FP4_MIN_TOKENS - 1);
         const size_t gr = group_rows_cap(T);
@@ -333,15 +291,14 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t gu_f = std::max<size_t>(qt * K * 2 * FF, (grp_b + 3) / 4);
         const size_t h_f = std::max({qt * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
         const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert));
-        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), fp4_terms() * FF, (int) n_expert)) +
-                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float)) +
-                                (fp4_terms() == 2 ? al256(fp4::kMaxBatch * sizeof(unsigned long long)) : 0);
+        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), FF, (int) n_expert)) +
+                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float));
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
     }
     if (!fused) {
-        // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4/MXFP8 planes cover the rest
-        const size_t qt = fp4_or_mx8_every_layer() && (int64_t) T >= FP4_MIN_TOKENS ? (size_t) (FP4_MIN_TOKENS - 1) : T;
+        // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4 planes cover the rest
+        const size_t qt = fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS ? (size_t) (FP4_MIN_TOKENS - 1) : T;
         const size_t gr = group_rows_cap(T);
         size_t xq = mmq::q8_bytes((int64_t) (qt * K), N), hq = mmq::q8_bytes((int64_t) (qt * K), FF);
         if (fp4_pack()) { xq = std::max(xq, fp4_x_bytes(T, n_expert)); hq = std::max(hq, fp4_h_bytes(gr)); }
@@ -360,9 +317,9 @@ MoeBufs mx8_bufs(size_t T, int64_t n_expert) {
     return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, T * K * FF,
             al256(mxfp8::act_bytes((int64_t) T, N)), hq};
 }
-Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T, size_t xq_off) {
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
     Mx8Ptrs p;
-    p.xa = (uint8_t*) xq + xq_off;
+    p.xa = xq;
     p.hf = h;
     p.ha = hq;
     uint8_t* t = (uint8_t*) hq + al256(mxfp8::act_bytes(T * K, FF));
@@ -375,11 +332,7 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
     if (mmq_plan().mx8_any) {
         const MoeBufs x = mx8_bufs(T, n_expert);
-        const size_t qt = std::min<size_t>(T, (size_t) (FP4_MIN_TOKENS - 1));
-        const size_t xq_need = mmq_plan().mixed_v8_any
-            ? al256(std::max(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert))) + al256(mxfp8::act_bytes((int64_t) T, N))
-            : x.xq;
-        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, xq_need), std::max(b.hq, x.hq)};
+        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
     }
     return b;
 }
@@ -387,26 +340,23 @@ Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t /*n_expert*/) {
     Fp4Ptrs p;
     uint8_t* x = (uint8_t*) xq;
     p.a4x = x;
-    p.gsx = (float*) (x + al256(fp4::token_bytes(T, fp4_terms() * N)));
+    p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
     const size_t hrows = group_rows_cap((size_t) T);
-    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, fp4_terms() * FF, MMQ_GROUP)));
+    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, FF, MMQ_GROUP)));
     p.toh = (int32_t*) ((uint8_t*) p.gsh + al256(fp4::scale_count((int64_t) hrows, MMQ_GROUP) * 4));
     p.rel = p.toh + (MMQ_GROUP + 1);
-    p.blk = p.rel + (MMQ_GROUP + 1);
-    p.blobs = (unsigned long long*) ((uint8_t*) p.toh + al256((size_t) 3 * (MMQ_GROUP + 1) * 4));
     return p;
 }
 Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert) {
     Fp4FusedPtrs p;
     uint8_t* x = (uint8_t*) xq;
     p.a4x = x;
-    p.gsx = (float*) (x + al256(fp4::token_bytes(T, fp4_terms() * N)));
+    p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
-    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, fp4_terms() * FF, (int) n_expert)));
-    p.blobs = (unsigned long long*) ((uint8_t*) p.gsh + al256(fp4::scale_count(T * K, (int) n_expert) * sizeof(float)));
+    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, FF, (int) n_expert)));
     p.grp = gu;
     uint8_t* g = (uint8_t*) gu + al256(fused::group_bytes(T * K, (int) n_expert));
     p.tile_off = (int32_t*) g;
@@ -435,6 +385,19 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
 
 }
 
+// An MMQ group is consumed on the compute stream before the combine writes bo.
+// TP has finished both the reads and the peer sends of the previous bo by then.
+static size_t group_down_offset(const MmqPlan& mp) {
+    return al256(MMQ_GROUP * mp.gu_max + MMQ_TAIL);
+}
+
+static size_t output_bytes(size_t T, bool tp) {
+    const size_t rows = T * N * sizeof(uint16_t);
+    const MmqPlan& mp = mmq_plan();
+    if (!tp || !(mp.any || mp.mx8_any)) return rows;
+    return std::max(rows, group_down_offset(mp) + MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES);
+}
+
 bool Prefill::carve(size_t T, void* alloc) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
@@ -445,9 +408,25 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.Rb = (uint16_t*) m.R;
     m.inj = o.take<float>(T * HC, ok);
     m.grs = o.take<float>(T * HC, ok);   // the row scales: written by the hc read, read by the next mix
-    m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
-    m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<uint16_t>(T * N, ok);
-    m.steps_dev = o.take<int32_t>(T * aether::kernels::kStepCount, ok);
+    // The TP layer loop keeps R in BF16. The mixed rows die before PLE, a control vector
+    // or the chunk hand-off widens R, and are regenerated after it narrows again.
+    // The three images occupy exactly the upper half of the FP32 allocation (D = 4N).
+    if (m.tp_sync != nullptr) {
+        if (!ok) return false;
+        m.mixed = m.R + T * D / 2;
+        m.mixed_bf = reinterpret_cast<uint16_t*>(m.mixed + T * N);
+        m.mixed_h = m.mixed_bf + T * N;
+    } else {
+        m.mixed = o.take<float>(T * N, ok);
+        m.mixed_bf = o.take<uint16_t>(T * N, ok);
+        m.mixed_h = o.take<uint16_t>(T * N, ok);
+    }
+    m.bo = reinterpret_cast<uint16_t*>(o.take<uint8_t>(output_bytes(T, m.tp_sync != nullptr), ok));
+    if (m.tp_sync != nullptr) {   // TP: the FP32 partials (shared expert folds in place) and the amax exchange (state.hpp)
+        m.tp_bo32 = o.take<float>(T * N, ok);
+        m.tp_amax = o.take<float>(3 * T * K + 4, ok);
+    }
+    m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
     m.act_i8 = o.take<uint8_t>(act_plane_bytes(T, m.g->native_dense), ok);
     m.gemm.bind_i8(m.act_i8, act_plane_bytes(T, m.g->native_dense));
@@ -455,11 +434,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
     }
-    aether::kernels::QsaShapes s = aether::kernels::qsa_real_shapes();
+    basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    m.cap = aether::kernels::qsa_selection_width(aether::kernels::kTopkMaxCells, s);
+    m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     m.qsa_bf16 = qsa_bf16_layout(ss, s, m.cap);
     {
@@ -519,7 +498,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-            m.attn_scratch = b.take<float>((size_t) m.attn_batch * aether::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+            m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         }
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
@@ -539,25 +518,37 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
+    // Only the FP16 fallback dequantizes whole expert matrices.
+    if (m.tp_sync == nullptr || mmq_plan().fallback) {
+        for (int i = 0; i < DQ; ++i) {
+            m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok);
+            m.dq_d[i] = o.take<uint16_t>(N * FF, ok);
+        }
+    }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
         m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
-        m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        if (m.tp_sync != nullptr) {
+            if (!ok) return false;
+            m.grp_gu = reinterpret_cast<uint8_t*>(m.bo);
+            m.grp_d = m.grp_gu + group_down_offset(mp);
+        } else {
+            m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
+            m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        }
         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
         // lends them - a write now would corrupt a resident expert)
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
-    m.ring = ring_slots(T);
+    m.ring = m.tp_sync != nullptr ? 0 : ring_slots(T);
     for (int i = 0; i < m.ring; ++i) {
         m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
         m.used_of[i] = i;
     }
     m.ple_emb = o.take<float>(T * N, ok);
-    m.ple_norm = o.take<float>((size_t) aether::kernels::ple_hc_dim(), ok);
+    m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -569,10 +560,12 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess) {
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess || cudaStreamSynchronize(m.copy) != cudaSuccess ||
+        (m.history_copy != nullptr && cudaStreamSynchronize(m.history_copy) != cudaSuccess)) {
         err = "prefill: relayout: the stream failed";
         return false;
     }
+    m.history_busy = false;
     bool ok = true;
     Alloc o;
     o.base = (uint8_t*) borrow;
@@ -599,24 +592,18 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
     return mixed;
 }
 
-void Prefill::Impl::fp4_tokens(int64_t T, void* a4, float* gs, void* stream) {
-    const bool had16 = aether::kernels::cpu::expert_layout().nvfp4_hadamard == 16;
-    if (fp4_terms() == 2) fp4::quantize_tokens(mixed32(T, stream), T, N, N, a4, gs, stream, true, had16);
-    else if (mixed32_ok) fp4::quantize_tokens(mixed, T, N, N, a4, gs, stream, false, had16);
-    else fp4::quantize_tokens_f16(mixed_h, T, N, N, a4, gs, stream, had16);
-}
-
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
-void Prefill::set_act_bits(int bits) { g_fp4_terms = bits == 8 ? 2 : 1; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
+void Prefill::set_link_gbps(double gbps) { impl_->link_gbps = gbps > 0.0 ? gbps : 0.0; }
 void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
 int Prefill::ring_depth() const { return impl_->ring; }
 double Prefill::pinned_share() { return g_pinned_share; }
 
 namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack of a borrowed region
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                               bool tp) {
     // the same allocation sequence as `init`, counted
     sync_dims(g);
     const size_t T = (size_t) chunk;
@@ -626,47 +613,56 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
+    // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, TP's FP32 rows, steps, the int8
     // activations (the other hyper-connection rows live in the region).
     f(T * D);
-    f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
-    o.take<int32_t>(T * aether::kernels::kStepCount, ok);
+    f(T * HC); f(T * HC);
+    if (!tp) { f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); }
+    o.take<uint8_t>(output_bytes(T, tp), ok);
+    if (tp) { f(T * N); f(3 * T * K + 4); }
+    o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
     o.take<uint8_t>(act_plane_bytes(T, g.native_dense), ok);
     if (g.native_dense) f(native_floats());
-    aether::kernels::QsaShapes s = aether::kernels::qsa_real_shapes();
+    basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    const int64_t cap = aether::kernels::qsa_selection_width(aether::kernels::kTopkMaxCells, s);
+    const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
+    if (!tp || mmq_plan().fallback)
+        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        if (!tp) {
+            o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
+            o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
+        }
     }
-    for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+    if (!tp)
+        for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
-    f((size_t) aether::kernels::ple_hc_dim());
-    aether::kernels::KvHostPools stage;
+    f((size_t) basalt::kernels::ple_hc_dim());
+    basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                          uint64_t* used, uint64_t* capacity) {
+                          uint64_t* used, uint64_t* capacity, bool tp) {
     sync_dims(g);
+    kernels::TpSync sync;
     Prefill p;
+    if (tp) p.set_tp(&sync);
     Impl& m = *p.impl_;
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk) - kSizingSlack;   // the layout must fit the count itself
+    const uint64_t cap = bytes_needed(g, ss, chunk, tp) - kSizingSlack;   // the layout must fit the count itself
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
@@ -689,6 +685,22 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     for (const auto& a : written)
         for (const auto& b : read)
             if (a.first < b.second && b.first < a.second) ok = false;
+    if (ok && tp) {
+        // The BF16 residual and the three live mixed images must partition R.
+        const auto r = span(m.R, T * D * 4);
+        const auto mx = span(m.mixed, T * N * 4);
+        const auto bf = span(m.mixed_bf, T * N * 2);
+        const auto h = span(m.mixed_h, T * N * 2);
+        if (mx.first != r.first + T * D * 2 || mx.second != bf.first || bf.second != h.first ||
+            h.second != r.second || m.ring != 0) ok = false;
+        const MmqPlan& mp = mmq_plan();
+        if (mp.any || mp.mx8_any) {
+            const auto gu = span(m.grp_gu, MMQ_GROUP * mp.gu_max + MMQ_TAIL);
+            const auto dn = span(m.grp_d, MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES);
+            const auto bo = span(m.bo, output_bytes(T, true));
+            if (gu.first != bo.first || gu.second > dn.first || dn.second > bo.second) ok = false;
+        }
+    }
     if (used) *used = o.used;
     if (capacity) *capacity = cap;
     return ok && o.used <= cap;
@@ -696,4 +708,4 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

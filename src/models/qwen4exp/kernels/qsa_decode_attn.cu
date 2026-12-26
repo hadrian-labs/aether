@@ -1,11 +1,11 @@
-// src/models/qwen4exp/kernels/qsa_decode_attn.cu - see include/aether/models/qwen4exp/kernels/qsa_decode_attn.hpp.
-#include "aether/models/qwen4exp/kernels/qsa_decode_attn.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q8.hpp"
-#include "aether/kernels/packed_byte.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q4.hpp"
-#include "aether/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_seg.hpp"
-#include "aether/kernels/kv_fp4.cuh"
+// src/models/qwen4exp/kernels/qsa_decode_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp.
+#include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/kernels/packed_byte.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -13,11 +13,11 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -71,4 +71,4 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

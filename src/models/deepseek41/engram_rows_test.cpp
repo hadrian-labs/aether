@@ -11,7 +11,7 @@
 #include <random>
 #include <vector>
 
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 
@@ -34,8 +34,8 @@ void ref_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
 void ref_dequantize_row_q5_K(const uint8_t* x, float* y) {
     const uint8_t* ql = x + 48;        // x->qs
     const uint8_t* qh = x + 16;        // x->qh
-    const float d = aether::fp16_to_fp32(read_u16(x));
-    const float min = aether::fp16_to_fp32(read_u16(x + 2));
+    const float d = basalt::fp16_to_fp32(read_u16(x));
+    const float min = basalt::fp16_to_fp32(read_u16(x + 2));
     int is = 0;
     uint8_t sc, m;
     uint8_t u1 = 1, u2 = 2;
@@ -59,7 +59,7 @@ void ref_dequantize_row_q6_K(const uint8_t* x, float* y) {
     const uint8_t* ql = x;
     const uint8_t* qh = x + 128;
     const int8_t* sc = (const int8_t*) (x + 192);
-    const float d = aether::fp16_to_fp32(read_u16(x + 208));
+    const float d = basalt::fp16_to_fp32(read_u16(x + 208));
     for (int n = 0; n < 256; n += 128) {
         for (int l = 0; l < 32; ++l) {
             const int is = l / 16;
@@ -140,6 +140,19 @@ int main() {
         bad4 += std::memcmp(got.data(), want.data(), (size_t) values * sizeof(float)) != 0;
     }
     std::printf("Q6_K rows, 512 random super-blocks: %s\n", bad4 ? "FAIL" : "bit-exact with ggml");
+    // E4M3 lookup table: all 256 codes bit-exact against the ldexp definition (including -0.0 and NaN -> 0.0).
+    int bad_e4m3 = 0;
+    for (int c = 0; c < 256; ++c) {
+        const int e = (c >> 3) & 15, m = c & 7;
+        float want = 0.f;
+        if (!(e == 15 && m == 7)) {
+            want = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.f + (float) m * 0.125f, e - 7);
+            if (c & 0x80) want = -want;
+        }
+        const float got_v = basalt::e4m3_to_fp32((uint8_t) c);
+        bad_e4m3 += std::memcmp(&got_v, &want, sizeof(float)) != 0;
+    }
+    std::printf("E4M3 LUT, all 256 codes: %s\n", bad_e4m3 ? "FAIL" : "bit-exact");
     // MXFP8: 512 random rows against the definition (an E4M3 code times 2^(scale - 127) per 32 values). The scales keep
     // every product finite; the reserved NaN code reads as 0.
     int bad5 = 0;
@@ -176,7 +189,7 @@ int main() {
     }
     std::vector<float> got(256), want(256);
     engram_row_f32(kEngramIq4Nl, 256, row.data(), got.data());
-    for (int b = 0; b < 8; ++b) aether::dequantize_iq4_nl(row.data() + b * 18, want.data() + b * 32);
+    for (int b = 0; b < 8; ++b) basalt::dequantize_iq4_nl(row.data() + b * 18, want.data() + b * 32);
     bad2 = std::memcmp(got.data(), want.data(), 256 * sizeof(float)) != 0;
     std::printf("IQ4_NL rows: %s\n", bad2 ? "FAIL" : "same as the block dequantizer");
     // the row geometry the pack's meta must agree with: 256 values a row, whole blocks only, 0 otherwise
@@ -188,5 +201,5 @@ int main() {
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
                        engram_row_bytes(8, 256) == 0;
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes ? 1 : 0;
 }

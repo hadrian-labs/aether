@@ -21,8 +21,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-#include "aether/models/deepseek41/prefill_attn.hpp"
-#include "aether/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/prefill_attn.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 #include "cache_rows.cuh"
 #include "mqa_tc_helpers.cuh"
 
@@ -34,7 +34,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 namespace {
 
 using mqa_tc::e4m3x2_to_h2;
@@ -367,4 +367,4 @@ void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
     else launch_fused<false>(a, sparse, s);
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

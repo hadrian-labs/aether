@@ -1,15 +1,15 @@
 // src/models/gemma4/vision_parity.cpp - Gemma 4's image encoder on the real projector: per picture its plan, the encode time
 // and the rows, written for an outside reference with the picture the encoder read.
 //
-//   gemma4_vision_parity <model.aether | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...
+//   gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...
 //
 // --dump: DIR/<name>.rgb (the prepared picture, interleaved u8), DIR/<name>.dims (its width and height), DIR/<name>.f32 (the
 // rows [cells][width] as float32) and DIR/<name>.pooled.f32 (the pooled rows before the projection). The time is the mean of
 // N encodes after a first one (the picture's bytes to the card and the rows back included). --cells: the soft-token budget
 // (default 280, the model's). Exit status 1 when an encode fails.
-#include "aether/core/model_file.hpp"
-#include "aether/vision/encoder_cuda.hpp"
-#include "aether/vision/mmproj.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
+#include "basalt/vision/mmproj.hpp"
 #include "models/gemma4/vision.hpp"
 
 #include <chrono>
@@ -20,8 +20,8 @@
 #include <string>
 #include <vector>
 
-using namespace aether;
-using namespace aether::models::gemma4;
+using namespace basalt;
+using namespace basalt::models::gemma4;
 
 namespace {
 
@@ -58,13 +58,13 @@ int main(int argc, char** argv) {
         else images.push_back(a);
     }
     if (model.empty() || images.empty()) {
-        std::fprintf(stderr, "usage: gemma4_vision_parity <model.aether | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...\n");
+        std::fprintf(stderr, "usage: gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...\n");
         return 2;
     }
     std::string err;
     core::ModelFile file;
     core::FileRange range(model);
-    if (model.size() > 7 && model.compare(model.size() - 7, 7, ".aether") == 0) {
+    if (model.size() > 7 && model.compare(model.size() - 7, 7, ".basalt") == 0) {
         if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
             std::printf("no vision/mmproj in %s %s\n", model.c_str(), err.c_str());
             return 2;

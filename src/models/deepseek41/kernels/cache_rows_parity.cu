@@ -2,14 +2,14 @@
 // byte, on random rows and on the edge cases (ties, saturation, tiny and zero groups, -0); the readers against the CPU
 // unpacking, bit for bit; and the decoded values against the reference roundings held as fp32 and as fp16 (what an fp16
 // cache of the rounded values would hold).
-#include "aether/models/deepseek41/attn_index.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 #include "cache_rows.cuh"
 #include "test_util.hpp"
 
 #include <cstring>
 
 using namespace dstest;
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 

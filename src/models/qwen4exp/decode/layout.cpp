@@ -1,10 +1,10 @@
 // src/models/qwen4exp/decode/layout.cpp - the shape checks.  See the header for why this exists.
 #include <cstring>
-#include "aether/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 
 #include <cstdio>
 
-namespace aether::core {
+namespace basalt::core {
 namespace {
 
 /// A required 2-D shape.  `ne0` is the CONTIGUOUS axis, matching the manifest and `s_gemv`'s convention
@@ -63,9 +63,9 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"ffn_down.weight", g.n_ff, g.n_embd, false, false},
         // MoE, EVERY layer
         {"ffn_gate_inp.weight", g.n_embd, g.n_expert, false, false},
-        {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_up_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_down_shexp.weight", g.n_ff, g.n_embd, false, false},
+        {"ffn_gate_shexp.weight", g.n_embd, g.ffn_width(), false, false},
+        {"ffn_up_shexp.weight", g.n_embd, g.ffn_width(), false, false},
+        {"ffn_down_shexp.weight", g.ffn_width(), g.n_embd, false, false},
         // GDN only
         {"attn_qkv.weight", g.n_embd, g.ssm_conv_channels, false, true},
         {"attn_gate.weight", g.n_embd, g.ssm_value_dim, false, true},
@@ -149,14 +149,6 @@ std::string LayerView::name(const char* suffix) const {
     return "blk." + std::to_string(layer_) + "." + suffix;
 }
 
-bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err) {
-    if (layer < 0 || layer >= g.n_layers) {
-        err = "layer " + std::to_string(layer) + " is outside 0.." + std::to_string(g.n_layers - 1);
-        return false;
-    }
-    return check_one(table, g, layer, err);
-}
-
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err) {
     int64_t n_qsa = 0, n_gdn = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -181,4 +173,4 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
     return true;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

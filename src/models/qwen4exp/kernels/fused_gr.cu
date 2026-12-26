@@ -1,9 +1,9 @@
-// src/models/qwen4exp/kernels/fused_gr.cu - see include/aether/models/qwen4exp/kernels/fused_gr.hpp.
-#include "aether/models/qwen4exp/kernels/fused_gr.hpp"
-#include "aether/kernels/bf16_bits.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/hc_fp8_mix.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
+// src/models/qwen4exp/kernels/fused_gr.cu - see include/basalt/models/qwen4exp/kernels/fused_gr.hpp.
+#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
@@ -17,11 +17,11 @@
 #include <random>
 #include <string>
 #include <vector>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -66,7 +66,7 @@ static void a3b_fp8_read(const FusedGrArgs& a, void* stream) {
     h.inject_out = a.inject_out;
     h.mixed = a.mixed;
     if (!hc_fp8_mix_read(h, stream)) {
-        aether::log::error("aether", "fused_gr_read: the FP8 read refused its arguments");
+        basalt::log::error("basalt", "fused_gr_read: the FP8 read refused its arguments");
         std::exit(1);
     }
 }
@@ -117,4 +117,4 @@ void fused_gr_check() {
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

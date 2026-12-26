@@ -1,6 +1,6 @@
 // src/kernels/cpu/exl3_avx2_tables.hpp - the AVX2 state tables shared by the EXL3 mul1 rows (exl3_avx2.cpp) and the
 // STQ-Trellis PAIR1 rows (stq_pair_avx2.cpp).  Internal: not installed, and compiled only into AVX2 translation units.
-// Included inside the anonymous namespace of `aether::kernels::cpu::exl3_detail`.
+// Included inside the anonymous namespace of `basalt::kernels::cpu::exl3_detail`.
 //
 // Per block of 128 inputs (8 tiles) and group of 32 steps, a tile's 16 inputs against outputs g and g + 8.  Eight
 // states come from a 16-byte read of the tile in place, broadcast to both lanes, with a vpshufb, a variable shift and
@@ -85,11 +85,16 @@ inline Tables make_tables(int bytes, int rate, int den) {
         for (int u = 0; u < 32; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {   // 8 steps of at most 8 bits and a 16-byte window always fit
-            aether::log::error("aether", "exl3 tables: no window fits rate %d / %d", rate, den);
+            basalt::log::error("basalt", "exl3 tables: no window fits rate %d / %d", rate, den);
             std::abort();
         }
     }
     for (int u = 0; u < 32; u += t.share) place(u, t.share, true);
+    // Group 0's first window (u < share) always wraps (step 0 ends at <= 8 bits, so s0 < 0); later windows never wrap.
+    if (t.c[0].boff[0] >= 0) {
+        basalt::log::error("basalt", "exl3 tables: expected wrap in first window for rate %d / %d", rate, den);
+        std::abort();
+    }
     return t;
 }
 
@@ -124,31 +129,43 @@ inline __m256i states8(__m256i v, const Chunk& c, int h) {
     return _mm256_and_si256(_mm256_srlv_epi32(s, _mm256_load_si256((const __m256i*) c.bshr[h])), _mm256_set1_epi32(0xffff));
 }
 inline __m256i bcast16(const uint8_t* p) { return _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) p)); }
-// the 16 bytes of half h of chunk c: from the tile in place, or (boff -1) the stitched [last word | bytes 0 .. 11]
-inline __m256i window(const uint8_t* tile, __m256i first, const Chunk& c, int h) {
-    return c.boff[h] < 0 ? first : bcast16(tile + c.boff[h]);
+// the stitched [last word | bytes 0 .. 11] of a tile in both 128-bit lanes without spilling through memory
+inline __m256i first_window(const uint8_t* tp, size_t tile) {
+    const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
+    const __m128i f128 = _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12);
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(f128), f128, 1);
 }
 // The four states8 vectors of group (lo, hi) of tile tp, (lo, 0) (hi, 0) (lo, 1) (hi, 1), from SH half chunks per
-// window (Tables::share); g0: group 0, whose windows may wrap to the tile's last word.
-template<int SH>
-inline void states32(const uint8_t* tp, size_t tile, bool g0, const Chunk& lo, const Chunk& hi, __m256i (&st)[4]) {
-    __m256i first = _mm256_setzero_si256();
-    if (g0) {
-        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
-        first = _mm256_broadcastsi128_si256(_mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12));
-    }
-    const auto win = [&](const Chunk& c, int h) { return g0 ? window(tp, first, c, h) : bcast16(tp + c.boff[h]); };
+// window (Tables::share); FirstGroup: group 0, where make_tables guarantees only the first window (u < SH) wraps.
+template<int SH, bool FirstGroup>
+inline void states32(const uint8_t* tp, size_t tile, const Chunk& lo, const Chunk& hi, __m256i (&st)[4]) {
     __m256i v[4];
-    if constexpr (SH == 4) {
-        v[0] = v[1] = v[2] = v[3] = win(lo, 0);
-    } else if constexpr (SH == 2) {
-        v[0] = v[2] = win(lo, 0);
-        v[1] = v[3] = win(hi, 0);
+    if constexpr (FirstGroup) {
+        const __m256i first = first_window(tp, tile);
+        if constexpr (SH == 4) {
+            v[0] = v[1] = v[2] = v[3] = first;
+        } else if constexpr (SH == 2) {
+            v[0] = v[2] = first;
+            v[1] = v[3] = bcast16(tp + hi.boff[0]);
+        } else {
+            v[0] = first;
+            v[1] = bcast16(tp + hi.boff[0]);
+            v[2] = bcast16(tp + lo.boff[1]);
+            v[3] = bcast16(tp + hi.boff[1]);
+        }
     } else {
-        v[0] = win(lo, 0);
-        v[1] = win(hi, 0);
-        v[2] = win(lo, 1);
-        v[3] = win(hi, 1);
+        (void) tile;
+        if constexpr (SH == 4) {
+            v[0] = v[1] = v[2] = v[3] = bcast16(tp + lo.boff[0]);
+        } else if constexpr (SH == 2) {
+            v[0] = v[2] = bcast16(tp + lo.boff[0]);
+            v[1] = v[3] = bcast16(tp + hi.boff[0]);
+        } else {
+            v[0] = bcast16(tp + lo.boff[0]);
+            v[1] = bcast16(tp + hi.boff[0]);
+            v[2] = bcast16(tp + lo.boff[1]);
+            v[3] = bcast16(tp + hi.boff[1]);
+        }
     }
     st[0] = states8(v[0], lo, 0);
     st[1] = states8(v[1], hi, 0);

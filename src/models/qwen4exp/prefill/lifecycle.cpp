@@ -1,25 +1,26 @@
-#include "aether/core/device_copy.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "state.hpp"
 #include "layout.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
-#include "aether/models/qwen4exp/prefill/gemm.hpp"
-#include "aether/core/host_plan.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <string>
 #include <thread>
 #include <vector>
 #include <memory>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
-// src/models/qwen4exp/prefill/lifecycle.cpp - see include/aether/models/qwen4exp/prefill/prefill.hpp.
+// src/models/qwen4exp/prefill/lifecycle.cpp - see include/basalt/models/qwen4exp/prefill/prefill.hpp.
 Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() { release(); }
 
@@ -37,6 +38,8 @@ void Prefill::release() {
     const core::OnDevice od(impl_->device);
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->history_copy) cudaStreamSynchronize(impl_->history_copy);
+    impl_->history_busy = false;
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
     impl_->peer_stage.release();
     impl_->stager.reset();
@@ -52,12 +55,13 @@ void Prefill::release() {
         impl_->ple_emb_host[b] = nullptr;
     }
     if (impl_->copy) { cudaStreamDestroy(impl_->copy); impl_->copy = nullptr; }
+    if (impl_->history_copy) { cudaStreamDestroy(impl_->history_copy); impl_->history_copy = nullptr; }
+    for (cudaEvent_t* ep : {&impl_->stage_available, &impl_->stage_append_done, &impl_->history_done})
+        if (*ep) { cudaEventDestroy(*ep); *ep = nullptr; }
     if (impl_->grp_host) { cudaFreeHost(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
-    if (impl_->cpu_x) { cudaFreeHost(impl_->cpu_x); impl_->cpu_x = nullptr; impl_->cpu_x_n = 0; }
     if (impl_->cpu_rows) { cudaFreeHost(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
     if (impl_->cpu_s) { cudaStreamDestroy(impl_->cpu_s); impl_->cpu_s = nullptr; }
-    for (cudaEvent_t* ep : {&impl_->cpu_ev_in, &impl_->cpu_ev_x, &impl_->cpu_gev[0], &impl_->cpu_gev[1], &impl_->ahead_ev})
-        if (*ep) { cudaEventDestroy(*ep); *ep = nullptr; }
+    if (impl_->ahead_ev) { cudaEventDestroy(impl_->ahead_ev); impl_->ahead_ev = nullptr; }
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
@@ -75,6 +79,14 @@ void Prefill::set_session(core::SessionState& ss) {
     impl_->warm.stop.store(false, std::memory_order_relaxed);
     impl_->warm.pending = false;
     impl_->ss = &ss;
+}
+
+void Prefill::set_tp(const kernels::TpSync* sync) {
+    impl_->tp_sync = sync;
+}
+
+void Prefill::set_tp_ple_share(TpPleShare* share) {
+    impl_->tp_ple = share;
 }
 
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,
@@ -123,7 +135,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         const int threads = std::max(2, std::min(4, hw / 4));
         if (!m.stager->init((size_t) MAXBLOB(), threads)) ok = false;
     }
-    m.steps_host.resize(T * aether::kernels::kStepCount);
+    m.steps_host.resize(T * basalt::kernels::kStepCount);
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
     {
         const size_t need = 3 * T * K + (size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2));
@@ -155,7 +167,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!m.ple_copied[b] && cudaEventCreateWithFlags(&m.ple_copied[b], cudaEventDisableTiming) != cudaSuccess)
             ok = false;
         if (!m.ple_go && cudaEventCreateWithFlags(&m.ple_go, cudaEventDisableTiming) != cudaSuccess) ok = false;
-        m.ple_rows[b].resize(T * aether::kernels::PLE_N_HEADS);
+        m.ple_rows[b].resize(T * basalt::kernels::PLE_N_HEADS);
     }
     if (m.guess_host == nullptr) {   // the routing guess of a chunk below stream_all_min(), outside the loan
         const int64_t rows = std::min<int64_t>(chunk, stream_all_min() - 1) * K;
@@ -175,8 +187,20 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         }
         for (int b = 0; b < 2; ++b) m.ahead_slot[b].assign((size_t) m.g->n_expert, -1);
     }
-    if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
-        const int64_t pages = ss.qsa_states[ss.qsa_primary()].n_pages;
+    if (const auto& qs0 = ss.qsa_states[ss.qsa_primary()]; qs0.kv_mode == 1) {   // KV streaming: staging identity table & async copy stream
+        if (qs0.kv_disk == nullptr) {
+            if (!m.history_copy && cudaStreamCreateWithFlags(&m.history_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+            for (cudaEvent_t* ep : {&m.stage_available, &m.stage_append_done, &m.history_done})
+                if (!*ep && cudaEventCreateWithFlags(ep, cudaEventDisableTiming) != cudaSuccess) ok = false;
+            m.history_busy = false;
+            const core::DeviceRates rates = core::device_rates(m.device);
+            if (m.link_gbps <= 0.0 && rates.link_bytes > 0.0) {
+                constexpr double kCopyShare = 0.9;   // host-to-device copy share of the driver's link rate (load/helpers)
+                m.link_gbps = rates.link_bytes * kCopyShare / 1e9;
+            }
+            m.card_bw_gbps = rates.mem_bytes / 1e9;
+        }
+        const int64_t pages = qs0.n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
         if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess) {
@@ -184,7 +208,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             ok = false;
         } else {
             m.owned.push_back(m.ident_table);
-            if (aether::core::device_copy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
+            if (basalt::core::device_copy(m.ident_table, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess)
                 ok = false;
         }
     }
@@ -209,4 +233,4 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
 // Every device buffer of a chunk of T tokens, from the Alloc `alloc` (after the GEMM scratch and workspace): `init`
 // once, and `relayout` for a request's own chunk.  The order is `bytes_needed`'s.
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

@@ -1,17 +1,17 @@
-// src/models/qwen4exp/kernels/qsa_dec_fused.cu - see include/aether/models/qwen4exp/kernels/qsa_dec_fused.hpp.
+// src/models/qwen4exp/kernels/qsa_dec_fused.cu - see include/basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp.
 //
 // Built with --use_fast_math like native_qsa.cu, native_rope.cu and native_qsa_indexer.cu, whose expressions this
 // repeats; the INT8 append (kv_q8.cu, built without it) uses explicit IEEE instructions.
-#include "aether/models/qwen4exp/kernels/qsa_dec_fused.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_seg.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/f16_bits.hpp"
-#include "aether/kernels/q8_1_finite.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q4.hpp"
-#include "aether/kernels/kv_fp4.cuh"
-#include "aether/kernels/kv_k8v5.cuh"
-#include "aether/models/qwen4exp/kernels/kv_q8.hpp"
-#include "aether/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/kv_k8v5.cuh"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,11 +19,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -76,5 +76,13 @@ void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeS
         default: q4_flash::qsa_dec_q_post(a, n, s, scaling, stream);
     }
 }
+void qsa_dec_idx_post(const QsaDecKvPost& k, const QsaDecQPost& q, int n, const QsaShapes& s, const RopeScaling& scaling,
+                      void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: q4_moe::qsa_dec_idx_post(k, q, n, s, scaling, stream); break;
+        case kA3bShape: q4_flash::qsa_dec_idx_post(k, q, n, s, scaling, stream); break;
+        default: q4_flash::qsa_dec_idx_post(k, q, n, s, scaling, stream);
+    }
+}
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

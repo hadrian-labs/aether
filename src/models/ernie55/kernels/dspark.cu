@@ -4,9 +4,9 @@
 //   - dspark_swa_block_attn: bidirectional block + sliding-window context attention with per-head attn_sink
 //   - dspark_markov_multimax_argmax: fused (base + markov_bias) -> multimax -> GPU argmax
 //   - dspark_confidence: sigmoid(dot(conf_w, [hcout; markov_embed]))
-#include "aether/models/ernie55/kernels.hpp"
+#include "basalt/models/ernie55/kernels.hpp"
 
-#include "aether/kernels/pdl.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -16,10 +16,10 @@
 #include <cfloat>
 #include <cmath>
 
-namespace aether::models::ernie55 {
+namespace basalt::models::ernie55 {
 namespace {
 
-namespace bk = aether::kernels;
+namespace bk = basalt::kernels;
 
 constexpr int kRopeDim = 64;
 constexpr int kRopePairs = 32;
@@ -502,4 +502,4 @@ void dspark_markov_q8_multimax_argmax(const float* base_logits, const void* mw2_
                    kArgmaxBlocks, out_tok);
 }
 
-}  // namespace aether::models::ernie55
+}  // namespace basalt::models::ernie55

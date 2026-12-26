@@ -8,8 +8,8 @@
 #include <cstdio>
 #include <string>
 
-using namespace aether;
-using namespace aether::models::gemma4;
+using namespace basalt;
+using namespace basalt::models::gemma4;
 
 namespace {
 

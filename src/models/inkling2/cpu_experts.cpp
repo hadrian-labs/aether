@@ -3,14 +3,14 @@
 
 #include "models/inkling2/cpu_expert_drain.hpp"
 
-#include "aether/core/progress.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/kernels/cpu/native_expert.hpp"
-#include "aether/kernels/iq_kernels.hpp"
-#include "aether/kernels/cpu/pool.hpp"
-#include "aether/log.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/models/inkling2/kernels.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
 #include "models/inkling2/model.hpp"
 
 #include <algorithm>
@@ -26,7 +26,7 @@
 #include <thread>
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 namespace cpu = kernels::cpu;
 
 static_assert(kBatchRows * 8 <= kMaxPairs, "a batch visit's RAM pairs fit one call");
@@ -121,7 +121,7 @@ struct CpuExperts::Impl {
     // The second card cannot finish a share: nothing may read the rows it owes, so the sticky abort word releases every
     // merge (the calls in flight are discarded, as when the engine ends).
     void peer_failed(const std::string& why) {
-        aether::log::error("aether inkling2", "the second card failed: %s", why.c_str());
+        basalt::log::error("basalt inkling2", "the second card failed: %s", why.c_str());
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
@@ -319,8 +319,8 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
         g_owner = &p;
         g_abort = [&p] { p.abort_and_drain(); };
     }
-    aether::core::release_gpu_fn().store(&release_bell);
-    aether::log::info("aether inkling2", "experts in RAM run on the CPU: %d pool workers%s", p.pool->workers(),
+    basalt::core::release_gpu_fn().store(&release_bell);
+    basalt::log::info("basalt inkling2", "experts in RAM run on the CPU: %d pool workers%s", p.pool->workers(),
                       p.peer ? ", beside the second card's" : "");
     return out;
 }
@@ -364,4 +364,4 @@ void CpuExperts::wake() {
     }
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

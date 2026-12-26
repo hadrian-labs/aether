@@ -1,7 +1,7 @@
 #pragma once
 
-namespace aether::program::cli {
+namespace basalt::program::cli {
 
 void usage();
 
-}  // namespace aether::program::cli
+}  // namespace basalt::program::cli

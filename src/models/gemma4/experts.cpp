@@ -1,12 +1,12 @@
 // src/models/gemma4/experts.cpp - see experts.hpp.
 #include "models/gemma4/experts.hpp"
 
-#include "aether/kernels/cpu/native_expert.hpp"
-#include "aether/kernels/cpu/pool.hpp"
-#include "aether/log.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/platform/cpu.hpp"
-#include "aether/platform/memory.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/platform/cpu.hpp"
+#include "basalt/platform/memory.hpp"
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>
@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 namespace cpu = kernels::cpu;
 
 namespace {
@@ -87,7 +87,7 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(err_mu);
             if (error.empty()) error = why;
         }
-        aether::log::error("aether gemma4", "experts off the card: %s", why.c_str());
+        basalt::log::error("basalt gemma4", "experts off the card: %s", why.c_str());
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
@@ -135,7 +135,7 @@ struct TierExperts::Impl {
                 continue;
             }
             if (stop.load(std::memory_order_relaxed)) return;
-            aether::platform::cpu_relax();
+            basalt::platform::cpu_relax();
             if ((++spins & 63u) != 0) continue;
             const auto now = std::chrono::steady_clock::now();
             if (const uint32_t wk = wakes.load(std::memory_order_acquire); wk != seen) {
@@ -277,7 +277,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Gemma4Model& m, core::Exper
     p.off = m.stage_experts() > 0 || std::find(p.on_card.begin(), p.on_card.end(), (uint8_t) 0) != p.on_card.end();
     if (p.off) {
         p.server = std::thread([&p] { p.serve(); });
-        aether::log::info("aether gemma4", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
+        basalt::log::info("basalt gemma4", "experts: the card's from its tables, the others through the doorbell (%d pool workers)",
                           tier.pool()->workers());
     }
     return out;
@@ -344,4 +344,4 @@ bool TierExperts::failed(std::string& err) const {
     return true;
 }
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

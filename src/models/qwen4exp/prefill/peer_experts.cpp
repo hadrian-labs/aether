@@ -1,29 +1,23 @@
 #include "experts.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/models/qwen4exp/prefill/gemm.hpp"
-#include "aether/models/qwen4exp/prefill/moe_fused.hpp"
-#include "aether/prefill/moe_mmq.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
     peer_now = use_mmq && !order_peer.empty();
     if (!peer_now) return true;
     PeerPrefill& P = *ppc;
-    aether::kernels::cpu::NativeFmt f_mix;
-    if (mixed_v8_l) {
-        std::string ferr;
-        (void) aether::kernels::cpu::native_fmt(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, N, FF, f_mix, ferr,
-                                                lay.fmt[(size_t) l].swiglu_limit, GGML_TYPE_NVFP4);
-    }
-    const auto& f = mixed_v8_l ? f_mix : lay.fmt[(size_t) l];
+    const auto& f = lay.fmt[(size_t) l];
     std::vector<PeerShare::Expert> ex;
     PeerShare::Layer L;
     L.gu_type = mmq_gt;
@@ -70,11 +64,11 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         cudaMemsetAsync(grp + blobs.size() * gub, 0, MMQ_TAIL, (cudaStream_t) stream);
         cudaMemsetAsync(grp_d + blobs.size() * db, 0, MMQ_TAIL, (cudaStream_t) stream);
     };
-    L.act = [native, tail, down_at](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
+    L.act = [native, tail, down_at, form = experts.scale_form()](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
         const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
-        mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n);
+        mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n, form);
     };
     return P.share->run(L, m.mixed32(T, m.cs), (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

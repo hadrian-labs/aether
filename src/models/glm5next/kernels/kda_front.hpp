@@ -15,7 +15,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 /// One token's front for `n_heads` heads of `hc` channels each (the model: 64 heads x 128).
 ///   x      [3 * n_heads * hc] f32   this token's raw q projection; `x + s * x_stride` is stream s (q, k, v)
@@ -49,4 +49,4 @@ void kda_front(const float* x, size_t x_stride, const float* hist, const float* 
 void kda_front_rows(const float* ext, const float* conv, const float* a, const float* dt, const float* a_neg,
                     const float* b_raw, float* fronts, int rows, int n_heads, int hc, cudaStream_t stream);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

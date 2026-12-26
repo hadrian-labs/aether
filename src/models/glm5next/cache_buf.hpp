@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 class GlmCaches {
 public:
@@ -81,4 +81,4 @@ private:
     size_t state_stride_ = 0, conv_stride_ = 0, mla_stride_ = 0, dlat_stride_ = 0, pooled_stride_ = 0, pend_stride_ = 0;   // floats per (sequence, layer)
 };
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

@@ -16,7 +16,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 /// One recurrent KDA step for `n_heads` heads at once, updating `state` in place.
 ///   state [n_heads][dv][dk] f32  in/out
@@ -38,4 +38,4 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
 bool kda_scan(float* state, const float* fronts, float* out, int rows, int n_heads, int dk, int dv,
               cudaStream_t stream, float* first = nullptr);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

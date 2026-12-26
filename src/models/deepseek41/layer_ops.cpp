@@ -2,7 +2,7 @@
 #include "models/deepseek41/layer_ops.hpp"
 
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 
 bool LayerOps::attention_batch(int layer, int64_t pos0, int n_tokens, const int32_t* tokens, const float* x, float* out,
                                int n_embd, void* stream, std::string& err) {
@@ -41,4 +41,4 @@ bool LayerOps::shared_expert_batch(int layer, int64_t pos0, int n_tokens, const 
     return true;
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

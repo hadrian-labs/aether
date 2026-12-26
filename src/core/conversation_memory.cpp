@@ -1,7 +1,7 @@
-#include "aether/core/conversation_memory.hpp"
+#include "basalt/core/conversation_memory.hpp"
 
-#include "aether/platform/memory.hpp"
-#include "aether/platform/system.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <charconv>
 #include <limits>
@@ -9,7 +9,7 @@
 #include <string>
 
 
-namespace aether::core {
+namespace basalt::core {
 
 std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
     std::optional<uint64_t> result;
@@ -30,15 +30,27 @@ std::optional<uint64_t> conversation_mem_available(std::istream& meminfo) {
 }
 
 std::optional<uint64_t> conversation_available_memory() {
-    aether::platform::HostMemory m;
-    if (aether::platform::host_available_memory(m)) return m.available;
-    const std::string path = aether::platform::meminfo_path();
+    basalt::platform::HostMemory m;
+    if (basalt::platform::host_available_memory(m)) return m.available;
+    const std::string path = basalt::platform::meminfo_path();
     if (path.empty()) {
         // No memory accounting file here: take the platform probe's available-RAM reading, in bytes. It reports 0
         // when the query gives no reading, which stays unknown so admission fails closed.
-        const uint64_t avail = aether::platform::available_memory();
+        const uint64_t avail = basalt::platform::available_memory();
         if (avail == 0) return {};
         return avail;
+    }
+    return {};
+}
+
+std::optional<platform::RamGuardReading> conversation_memory_reading(ConversationFloor floor) {
+    basalt::platform::HostMemory m;
+    if (basalt::platform::host_available_memory(m)) return conversation_memory_reading(m, floor);
+    const std::string path = basalt::platform::meminfo_path();
+    if (path.empty()) {
+        const uint64_t avail = basalt::platform::available_memory();
+        if (avail == 0) return {};
+        return platform::RamGuardReading{avail, floor.host, false};
     }
     return {};
 }
@@ -58,18 +70,18 @@ Admission conversation_admission(bool guard_ok, uint64_t guard_floor, std::optio
 
 std::string conversation_refusal(const Admission& a) {
     const auto mib = [](uint64_t b) { return std::to_string(b >> 20); };
+    const std::string free = (a.commit ? "commit charge (RAM plus page file) free " : "host free ") + mib(a.available) + " MiB";
     switch (a.check) {
     case AdmitCheck::NoTelemetry:
         return "host RAM telemetry unavailable";
     case AdmitCheck::BelowGuard:
-        return "host free " + mib(a.available) + " MiB is below the RAM guard's " + mib(a.guard_floor) + " MiB floor";
+        return free + " is below the RAM guard's " + mib(a.guard_floor) + " MiB floor";
     case AdmitCheck::Short:
-        return "host free " + mib(a.available) + " MiB < required " + mib(a.need + a.floor) + " MiB (need " +
-               mib(a.need) + " MiB + floor " + mib(a.floor) + " MiB)";
+        return free + " < required " + mib(a.need + a.floor) + " MiB (need " + mib(a.need) + " MiB + floor " + mib(a.floor) + " MiB)";
     case AdmitCheck::Admitted:
         break;
     }
     return "admitted";
 }
 
-} // namespace aether::core
+} // namespace basalt::core

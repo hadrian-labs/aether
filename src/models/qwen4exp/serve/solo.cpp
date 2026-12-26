@@ -1,24 +1,25 @@
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 // src/models/qwen4exp/serve/solo.cpp - a start without slots (a KV format whose attention cannot run batch windows): the
 // one conversation's windows run on the verifier's solo path, its kept rows commit at once, and the draft layer drafts from
 // the window's rows, all behind the same session hooks as a slot.
-#include "aether/core/diag.hpp"
-#include "aether/kernels/logprobs.hpp"
-#include "aether/core/device_copy.hpp"
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/system.hpp"
 #include "session.hpp"
 
 #include <utility>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
-using aether::model::Result;
-using aether::model::Status;
+using basalt::model::Result;
+using basalt::model::Status;
 
 bool Engine::solo_enter(int b, int64_t pos) {
     (void) pos;
-    if (solo_off_ || bslot_ss.empty() || !stages.empty() || ((slots_running_ > 1 || read_others_) && !turns)) return false;
+    if (!solo_allowed()) return false;
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     clear_solo_proposal();
@@ -27,7 +28,12 @@ bool Engine::solo_enter(int b, int64_t pos) {
     // window differs from the same window in a batch)
     if (solo_bound_ != nullptr) solo_leave(e);
     make_view(rviews[(size_t) b], b);
-    aether::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* tp_view = nullptr;
+    if (tp.active) {
+        make_tp_view(tp_rviews[(size_t) b], b);
+        tp_view = &tp_rviews[(size_t) b];
+    }
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
     // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
     // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
@@ -37,10 +43,13 @@ bool Engine::solo_enter(int b, int64_t pos) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
         const int sets = ver.solo_set_count();
-        bool fresh = sets < kSoloSets;
+        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
+        // in warm_session so a width change during decode never has to update it.
+        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && sets > 0;
+        bool fresh = !reuse && sets < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
-            aether::core::gpu_mem_info(&fb, &tb);
+            basalt::core::gpu_mem_info(&fb, &tb);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + (int64_t) kSoloGraphBytes) && graph_room(kSoloGraphBytes, e);
@@ -50,14 +59,18 @@ bool Engine::solo_enter(int b, int64_t pos) {
                     std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
             }
         }
-        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
-            if (!e.empty()) aether::log::warn("aether serve", "slot %d's solo windows: %s", b, e.c_str());
+        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh) ||
+            (tp.active && !tp.ver.warm_session(tp_view, e, fresh))) {
+            if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
         }
     }
-    if (!ver.bind_session(view, e) || (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
+    if (!ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e)) ||
+        (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
+    if (solo_rule_slot_ != b) reset_solo_rule(b);
     solo_bound_ = view;
+    tp_solo_bound_ = tp_view;
     solo_b_ = b;
     return true;
 }
@@ -84,16 +97,15 @@ void Engine::warm_solo_graphs() {
 void Engine::warm_dflash2_commit() {
     if (!df_on) return;
     std::string e;
-    // Warm both n=1 (q8_sliced_kernel SharedScales=false, t<=4) and n=5 (SharedScales=true, t=5..8) on an idle device
-    // so neither kernel calls cudaFuncSetAttribute / lazy-loads inside a live verify window's taps hook.
-    if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e) || !dflash2.commit(1, 0, 0, 5, 0, nullptr, e)) {
+    if (!df_rings(0, e) || !dflash2.commit(1, 0, 0, 1, 0, nullptr, e)) {
         df_early_off = true;   // the warm failed: leave the taps hook unset, so commits take the post-window
-        aether::log::warn("aether serve", "the block drafter's commit warm skipped: %s", e.c_str());
+        basalt::log::warn("basalt serve", "the block drafter's commit warm skipped: %s", e.c_str());
     }
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void Engine::solo_leave(std::string& e) {
+    solo_dpos_ = -1;
     clear_solo_proposal();
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
@@ -101,26 +113,38 @@ void Engine::solo_leave(std::string& e) {
     }
     (void) ver.wait_commit(e);
     if (solo_bound_ != &ss) {
-        aether::core::SessionState& t = slot_state(solo_b_);
+        basalt::core::SessionState& t = slot_state(solo_b_);
         t.ple_prev[0] = solo_bound_->ple_prev[0];
         t.ple_prev[1] = solo_bound_->ple_prev[1];
         t.ple_token = solo_bound_->ple_token;
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) {
+            basalt::core::SessionState& t1 = tp_slot_state(solo_b_);
+            t1.ple_prev[0] = tp_solo_bound_->ple_prev[0];
+            t1.ple_prev[1] = tp_solo_bound_->ple_prev[1];
+            t1.ple_token = tp_solo_bound_->ple_token;
+        }
     }
     (void) ver.bind_session(&ss, e);
+    if (tp.active) (void) tp.ver.bind_session(&tp.ss, e);
     if (mtp_on) mtp.set_ple_session(&ss);
     solo_bound_ = nullptr;
+    tp_solo_bound_ = nullptr;
     solo_b_ = -1;
 }
 
-Result Engine::solo_window(int b, const aether::model::DecodeRequest& r) {
-    constexpr int MR = aether::kernels::kVerifySegMaxT;
+Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
+    const int b = slot.slot();
+    constexpr int MR = basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
     const int drawn_n = std::exchange(solo_drawn_n_, 0);
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
-    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
+        make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
+    }
     if (df_on && r.sampling == nullptr) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
     const bool rounded = std::exchange(round_ran_, false);
     if (bslot_ss.empty()) {   // a start without slots has no batch round to run these: a window no round came before runs its own
@@ -130,24 +154,22 @@ Result Engine::solo_window(int b, const aether::model::DecodeRequest& r) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
     if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Error, e};
-    aether::kernels::SamplerParams sp;
-    sp.greedy = true;
-    if (r.sampling != nullptr) sp = *r.sampling;
+    basalt::kernels::SamplerParams sp = slot.sampling(r);
     solo_sp_ = sp;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
     sp.q_ids = nullptr;
     sp.q_p = nullptr;
     sp.q_n = 0;
-    const float draw_scale = (float) aether::core::exp_flag("df2_draw_temp", 0.4);
-    const int check_n = std::min(r.n_tokens - 1, drawn_n);
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
     if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
-        check_n > 0 && solo_drawn_slot_ == owner && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0]) {
+        r.n_tokens > 1 && solo_drawn_slot_ == owner && solo_drawn_pos_ == r.pos && solo_drawn_anchor_ == r.tokens[0] &&
+        r.n_tokens - 1 <= drawn_n) {
         bool match = true;
-        for (int j = 0; j < check_n; ++j)
+        for (int j = 0; j < r.n_tokens - 1; ++j)
             if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
         if (match) {
-            sp.n_drawn = check_n;
+            sp.n_drawn = r.n_tokens - 1;
             sp.drafts = dflash2.solo_ids_dev();
             sp.q_ids = dflash2.solo_q_ids_dev();
             sp.q_p = dflash2.solo_q_p_dev();
@@ -156,7 +178,7 @@ Result Engine::solo_window(int b, const aether::model::DecodeRequest& r) {
     }
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
-    if (!sp.greedy && aether::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > aether::kernels::kSamplerNarrowMax &&
+    if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
         !ver.reserve_wide_sampler(e))
         return {Status::Error, e};
     // the penalty histories: one row of hist_n per window row, -1 in front
@@ -167,21 +189,16 @@ Result Engine::solo_window(int b, const aether::model::DecodeRequest& r) {
             int32_t* row = hist_stage.data() + (size_t) j * (size_t) hn;
             std::copy(r.history + (size_t) j * hn, r.history + (size_t) (j + 1) * hn, row);
         }
-        const aether::core::OnDevice on_h(hist_dev);
-        if (aether::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+        const basalt::core::OnDevice on_h(hist_dev);
+        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
-    if (turns && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
-        static const std::vector<float> none;
-        const std::vector<float>& v = (size_t) b < slot_bias_.size() ? slot_bias_[(size_t) b] : none;
-        if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
-        bias_bound_ = b;
-    }
     {   // the slot's rows of the image position table, as its batch windows read them; a solo request drafts on the
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
         ver.set_solo_rope_offset(ro);
+        if (tp.active) tp.ver.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
     drive.d.layers = 0;
@@ -190,7 +207,10 @@ Result Engine::solo_window(int b, const aether::model::DecodeRequest& r) {
     // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
     solo_early_ = false;
     solo_early_err_.clear();
-    if (((df_on && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr) {
+    // A rejected suffix longer than a draft block can wrap the drafter's context ring.
+    // In that case wait for acceptance and commit only the kept rows.
+    const bool early_df = df_on && !df_early_off && r.n_tokens <= dflash2.config().block;
+    if ((early_df || dm_on) && ver.df_taps_event() != nullptr) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
@@ -200,7 +220,14 @@ Result Engine::solo_window(int b, const aether::model::DecodeRequest& r) {
                 solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
         });
     }
+    tp_recover(false);
+    // Usage decays by round. Keep a borrowed series at the weight of an ordinary full round
+    // so it cannot drown out the next prompt. Peer promotion uses an absolute margin in routed
+    // entries (kPromoteMargin), and a saved routing profile also counts every row.
+    if (r.n_tokens == ver.series_rows() && !peer.valid() && heat.empty())
+        drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
@@ -225,11 +252,12 @@ Result Engine::solo_kept(int keep) {
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
-        float lp[aether::kernels::kLogprobStride];
+        float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
+    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e,
+                                                 multi_gpu ? df_tap_dev[0] : nullptr))
         return {Status::Error, e};
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
@@ -259,7 +287,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
         solo_w0_ = now;
         solo_dpos_ = pos;
         solo_rule_.fill(solo_rule_now_);
-        if (solo_skip_on_ && mtp.can_defer() && aether::core::DraftRuleAdapt::skip_drafts(solo_rule_now_, S_mtp)) {
+        if (solo_skip_on_ && mtp.can_defer() && basalt::core::DraftRuleAdapt::skip_drafts(solo_rule_now_, S_mtp)) {
             // no drafts: the kept rows wait in the main sequence's store for the next round that drafts (NInfer's
             // bypass), and the commit goes out now
             solo_skipped_ = true;
@@ -279,7 +307,7 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
         }
         mtp.set_rule(&solo_rule_now_);
     }
-    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * aether::core::Verifier::kTopIds);
+    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
     std::string ce;
     bool flushed = true;
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
@@ -303,54 +331,46 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
-    const float draw_scale = (float) aether::core::exp_flag("df2_draw_temp", 0.4);
-    const bool use_top_p = aether::core::exp_flag("aether_df2_top_p", 0) != 0;
-    aether::kernels::CandidateDraw draw{};
-    const aether::kernels::CandidateDraw* draw_ptr = nullptr;
+    const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
+    basalt::kernels::CandidateDraw draw{};
+    const basalt::kernels::CandidateDraw* draw_ptr = nullptr;
     if (draw_scale > 0.0f && solo_sp_.draw_drafts && !solo_sp_.greedy && solo_sp_.temperature > 0.0f) {
         draw.temperature = solo_sp_.temperature * draw_scale;
-        draw.top_p = use_top_p ? solo_sp_.top_p : 1.0f;
         draw.seed = solo_sp_.seed;
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    if (!dflash2.draft_at(sess, anchor, pos, 0, s, e, draw_ptr))
+    // A sampled solo window verifies against the dedicated solo proposal bank.
+    // Only draft() writes that bank. The batch graph writes the session's proposal instead.
+    // Restrict the default to native WDDM (StayAwake::supported() is false on Linux and WSL2).
+    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported();
+    uint64_t batch_gen = 0;
+    if (use_batch_graph) {
+        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
+            return {Status::Error, e};
+        batch_gen = dflash2.launch_gen();
+    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
         return {Status::Error, e};
-    using Host = aether::core::DecodeHostTiming;
+    }
+    using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
-    if (!dflash2.take_at(s, 0, solo_draft_, solo_conf_, aether::core::kMtpChainMax, solo_n_, e)) {
+    // The commit has advanced the bound slot's history. Only the anchor is certain
+    // before the draft completes; verify checks the keys and appends the chosen tail.
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        uint32_t rows[basalt::kernels::PLE_N_HEADS];
+        basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
+        state->ple.table->prefetch_batch(rows, 1);
+    }
+    const bool took = use_batch_graph
+                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
+                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
+    if (!took) {
         clear_solo_proposal();
         return {Status::Error, e};
-    }
-    // Confidence-gated 2-block pseudo-anchor chaining (7 + 7 = 14 drafts -> T=15 verify window) when Block 1's joint
-    // confidence is high (e.g. structured code/JSON/templates). Strictly lossless: Block 2's outputs land contiguously
-    // in out_slot=1 (the solo bank's rows 7..13) and are verified by the exact target verifier.
-    const bool chain_on = aether::core::exp_flag("aether_df2_chain", 0) != 0;
-    const double chain_th = aether::core::exp_flag("aether_df2_chain_th", 0.55);
-    const int d1 = dflash2.drafts();
-    if (chain_on && S >= 1 + 2 * d1 && solo_n_ == d1 && d1 > 0 && 2 * d1 <= aether::core::kMtpChainMax &&
-        pos + 2 * d1 < o.max_context) {
-        double joint = 1.0;
-        for (int i = 0; i < solo_n_; ++i) joint *= (double) solo_conf_[i];
-        if (joint >= chain_th) {
-            aether::kernels::CandidateDraw draw2 = draw;
-            const aether::kernels::CandidateDraw* draw2_ptr = nullptr;
-            if (draw_ptr != nullptr) {
-                draw2.pos0 = pos + d1;
-                draw2_ptr = &draw2;
-            }
-            if (dflash2.draft_at(sess, solo_draft_[d1 - 1], pos + d1, 1, s, e, draw2_ptr)) {
-                int n2 = 0;
-                if (!dflash2.take_at(s, 1, solo_draft_ + d1, solo_conf_ + d1, aether::core::kMtpChainMax - d1, n2, e)) {
-                    clear_solo_proposal();
-                    return {Status::Error, e};
-                }
-                solo_n_ += n2;
-            }
-        }
     }
     Host::mark(Host::kDraftWait);
     if (draw_ptr != nullptr) {
@@ -374,10 +394,10 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     mtp.set_cum_th(0.0f);   // the first draft always runs; its chance joins the window's
     auto* state = solo_bound_ ? solo_bound_ : &ss;
     // A prompt read may have restored the main session. Use the verifier's slot history for the anchor.
-    const bool issue = state->ple.ready() && state->ple.table && state->ple.table->mode() == aether::kernels::PleIo::Direct;
+    const bool issue = state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct;
     if (issue) mtp.set_ple_session(state);
     mtp.set_async(true);
-    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * aether::core::Verifier::kTopIds);
+    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
     bool flushed = true;
     mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
         flushed = ver.commit_flush(ce);
@@ -394,11 +414,11 @@ Result Engine::solo_draft_dmtp(int32_t anchor, int64_t pos) {
     if (!dmtp.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
     // Queue the block first. While it runs, append T1 to the anchor prefix. Verify rechecks the row keys.
     if (issue && done && cudaEventSynchronize(done) == cudaSuccess) {
-        int32_t ids[aether::core::kMtpChainMax]{};
+        int32_t ids[basalt::core::kMtpChainMax]{};
         if (mtp.draft_more(0, ids, nullptr) > 0) {
             int32_t prev[2] = {state->ple_prev[1], anchor};
-            uint32_t rows[aether::kernels::PLE_N_HEADS];
-            aether::kernels::ngram_rows(ids, prev, 1, state->ple.consts, rows);
+            uint32_t rows[basalt::kernels::PLE_N_HEADS];
+            basalt::kernels::ngram_rows(ids, prev, 1, state->ple.consts, rows);
             state->ple.table->prefetch_rows(rows);
         }
     }
@@ -413,32 +433,4 @@ Result Engine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     return {};
 }
 
-Result Engine::slot_bias(int b, const float* bias) {
-    if ((size_t) b >= slot_bias_.size()) slot_bias_.resize((size_t) b + 1);
-    std::vector<float>& v = slot_bias_[(size_t) b];
-    v.clear();
-    if (bias != nullptr) {
-        v.resize((size_t) n_vocab);
-        if (cudaMemcpy(v.data(), bias, v.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {
-            v.clear();
-            return {Status::Error, "the logit bias could not be read"};
-        }
-        bias_any_ = true;
-    }
-    bias_bound_ = -2;   // the next window sets its slot's
-    return {};
-}
-
-Result Engine::solo_bias(const float* bias) {
-    std::string e;
-    std::vector<float> b;
-    if (bias != nullptr) {
-        b.resize((size_t) n_vocab);
-        if (cudaMemcpy(b.data(), bias, b.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess)
-            return {Status::Error, "the logit bias could not be read"};
-    }
-    if (!ver.set_logit_bias(b, e)) return {Status::Error, e};
-    return {};
-}
-
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

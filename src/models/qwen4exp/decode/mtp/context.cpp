@@ -1,7 +1,8 @@
 #include "common.hpp"
-#include "aether/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/kernels/elementwise.hpp"
 
-namespace aether::core {
+namespace basalt::core {
 
 using namespace mtp_detail;
 
@@ -13,7 +14,7 @@ void MtpDrafter::ctx_note(int64_t t) {
 }
 
 void MtpDrafter::note_candidates(const int32_t* ids, int n) {
-    if (n_xcap_ == 0 || ids == nullptr) return;
+    if (dead_ || n_xcap_ == 0 || ids == nullptr) return;
     for (int i = 0; i < n; ++i) {
         if ((int64_t) xlist_.size() + (int64_t) xpend_.size() >= n_xcap_ - kDraftCtxPickRows) return;
         const int32_t t = ((const volatile int32_t*) ids)[i];
@@ -22,7 +23,7 @@ void MtpDrafter::note_candidates(const int32_t* ids, int n) {
 }
 
 void MtpDrafter::begin_request(const int64_t* prompt, int64_t n) {
-    if (n_xcap_ == 0) return;
+    if (dead_ || n_xcap_ == 0) return;
     const OnDevice on_device(device_);
     for (int32_t t : xlist_) in_sub_[(size_t) t] = 0;
     for (int32_t t : xpend_) in_sub_[(size_t) t] = 0;
@@ -55,15 +56,15 @@ void MtpDrafter::ctx_flush(cudaStream_t cs) {
     cudaMemcpyAsync(dxids_, xpend_.data(), (size_t) n * 4, cudaMemcpyHostToDevice, cs);
     if (rows_mapped_) {   // the rows are read through the map, so the ids (and a Q8_0 head's 2-bit rows) only
         cudaMemcpyAsync(dvocab_ + at, dxids_, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
-        if (proxy_ != nullptr) aether::kernels::q80_proxy_pack(head_->weights(), at, n, proxy_, n_tier1_, cs, dvocab_);
+        if (proxy_ != nullptr) basalt::kernels::q80_proxy_pack(head_->weights(), at, n, proxy_, n_tier1_, cs, dvocab_);
     } else {
         const int64_t row_bytes = (int64_t) head_->row_bytes();
-        aether::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dxids_, n, dhead_ + at * row_bytes, cs);
-        if (head_->planes()) aether::kernels::q80p_unpack(dhead_ + at * row_bytes, (int) g_->n_embd, n, cs);
+        basalt::kernels::gather_rows((const uint8_t*) head_->weights(), row_bytes, dxids_, n, dhead_ + at * row_bytes, cs);
+        if (head_->planes()) basalt::kernels::q80p_unpack(dhead_ + at * row_bytes, (int) g_->n_embd, n, cs);
         if (q4_ != nullptr)
-            aether::kernels::q80_to_q40(dhead_ + at * row_bytes, q4_ + at * (int64_t) (g_->n_embd / 32) * 18,
+            basalt::kernels::q80_to_q40(dhead_ + at * row_bytes, q4_ + at * (int64_t) (g_->n_embd / 32) * 18,
                                         n * (int64_t) (g_->n_embd / 32), cs);
-        if (proxy_ != nullptr) aether::kernels::q5k_proxy_pack(dhead_, at, n, proxy_, n_tier1_, cs);
+        if (proxy_ != nullptr) basalt::kernels::q5k_proxy_pack(dhead_, at, n, proxy_, n_tier1_, cs);
         cudaMemcpyAsync(dvocab_ + at, dxids_, (size_t) n * 4, cudaMemcpyDeviceToDevice, cs);
     }
     if (!diag_map_.empty()) std::copy(xpend_.begin(), xpend_.end(), diag_map_.begin() + at);

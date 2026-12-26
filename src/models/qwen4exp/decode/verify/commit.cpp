@@ -1,29 +1,30 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/core/diag.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/kernels/elementwise.hpp"
-#include "aether/models/qwen4exp/kernels/native_qsa_indexer.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include <algorithm>
 #include <atomic>
 #include <exception>
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 namespace verify_detail {
 bool g_commit_async = false;   // see Verifier::set_commit_async
 }
 
-aether::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) const {
-    using namespace aether::kernels;
+basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) const {
+    using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     const SessionState& ss = *ss_;
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, MT = max_t_;
@@ -41,11 +42,11 @@ aether::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
 }
 
 // the stage's GDN layers from its first (only that one when the later ones are lazy)
-aether::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
+basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
     const ModelGeometry& g = *g_;
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
-    aether::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
+    basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
     ga.n_layers = 0;
     for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
     if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
@@ -67,7 +68,7 @@ bool Verifier::settle_commit(std::string& err) {
     const OnDevice on_device(device_);
     try {
         // the finisher a window of the same graphs would have started with: nothing is left to claim, it marks the epoch
-        aether::kernels::gdn_commit_finish(commit_gdn_args(), commit_ctl_, cs_, fin_blocks_);
+        basalt::kernels::gdn_commit_finish(commit_gdn_args(), commit_ctl_, cs_, fin_blocks_, last_keep_);
     } catch (const std::exception& e) {
         err = std::string("verify: settling the commit: ") + e.what();
         return false;
@@ -75,17 +76,17 @@ bool Verifier::settle_commit(std::string& err) {
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: settling the commit: ") + cudaGetErrorString(se); return false; }
     // the epoch's begin kernel left the lazy claims at zero when its commit took every layer itself
-    if (!aether::kernels::gdn_commit_lazy_none(commit_ctl_)) { err = "verify: settling the commit: the lazy claims"; return false; }
+    if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_)) { err = "verify: settling the commit: the lazy claims"; return false; }
     return true;
 }
 
 // the stage's GDN layers after its first, the lazy ones
-aether::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
+basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
     const ModelGeometry& g = *g_;
     int64_t gdn_index = 0, n = 0;
     for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
     for (int64_t l = lb_; l < le_; ++l) n += is_qsa_layer(g, l) ? 0 : 1;
-    aether::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index + 1);
+    basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index + 1);
     ga.n_layers = (int) std::max<int64_t>(n - 1, 0);
     return ga;
 }
@@ -94,8 +95,8 @@ aether::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
 void Verifier::apply_lazy() {
     if (!lz_pending_) return;
     lz_pending_ = false;
-    const aether::kernels::GdnCommitLayers la = commit_gdn_lazy_args();
-    aether::kernels::gdn_commit_lazy(la, commit_ctl_, la.n_layers, nullptr, 0, cm_, fin_blocks_);
+    const basalt::kernels::GdnCommitLayers la = commit_gdn_lazy_args();
+    basalt::kernels::gdn_commit_lazy(la, commit_ctl_, la.n_layers, nullptr, 0, cm_, fin_blocks_, nullptr, last_keep_);
     cudaEventRecord(commit_done_, cm_);
     commit_pending_ = true;
 }
@@ -115,11 +116,11 @@ void Verifier::order_after_commit(bool solo) {
 
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
-bool Verifier::capture_commit(std::string& err) {
-    cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0];
-    bool& stale_c = stale_commit_[lazy_on() ? 1 : 0];
+bool Verifier::capture_commit_bucket(int b, std::string& err) {
+    cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0][b];
+    bool& stale_c = stale_commit_[lazy_on() ? 1 : 0][b];
     if (exec_c != nullptr && !stale_c) return true;
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
     const QsaShapes s = shapes_of(g);
@@ -159,7 +160,7 @@ bool Verifier::capture_commit(std::string& err) {
             }
             if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
             if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
-            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks);
+            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, kCommitBlocks, b == 0 ? 8 : (b == 1 ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT));
         }
         if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm_);
     } catch (const std::exception& e) {
@@ -178,6 +179,15 @@ bool Verifier::capture_commit(std::string& err) {
         return false;
     }
     cudaGraphDestroy(graph);
+    return true;
+}
+
+// Every bucket this window can commit into: a commit keeps at most T rows, so its bucket is one of those up to T's
+// (the kept rows are not known before the window runs; capture the lower buckets too, else a rejected draft launches
+// a null or stale graph).
+bool Verifier::capture_commit(int T, std::string& err) {
+    for (int b = 0, last = commit_bucket(T); b <= last; ++b)
+        if (!capture_commit_bucket(b, err)) return false;
     return true;
 }
 
@@ -229,10 +239,11 @@ bool Verifier::commit_flush(std::string& err) {
 }
 
 bool Verifier::commit_early(std::string& err) {
-    static const bool on = aether::core::exp_flag("commit_early", 0) != 0;
+    static const bool on = basalt::core::exp_flag("commit_early", 0) != 0;
     // the previous epoch's graph has read h_commit_ once its begin kernel ran (h_pend_)
-    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || !g_commit_async || gs_split_ ||
-        commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0] == nullptr || !commit_begun())
+    if (!on || early_ || last_batch_ || last_t_ != 1 || next_ != nullptr || tp_peer_ != nullptr || !g_commit_async || gs_split_ ||
+        commit_deferred_ != 0 || commit_exec_[lazy_on() ? 1 : 0][0] == nullptr || stale_commit_[lazy_on() ? 1 : 0][0] ||
+        !commit_begun())
         return true;
     if (!commit(1, err, 1)) return false;
     early_ = true;
@@ -241,8 +252,10 @@ bool Verifier::commit_early(std::string& err) {
 
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
+    const int orig_parts = parts;
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    last_keep_ = n_keep;   // the epoch's bound, for its finisher and its lazy layers
     const bool go_recorded = go_recorded_ && (parts & 1);
     if (parts & 1) go_recorded_ = false;
     if (early_ && (parts & 1)) {   // the device side went out behind the window (commit_early)
@@ -273,13 +286,13 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         if (!go_recorded) cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
-        const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0], cm_);
+        const cudaError_t le = cudaGraphLaunch(commit_exec_[lazy_on() ? 1 : 0][commit_bucket(n_keep)], cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
             const OnDevice on(gs_dev_);
             gs_ca_.n_keep = h_commit_;
-            aether::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks);
+            basalt::kernels::gdn_commit_layers(gs_ca_, dm_->ps, kCommitBlocks, n_keep);   // the peer's commit holds this window's kept rows, like the graph above
         }
         // set_commit_async: no wait here - the next window's first node waits for the epoch (the host names it in
         // h_pend_), and the drafter (its own stream) reads only this window's final rows and its own K/V.  h_commit_ is
@@ -321,7 +334,13 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
+        const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
+        if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
+    }
     ms_commit += ms_since(t0);
+    // tensor mode: rank 1's verifier commits the same rows (its own KV and states) in the same call
+    if (tp_peer_ != nullptr && !tp_peer_->commit(n_keep, err, orig_parts)) return false;
     return next_ == nullptr || next_->commit(n_keep, err, parts);
 }
 
@@ -341,7 +360,8 @@ bool Verifier::wait_commit(std::string& err) {
         if (pe != cudaSuccess) { err = std::string("verify: peer commit: ") + cudaGetErrorString(pe); return false; }
     }
     if (gs_live_ && !gs_move(false, err)) return false;
+    if (tp_peer_ != nullptr && !tp_peer_->wait_commit(err)) return false;
     return next_ == nullptr || next_->wait_commit(err);
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

@@ -1,15 +1,15 @@
-// src/models/hy4flash/pack.hpp - the Hy4-flash .aether pack as the loader sees it: geometry, the tensor table, the experts
+// src/models/hy4flash/pack.hpp - the Hy4-flash .basalt pack as the loader sees it: geometry, the tensor table, the experts
 // layout and the Engram table, all from the pack's meta section (tools/convert/arch/hy4flash.py writes it).
 #pragma once
 
-#include "aether/core/model_file.hpp"
+#include "basalt/core/model_file.hpp"
 
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0, n_dense = 0;
@@ -79,4 +79,4 @@ struct Pack {
 /// engine does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

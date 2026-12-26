@@ -18,10 +18,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "aether/models/qwen4exp/kernels/native_ple_postops.hpp"
-#include "aether/models/qwen4exp/kernels/native_gr_norm.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
@@ -31,9 +31,9 @@
 #include <stdexcept>
 #include <string>
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 // the code once for each hidden size a shape with per-layer embeddings has: Flash-Next's copy is the code it always had
 #define PLE_NS ple_2560
 #define PLE_N 2560
@@ -68,4 +68,4 @@ void native_ple_postops_batch(const float* key, float* hidden, const float* valu
     if (ple_wide()) ple_2560::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
     else ple_2048::native_ple_postops_batch(key, hidden, value, history, w, query_norm, gate, T, stream);
 }
-} // namespace aether::kernels
+} // namespace basalt::kernels

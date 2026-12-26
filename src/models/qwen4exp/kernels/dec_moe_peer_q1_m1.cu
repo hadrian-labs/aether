@@ -3,6 +3,6 @@
 #include "dec_moe_peer.cuh"
 #include "dec_moe_peer.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 const void* dm_peer_fn_q1_m1() { return (const void*) dm_peer_kernel<true, true, false>; }
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

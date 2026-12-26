@@ -17,7 +17,7 @@
 
 #include <cstdint>
 
-namespace aether::models::glm5next::prefillp {
+namespace basalt::models::glm5next::prefillp {
 
 constexpr int kMaxChunk = 8192;            // past this, a chunk is limited by the memory bound anyway
 constexpr int kMlaRows = 64;               // the rows one sparse-attention read covers: its workspace is a few MB a
@@ -133,4 +133,4 @@ inline int max_chunk(const Geometry& g, uint64_t context, uint64_t free_bytes, u
     return (int) fit;
 }
 
-}  // namespace aether::models::glm5next::prefillp
+}  // namespace basalt::models::glm5next::prefillp

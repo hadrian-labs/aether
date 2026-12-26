@@ -1,8 +1,8 @@
 // src/models/ernie55/pack_test.cpp - unit test for ERNIE-5.5 context policy, cache layout, BF16 check, and pack/meta validation (CPU-only).
-#include "aether/core/model_format.hpp"
-#include "aether/ggml/ggml.h"
-#include "aether/models/ernie55/cache_layout.hpp"
-#include "aether/platform/file.hpp"
+#include "basalt/core/model_format.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/models/ernie55/cache_layout.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/ernie55/context_policy.hpp"
 #include "models/ernie55/pack.hpp"
 
@@ -44,13 +44,13 @@ struct TempFile {
 };
 
 std::string make_temp_path(const char* name) {
-    return (std::filesystem::path(aether::platform::temp_dir()) / name).string();
+    return (std::filesystem::path(basalt::platform::temp_dir()) / name).string();
 }
 
 bool write_synthetic_pack(const std::string& path, const std::string& meta_json, const std::string& exp_layout,
                           uint64_t gguf_bytes, uint64_t exp_bytes) {
-    using namespace aether::core;
-    std::FILE* f = aether::platform::open_file_utf8(path, "wb");
+    using namespace basalt::core;
+    std::FILE* f = basalt::platform::open_file_utf8(path, "wb");
     if (!f) return false;
 
     struct Sec {
@@ -92,12 +92,12 @@ bool write_synthetic_pack(const std::string& path, const std::string& meta_json,
     bool ok = std::fwrite(hdr.data(), 1, hdr.size(), f) == hdr.size();
     for (const Sec& s : secs) {
         if (!ok) break;
-        if (aether::platform::fseek64(f, (int64_t) s.off, SEEK_SET) != 0) { ok = false; break; }
+        if (basalt::platform::fseek64(f, (int64_t) s.off, SEEK_SET) != 0) { ok = false; break; }
         if (!s.data.empty() && std::fwrite(s.data.data(), 1, s.data.size(), f) != s.data.size()) { ok = false; break; }
     }
     if (ok && total_bytes > 0) {
         const uint8_t zero = 0;
-        if (aether::platform::fseek64(f, (int64_t) (total_bytes - 1), SEEK_SET) != 0 ||
+        if (basalt::platform::fseek64(f, (int64_t) (total_bytes - 1), SEEK_SET) != 0 ||
             std::fwrite(&zero, 1, 1, f) != 1)
             ok = false;
     }
@@ -170,7 +170,7 @@ std::string build_meta_json(const std::map<std::string, std::string>& kv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    using namespace aether::models::ernie55;
+    using namespace basalt::models::ernie55;
 
     // 1. Shared cache layout constants & context policy
     expect(layout::kHcaFp8RowBytes == 608, "FP8 HCA row stride is 608 B");
@@ -228,19 +228,19 @@ int main(int argc, char** argv) {
 
     // 2. f32_range_is_bf16 check
     {
-        TempFile tf{make_temp_path("aether_ernie55_bf16_check.bin")};
+        TempFile tf{make_temp_path("basalt_ernie55_bf16_check.bin")};
         const std::vector<uint32_t> vals = {0x00000000u, 0x3f800000u, 0xbf000000u, 0x42c80000u, 0x3f800001u};
-        std::FILE* f = aether::platform::open_file_utf8(tf.path, "wb");
+        std::FILE* f = basalt::platform::open_file_utf8(tf.path, "wb");
         expect(f != nullptr && std::fwrite(vals.data(), sizeof(uint32_t), vals.size(), f) == vals.size(), "write bf16 tmp");
         if (f) std::fclose(f);
-        const int fd = aether::platform::open_fd_utf8(tf.path);
+        const int fd = basalt::platform::open_fd_utf8(tf.path);
         expect(fd >= 0, "open bf16 tmp");
         if (fd >= 0) {
             bool exact = false;
             std::string err;
             expect(f32_range_is_bf16(fd, 0, 4 * sizeof(uint32_t), exact, err) && exact, "exact bf16-in-f32 detected");
             expect(f32_range_is_bf16(fd, 0, 5 * sizeof(uint32_t), exact, err) && !exact, "non-zero low-16 rejected");
-            aether::platform::close_fd(fd);
+            basalt::platform::close_fd(fd);
         }
     }
 
@@ -248,12 +248,12 @@ int main(int argc, char** argv) {
     {
         Pack pk;
         std::string err;
-        expect(!open_pack("/nonexistent/ernie55.aether", pk, err) && !err.empty(), "missing pack returns error");
+        expect(!open_pack("/nonexistent/ernie55.basalt", pk, err) && !err.empty(), "missing pack returns error");
     }
 
-    // 4. Synthetic .aether validation: valid pack, missing keys fail loudly, kernel dim mismatches fail loudly
+    // 4. Synthetic .basalt validation: valid pack, missing keys fail loudly, kernel dim mismatches fail loudly
     {
-        TempFile tf{make_temp_path("aether_ernie55_synth.aether")};
+        TempFile tf{make_temp_path("basalt_ernie55_synth.basalt")};
         const std::string exp_layout = "1 " + std::to_string((int) GGML_TYPE_MXFP4) + " " +
                                        std::to_string((int) GGML_TYPE_MXFP4) + " 0 64\n";
         const uint64_t exp_bytes = 512ull * 64ull;

@@ -1,16 +1,16 @@
-// src/models/gemma4/pack.hpp - the Gemma 4 .aether pack as the loader sees it: geometry from the meta's gguf_kv, the
+// src/models/gemma4/pack.hpp - the Gemma 4 .basalt pack as the loader sees it: geometry from the meta's gguf_kv, the
 // tensor table, the experts layout (tools/convert/checkpoint_gemma4.py writes it).
 #pragma once
 
-#include "aether/core/model_file.hpp"
-#include "aether/models/gemma4/kernels.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/models/gemma4/kernels.hpp"
 
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 /// The assistant drafter's settings (`gemma4.assistant.*`), present when the pack carries it.
 struct DrafterGeometry {
@@ -78,4 +78,4 @@ struct Pack {
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

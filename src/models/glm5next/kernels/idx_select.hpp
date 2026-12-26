@@ -12,7 +12,7 @@
 
 #include <cstdint>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 ///   scores [n_tokens][n_pool]  pool scores, -INFINITY where not visible
 ///   ids    [n_tokens][K]       selected pool ids, ascending, -1 after them
@@ -23,4 +23,4 @@ constexpr int kIdxTopkMax = 2048;
 void idx_select(const float* scores, int32_t* ids, int32_t* out_n, int n_tokens, int n_pool, int K,
                 cudaStream_t stream);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

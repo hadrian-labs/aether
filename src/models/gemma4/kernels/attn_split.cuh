@@ -3,13 +3,13 @@
 // (max, sum, unnormalized output) per query head goes to the scratch [row][head][chunk][hd + 2], merged by attn.cu.
 #pragma once
 
-#include "aether/models/gemma4/kernels.hpp"
+#include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 constexpr int kMaxChunks = 64;     // chunks a row's keys split into at most
 constexpr int kMinChunk = 16;      // keys a chunk holds at least
@@ -41,4 +41,4 @@ __device__ __forceinline__ Split split_of(int pos, int window) {
 // The chunks of every row (`a.max_keys` bounds the grid) into a.scratch, on the tensor cores (attn_mma.cu).
 void attn_chunks(const Attn& a, int rows, cudaStream_t st);
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

@@ -1,19 +1,19 @@
 #pragma once
 
 #include "common.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/core/progress.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/kernels/cpu/pool.hpp"
-#include "aether/models/qwen4exp/decode/layer.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/platform/file.hpp"
-#include "aether/platform/memory.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -25,7 +25,7 @@
 #include <condition_variable>
 #include <cerrno>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 // The experts the arena could not pin are copied into pinned buffers by these threads, ahead of the launches.  Copied
@@ -121,7 +121,7 @@ struct Stager {
                     if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
                 } else {
                     const size_t a = (size_t) j + kAhead;
-                    if (a < jobs.size() && jobs[a].fd < 0) aether::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
+                    if (a < jobs.size() && jobs[a].fd < 0) basalt::platform::advise_willneed(jobs[a].src, jobs[a].bytes);
                     std::memcpy(buf[b], jb.src, jb.bytes);
                 }
                 ready[(size_t) j].store(1, std::memory_order_release);
@@ -134,7 +134,7 @@ struct Stager {
         size_t done = 0;
         while (done < jb.bytes) {
             // One chunk per call, so a count short of the rest is normal and this loop picks up where it stopped.
-            const int64_t n = aether::platform::pread(jb.fd, dst + done, jb.bytes - done, jb.off + done);
+            const int64_t n = basalt::platform::pread(jb.fd, dst + done, jb.bytes - done, jb.off + done);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             done += (size_t) n;
@@ -163,7 +163,7 @@ struct Stager {
         bool any_file = false;
         for (size_t i = 0; i < jobs.size(); ++i) {
             if (jobs[i].fd >= 0) any_file = true;
-            else if (i < kAhead) aether::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
+            else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
         abort.store(false, std::memory_order_relaxed);
@@ -178,9 +178,10 @@ struct Stager {
         return buf[j % kRing];
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
-    void issued_one(int j, cudaStream_t copy) {
-        cudaEventRecord(dma_done[j % kRing], copy);
-        issued.store(j + 1, std::memory_order_release);
+    cudaError_t issued_one(int j, cudaStream_t copy) {
+        const cudaError_t e = cudaEventRecord(dma_done[j % kRing], copy);
+        if (e == cudaSuccess) issued.store(j + 1, std::memory_order_release);
+        return e;
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
@@ -199,4 +200,4 @@ inline Stager::Job make_job(core::ExpertSource& src, int64_t l, int32_t e, const
 }
 
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

@@ -1,11 +1,23 @@
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/core/device_copy.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
-#include "aether/core/elastic_kv.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/models/vram_reserve.hpp"
+#include "models/qwen4exp/cli/kv_batch.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
-#include "aether/kernels/native_mmvq.hpp"
+#include "split_budget.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "models/qwen4exp/decode/layer_internal.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
-namespace aether::models::qwen4exp::generate {
+#include <cstdio>
+
+namespace basalt::models::qwen4exp::generate {
 
 namespace {
 // Creates the stage device's context before the host arena registers pinned memory; spin scheduling and mapped host
@@ -27,7 +39,7 @@ bool stage_preflight(int device, std::string& err) {
     if (const cudaError_t e = cudaGetDevice(&previous); e != cudaSuccess) return fail("cudaGetDevice", e);
     if (const cudaError_t e = cudaSetDevice(device); e != cudaSuccess) return fail("cudaSetDevice", e);
     size_t free_bytes = 0, total_bytes = 0;
-    const cudaError_t e = aether::core::gpu_mem_info(&free_bytes, &total_bytes);
+    const cudaError_t e = basalt::core::gpu_mem_info(&free_bytes, &total_bytes);
     cudaSetDevice(previous);
     return e == cudaSuccess ? true : fail("preflight free memory", e);
 }
@@ -39,9 +51,10 @@ int64_t elastic_kv_floor(Context& context) {
     auto& o = *context.o;
     auto& g = *context.g;
     const bool split_same = *context.split_same;
-    const int64_t kv_base = o.batch > 0 ? aether::core::kElasticKvBaseBatch : aether::core::kElasticKvBase;
-    // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
-    return o.serve && !split_same && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
+    const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
+    // (a dense model or TP=2 has no elastic KV tail: its K/V is backed whole)
+    const bool tp_on = context.tp != nullptr && context.tp->active;
+    return o.serve && !split_same && !tp_on && !g.dense() && o.kv_resident == 0 && !o.vram_elastic &&
            o.max_context > kv_base ? kv_base : 0;
 }
 
@@ -78,22 +91,22 @@ int sessions(Context& context) {
         GpuStage& st = *stages.back();
         st.dev = split_devs[i];
         if (!stage_preflight(st.dev, err)) return fatal_start_error(err);
-        const aether::core::OnDevice on(st.dev);
+        const basalt::core::OnDevice on(st.dev);
         std::set<std::string> skip_s = skip_base;
         uint64_t pool_s = pool_bytes;
         struct LayerRangeGuard {
             bool active = false;
-            ~LayerRangeGuard() { if (active) aether::core::NativeDense::set_layer_range(-1, -1); }
+            ~LayerRangeGuard() { if (active) basalt::core::NativeDense::set_layer_range(-1, -1); }
         } layer_range_guard;
         if (stage_trim) {
             const int64_t lb = split_at[i], le = i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
             add_foreign(lb, le, skip_s);
-            aether::core::NativeDense::set_layer_range((int) lb, (int) le);
+            basalt::core::NativeDense::set_layer_range((int) lb, (int) le);
             layer_range_guard.active = true;
-            if (!aether::core::WeightTable::pool_bytes(pack_files, pool_s, err, &skip_s)) {
+            if (!basalt::core::WeightTable::pool_bytes(pack_files, pool_s, err, &skip_s)) {
                 return fatal_start_error(err);
             }
-            aether::log::info("aether generate", "layer split: CUDA%d loads the dense weights of layers %lld-%lld only",
+            basalt::log::info("basalt generate", "layer split: CUDA%d loads the dense weights of layers %lld-%lld only",
                          st.dev, (long long) lb, (long long) le - 1);
         } else {
             skip_s = skip;
@@ -104,24 +117,24 @@ int sessions(Context& context) {
             if (arena_s != nullptr) cudaFree(arena_s);
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // what that card had free
-            aether::core::gpu_mem_info(&free_b, &total_b);
-            aether::log::error("aether generate", "layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+            basalt::log::error("basalt generate", "layer split, CUDA%d weights: %s (%llu MiB needed, %llu MiB of %llu "
                                  "MiB free on that card)", st.dev,
                          err.empty() ? "the weight arena does not fit" : err.c_str(),
                          (unsigned long long) (pool_s >> 20), (unsigned long long) (free_b >> 20),
                          (unsigned long long) (total_b >> 20));
             return 1;
         }
-        if (aether::core::hc_fp8_loaded()) {   // its layers' FP8 hyper-connection matrices (and the head's)
+        if (basalt::core::hc_fp8_loaded()) {   // its layers' FP8 hyper-connection matrices (and the head's)
             const int64_t lb = stage_trim ? split_at[i] : 0;
             const int64_t le = stage_trim && i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
-            if (!aether::core::hc_fp8_place(st.wt, lb, le, nullptr, *context.reads, err)) {
-                aether::log::error("aether generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+            if (!basalt::core::hc_fp8_place(st.wt, lb, le, nullptr, *context.reads, err)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
                 return 1;
             }
         }
         if (!st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
-            aether::log::error("aether generate", "layer split, CUDA%d native dense projections: %s", st.dev,
+            basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());
             return 1;
         }
@@ -130,22 +143,22 @@ int sessions(Context& context) {
             const int64_t lb = split_at[i], le = i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
             const uint64_t bytes = i8.bytes(lb, le, false);
             if ((bytes > 0 && cudaMalloc(&st.i8, bytes) != cudaSuccess) ||
-                cudaMalloc(&st.i8_q8_1, aether::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
+                cudaMalloc(&st.i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
                 cudaGetLastError();
-                aether::log::error("aether generate", "layer split, CUDA%d: no room for %.0f MiB of int8 projections", st.dev,
+                basalt::log::error("basalt generate", "layer split, CUDA%d: no room for %.0f MiB of int8 projections", st.dev,
                                    (double) bytes / 1048576.0);
                 return 1;
             }
             if (!i8.place(*context.model_file, st.wt, (uint8_t*) st.i8, lb, le, false, st.dev, st.i8_q8_1, *context.reads, err)) {
-                aether::log::error("aether generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
                 return 1;
             }
-            aether::log::info("aether generate", "layer split: CUDA%d holds %.0f MiB of int8 projections", st.dev,
+            basalt::log::info("basalt generate", "layer split: CUDA%d holds %.0f MiB of int8 projections", st.dev,
                               (double) bytes / 1048576.0);
         }
         // this stage's fused hyper-connection reads need its device's copies
-        if (!aether::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
-            aether::log::error("aether generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+        if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
+            basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }
         // THE SESSION AND THE HEAD WAIT FOR THE SPLIT SEARCH.  `session_bytes` prices a stage's session by its LAYER
@@ -154,24 +167,24 @@ int sessions(Context& context) {
         if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
-            aether::log::error("aether generate", "layer split, CUDA%d: its streams failed", st.dev);
+            basalt::log::error("basalt generate", "layer split, CUDA%d: its streams failed", st.dev);
             return 1;
         }
         // a control vector (the speed projection): its tables on this device too - the stage's layers apply it here
-        if (!aether::kernels::cvec_replicate(err)) {
-            aether::log::error("aether generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+        if (!basalt::kernels::cvec_replicate(err)) {
+            basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
         if (o.vision) {
             if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-                aether::core::device_copy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                basalt::core::device_copy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
-                aether::log::error("aether generate", "layer split, CUDA%d: the image position table failed", st.dev);
+                basalt::log::error("basalt generate", "layer split, CUDA%d: the image position table failed", st.dev);
                 return 1;
             }
-            aether::kernels::mrope_table_set(st.mrope);
+            basalt::kernels::mrope_table_set(st.mrope);
         }
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed)
         st.pcie_frac = o.pcie_frac;
@@ -179,12 +192,12 @@ int sessions(Context& context) {
             std::string how;
             const double bw = link_gbps(o.reproducible, &how);
             if (bw > 0.0 && !o.diag_fixed_experts) st.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
-            aether::log::info("aether generate", "layer split: CUDA%d PCIe probe %.1f GB/s (%s) -> pcie_frac "
+            basalt::log::info("basalt generate", "layer split: CUDA%d PCIe probe %.1f GB/s (%s) -> pcie_frac "
                                  "%.2f", st.dev, bw, how.c_str(), st.pcie_frac);
         }
         size_t fb = 0, tb = 0;
-        aether::core::gpu_mem_info(&fb, &tb);
-        aether::log::info("aether generate", "layer split: CUDA%d holds its weights; %.2f GiB free (its session "
+        basalt::core::gpu_mem_info(&fb, &tb);
+        basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights; %.2f GiB free (its session "
                              "follows the split search)", st.dev, (double) fb / 1073741824.0);
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
@@ -214,21 +227,23 @@ int sessions(Context& context) {
     // whole context beside one conversation's whole K/V, no slots are made and the requests run on the solo session
     // (the elastic KV's sizes are whole here: the flag is 0 until qsa_set_kv_elastic below).  A long prompt is then
     // not copied into slot 0.
+    std::string slot_limit;
     if (multi_gpu && o.batch > 0 && elastic_kv_floor(context) > 0) {
-        aether::core::qsa_set_kv_elastic(0);   // qsa_state_bytes drops the K/V pools from an elastic state's size
+        basalt::core::qsa_set_kv_elastic(0);   // qsa_state_bytes drops the K/V pools from an elastic state's size
         for (size_t k = 0; k <= stages.size() && o.batch > 0; ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? split_at[0] : stages[k - 1]->le;
-            const aether::core::OnDevice on_k(dev);
+            const basalt::core::OnDevice on_k(dev);
             size_t fb = 0, tb = 0;
-            if (aether::core::gpu_mem_info(&fb, &tb) != cudaSuccess) continue;
-            const uint64_t solo_b = aether::core::session_bytes(g, o.max_context, K, lo, hi);
-            const uint64_t slot_b = aether::core::slot_state_bytes(g, o.max_context, lo, hi);
+            if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) continue;
+            const uint64_t solo_b = basalt::core::session_bytes(g, o.max_context, K, lo, hi);
+            const uint64_t slot_b = basalt::core::slot_state_bytes(g, o.max_context, lo, hi);
             if (solo_b + slot_b > (uint64_t) fb) {
-                aether::log::warn("aether generate", "split: a slot of the whole context does not fit beside one "
+                basalt::log::warn("basalt generate", "split: a slot of the whole context does not fit beside one "
                                      "conversation on CUDA%d (%lld > %lld MiB): serving one conversation, no batch slots",
                              dev, (long long) ((solo_b + slot_b) >> 20), (long long) (fb >> 20));
+                slot_limit = slot_limit_info("whole_context_slot_does_not_fit", dev, solo_b + slot_b, fb);
                 o.batch = 0;
             }
         }
@@ -241,81 +256,147 @@ int sessions(Context& context) {
     // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
+    const bool tp_on = context.tp != nullptr && context.tp->active;
     const int64_t kv_floor = elastic_kv_floor(context);
-    aether::core::qsa_set_kv_elastic(kv_floor);
+    basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;
-        void reset() { if (active) { aether::core::qsa_set_kv_elastic(0); active = false; } }
+        void reset() { if (active) { basalt::core::qsa_set_kv_elastic(0); active = false; } }
         ~KvElasticGuard() { reset(); }
     } kv_elastic_guard;
+    // ---- THE KV FLOOR (--kv-pool full|N).  The sessions of a card take their K/V pages from one reservoir
+    // (core::KvReservoir), opened here before any of them backs a cell; the floor itself is held once the start has
+    // placed everything else (serve: Engine::hold_pool_floor), the cells backed by then counting toward it.  Without
+    // the elastic KV every session's K/V is allocated whole at start and never given back: any floor is held already.
+    struct KvReservoirGuard {
+        std::vector<int> devs;
+        ~KvReservoirGuard() { for (const int d : devs) basalt::core::KvArena::set_card_reservoir(d, nullptr); }
+    } kv_reservoir_guard;
+    if (o.kv_floor != 0 && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
+        basalt::log::info("basalt kv", "qwen4exp: --kv-pool %s: every session's KV is allocated whole at start and held, so "
+                             "the floor is held already", basalt::core::kv_floor_text(o.kv_floor).c_str());
+    } else if (o.kv_floor != 0) {
+        for (size_t k = 0; k <= stages.size(); ++k) {
+            const int dev = k == 0 ? 0 : stages[k - 1]->dev;
+            const basalt::core::OnDevice on_k(dev);
+            auto pool = std::make_unique<basalt::core::SharedKvPool>();
+            if (std::string why; !pool->open_reservoir(why))
+                return fatal_start_error("--kv-pool " + basalt::core::kv_floor_text(o.kv_floor) + ", CUDA" + std::to_string(dev) + ": " + why);
+            basalt::core::KvArena::set_card_reservoir(dev, &pool->reservoir);
+            kv_reservoir_guard.devs.push_back(dev);
+            context.kv_pools.push_back(std::move(pool));
+        }
+    }
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
     // fixed in llama.cpp: allocation sized by the whole model instead of the device's own work.
     {
-        const aether::core::OnDevice on0(0);
+        const basalt::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        if (cudaMalloc(&sbuf, aether::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
-            aether::log::error("aether generate", "session state allocation failed");
+        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+            basalt::log::error("basalt generate", "session state allocation failed");
             return 1;
         }
-        solo_kv_bytes = aether::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (aether::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
-            aether::log::error("aether generate", "session_init failed");
+        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
+        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+            basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            aether::log::info("aether generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) aether::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (ss.kv_disk != nullptr) {
+                const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+                const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
+                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks());
+                const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
+                basalt::log::info("basalt generate", "KV streaming (disk): %lld of %lld cells per QSA layer in VRAM, "
+                                  "dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, ss.kv_disk->file_path().c_str(),
+                             (int) ss.kv_disk->bypasses_cache(),
+                             (double) ss.kv_disk->host_bytes() / 1048576.0);
+                basalt::log::info("basalt generate", "kv_disk: planned pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB; "
+                                  "actual pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB (per-layer rings %.2f MiB pinned)",
+                             (double) plan.pinned / 1048576.0, (double) plan.pageable / 1048576.0,
+                             (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
+                             (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
+                             (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
+            } else {
+                basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+            }
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or
         // the verifier reads it (--serve zeroes it per request when nothing is reused)
-        aether::core::session_zero(ss, g, nullptr, main_cs);
+        basalt::core::session_zero(ss, g, nullptr, main_cs);
         if (cudaDeviceSynchronize() != cudaSuccess) {
-            aether::log::error("aether generate", "zeroing the session state failed");
+            basalt::log::error("basalt generate", "zeroing the session state failed");
             return 1;
         }
         if (wt.find("blk.1.ple_key.weight") != nullptr) {
             if (!ss.ple.ready()) {
-                aether::log::error("aether generate", "the PLE run is not ready after construction");
+                basalt::log::error("basalt generate", "the PLE run is not ready after construction");
                 return 1;
             }
-            aether::log::info("aether generate", "PLE on, table %llu rows of %s",
+            basalt::log::info("basalt generate", "PLE on, table %llu rows of %s",
                          (unsigned long long) ple_table.rows(), o.model.c_str());
         }
     }
-    for (size_t i = 0; i < stages.size(); ++i) {
-        GpuStage& st = *stages[i];
-        const aether::core::OnDevice on(st.dev);
-        void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, aether::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
-            aether::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
-            if (sbuf_s != nullptr) cudaFree(sbuf_s);
-            aether::log::error("aether generate", "layer split, CUDA%d: the session state failed", st.dev);
+    if (tp_on) {
+        auto& tp = *context.tp;
+        const basalt::core::OnDevice on1(tp.dev);
+        const uint64_t tp_sbytes = basalt::core::session_bytes(g, o.max_context, K, 0, -1);
+        if (cudaMalloc(&tp.sbuf, tp_sbytes) != cudaSuccess ||
+            basalt::core::session_init(g, o.max_context, K, tp.sbuf, tp.ss, 0, -1) == 0) {
+            basalt::log::error("basalt generate", "TP=2 rank 1: session state allocation failed");
             return 1;
         }
-        aether::core::LoadProgress::kv(aether::core::LoadProgress::cuda(st.dev),
-                                       aether::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
+        tp.ss.ple.hist = tp.ss.ple_hist;
+        basalt::core::session_zero(tp.ss, g, nullptr, tp.stream);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            basalt::log::error("basalt generate", "TP=2 rank 1: zeroing session state failed");
+            return 1;
+        }
+        if (tp.wt.find("blk.1.ple_key.weight") != nullptr && !tp.ss.ple.ready()) {
+            basalt::log::error("basalt generate", "TP=2 rank 1: PLE run is not ready");
+            return 1;
+        }
+        basalt::log::info("basalt generate", "TP=2: sharded session state %.2f GiB/GPU (%lld tokens)",
+                          (double) tp_sbytes / 1073741824.0, (long long) o.max_context);
+    }
+    for (size_t i = 0; i < stages.size(); ++i) {
+        GpuStage& st = *stages[i];
+        const basalt::core::OnDevice on(st.dev);
+        void* sbuf_s = nullptr;
+        if (cudaMalloc(&sbuf_s, basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
+            basalt::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+            if (sbuf_s != nullptr) cudaFree(sbuf_s);
+            basalt::log::error("basalt generate", "layer split, CUDA%d: the session state failed", st.dev);
+            return 1;
+        }
+        basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
+                                       basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
         const bool last = i + 1 == stages.size();
-        const aether::core::WeightRef* wo_s = st.wt.find("output.weight");
+        const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
             (last && !st.head.load(o.native_shards, *context.model_file, g.n_embd, wo_s->ne1, *context.reads, err))) {
-            aether::log::error("aether generate", "layer split, CUDA%d head: %s%s", st.dev,
+            basalt::log::error("basalt generate", "layer split, CUDA%d head: %s%s", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
             return 1;
         }
         if (last)
             context.after->push_back([&st](std::string& e) {
-                const aether::core::OnDevice on(st.dev);
+                const basalt::core::OnDevice on(st.dev);
                 return st.head.finish(e);
             });
         size_t fb = 0, tb = 0;
-        aether::core::gpu_mem_info(&fb, &tb);
-        aether::log::info("aether generate", "layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
+        basalt::core::gpu_mem_info(&fb, &tb);
+        basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
                              "%.2f GiB free", st.dev, (long long) st.lb, (long long) st.le,
                      last ? " and the head" : "", (double) fb / 1073741824.0);
     }
@@ -328,152 +409,297 @@ int sessions(Context& context) {
     std::vector<int64_t> slot_cap;   // each batch slot's context (cells)
     uint64_t slot_kv_cuda0 = 0;      // the batch slots' sessions on CUDA0 beyond the solo one: VRAM the expert cache does not get
     bool slot0_is_solo = false;      // slot 0 is the solo session (no separate solo state)
+    // slot 0's state on every card is that card's own session: one GPU's solo session, and in a layer split each stage's
+    // too (a split never runs the solo windows, so a slot 0 of its own beside them would hold a second whole-context KV
+    // on each card that nothing reads - #2825). slot0_is_solo keeps its one-GPU meaning for the solo windows' graphs.
+    bool slot0_shared = false;
     if (o.batch != 0) {
-        // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as with one slot
-        const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
-                        : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
+        const char* off = cli::batch_slots_off_reason(o.serve, o.batch, split_same, multi_gpu, o.kv, (int) o.kv_resident);
         if (off != nullptr) {
-            aether::log::warn("aether generate", "%d slots are off: %s", o.batch, off);
+            basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
+            cli::narrow_kv_window_to_sessions(o);   // solo windows must fit the KV sized for the slot run
         }
     }
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);
         slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's
+        slot0_shared = true;
+        const basalt::core::WeightRef* wo0 = wt.find("output.weight");
+        const int64_t n_vocab0 = wo0 != nullptr ? wo0->ne1 : 0;
+        const bool slot_windows = cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        const bool pf_borrow = *context.pf_borrow;
+        const uint64_t pin_map_est = (o.serve && o.resident_cpu_experts && o.resident_pin)
+            ? basalt::core::pin_mapping_bytes(*context.expert_total_bytes) : 0;
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
-            const aether::core::OnDevice on_k(dev);
+            const basalt::core::OnDevice on_k(dev);
+            const auto& stage_prof = k == 0 ? profile : stages[k - 1]->profile;
+            const basalt::core::WeightTable& stage_wt = k == 0 ? wt : stages[k - 1]->wt;
+            basalt::core::SessionState& stage_ss = k == 0 ? ss : stages[k - 1]->ss;
+            const basalt::core::NativeHead* stage_head =
+                k == 0 ? nullptr : (stages[k - 1]->head.loaded() ? &stages[k - 1]->head : nullptr);
+            const basalt::core::NativeHead::Form stage_form = stage_head != nullptr ? stage_head->form() : basalt::core::NativeHead::Form{};
+            const basalt::core::WeightRef* stage_wo = stage_wt.find("output.weight");   // a stage without the head has no windows' logits
+            const int64_t stage_vocab = stage_wo != nullptr ? stage_wo->ne1 : 0;
+            const bool last_stage = k + 1 == bslot_ss.size();
+            std::vector<int64_t> stage_blobs;
+            if (!g.dense() && !stage_prof.empty()) {
+                const auto& lay = basalt::kernels::cpu::expert_layout();
+                stage_blobs.reserve(stage_prof.size());
+                for (const auto& pr : stage_prof) stage_blobs.push_back((int64_t) lay.blob_size(pr.first, pr.second));
+            }
+            uint64_t min_cache_b = 0;
+            uint64_t own_pf_b = 0;
+            if (!g.dense() && o.serve) {
+                const int64_t min_chunk = o.prefill_auto ? 256 : explicit_loan_floor(o.prefill_chunk);
+                const uint64_t min_pf_bytes = o.prefill_chunk > 0
+                    ? basalt::prefill::Prefill::bytes_needed(g, stage_ss, min_chunk) : 0;
+                if (pf_borrow && !stage_blobs.empty()) {
+                    const MinCache mc = min_working_cache(stage_blobs, min_pf_bytes, o.prefill_auto, kMinLendPct);
+                    min_cache_b = mc.bytes;
+                    if (mc.holds_all && o.prefill_chunk > 0)
+                        own_pf_b = basalt::prefill::Prefill::bytes_needed(
+                            g, stage_ss, o.prefill_auto ? 1024 : o.prefill_chunk);
+                } else {
+                    const uint64_t blob = basalt::kernels::cpu::expert_layout().max_blob;
+                    min_cache_b = (blob + 255ull) / 256ull * 256ull;
+                    if (o.prefill_chunk > 0)
+                        own_pf_b = basalt::prefill::Prefill::bytes_needed(g, stage_ss, o.prefill_chunk);
+                }
+                if (k == 0 && o.expert_cache > 0 && !stage_blobs.empty()) {
+                    uint64_t cap = 0;
+                    const size_t lim = std::min<size_t>((size_t) o.expert_cache, stage_blobs.size());
+                    for (size_t j = 0; j < lim; ++j) cap += ((uint64_t) stage_blobs[j] + 255ull) / 256ull * 256ull;
+                    min_cache_b = std::min(min_cache_b, cap);
+                }
+            }
+            auto keep_for_slots = [&](int n_slots) -> uint64_t {
+                constexpr int kSmallReserveMib = basalt::models::kQwen4expSmallCardReserveMib;
+                const int res_mib = (n_slots <= 1 && !o.vram_reserve_given)
+                    ? std::min(o.vram_reserve_mib, kSmallReserveMib) : o.vram_reserve_mib;
+                const uint64_t reserve_b = (uint64_t) std::max(res_mib, 0) << 20;
+                const int want = basalt::kernels::verify_window_rows(n_slots, o.spec);
+                const int rows = std::min(want, std::max({o.spec, std::min(n_slots, basalt::kernels::kVerifyHostMaxT), 2}));
+                StagePostCache spc;
+                if (o.serve) {
+                    spc.verify_arena = stage_vocab > 0 ? basalt::core::Verifier::arena_bytes(
+                        g, stage_head != nullptr ? &stage_form : nullptr, stage_vocab, stage_ss.k,
+                        stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
+                    spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
+                    if (slot_windows)
+                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);
+                    spc.start_runtime = serve::kStartRuntimeBytes;
+                    if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
+                    spc.prompt_own = own_pf_b;
+                    if (!g.dense() && !o.no_pool && !profile.empty())
+                        spc.residency_table = (uint64_t) (g.n_layers * g.n_expert) * sizeof(int32_t);
+                    if (last_stage && n_vocab0 > 0) {
+                        spc.head_hist = serve::kHistSlots * sizeof(int32_t);
+                        spc.wide_sampler = basalt::kernels::sampler_wide_bytes((int) n_vocab0);
+                    }
+                    if (slot_windows && n_slots >= 2 && kv_floor <= 0)
+                        spc.batch_graphs = (uint64_t) (basalt::core::Verifier::batch_graph_count(rows) * kBatchGraphReservePerCount);
+                    spc.pin_map = pin_map_est;
+                }
+                uint64_t extra = 0;
+                if (k == 0) {
+                    extra += context.cuda0_post_sessions_bytes + (uint64_t) n_vocab0 * sizeof(float);
+                    if (o.serve) {
+                        if (stages.empty()) extra += serve::kSoloGraphBytes * (slot0_is_solo ? 2ull : 1ull);
+                        if (!o.mtp.empty() && o.spec >= 2) extra += serve::kDraftGraphBytes;
+                        if (o.prompt_cache > 0)
+                            extra += basalt::core::conversation_checkpoint_bytes(ss, g) + basalt::core::kRunningHeadBytes;
+                    }
+                }
+                return reserve_b + stage_post_cache_bytes(spc) + extra + min_cache_b;
+            };
             uint64_t total = 0;
             for (int b = 0; b < fit; ++b) {
                 // a slot past the first keeps only the state a sequence has (the scratch a window runs on is the verifier's)
-                const uint64_t bytes = k == 0 && b == 0 && slot0_is_solo
-                                           ? aether::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
-                                           : aether::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
-                if (k == 0 && b == 0 && slot0_is_solo) {
-                    bslot_ss[0].push_back(SlotSession(&ss, SlotDelete{false}));
-                    aether::log::info("aether generate", "slots: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
-                                 (double) bytes / 1073741824.0);
+                const uint64_t bytes = b == 0 && slot0_shared
+                                           ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
+                                           : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
+                if (b == 0 && slot0_shared) {
+                    bslot_ss[k].push_back(SlotSession(&stage_ss, SlotDelete{false}));
+                    basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is %s session (%.2f GiB)", dev,
+                                      k == 0 ? "the solo" : "the stage's", (double) bytes / 1073741824.0);
                     continue;
                 }
-                SlotSession u(new aether::core::SessionState(), SlotDelete{true, dev, nullptr});
                 void* buf = nullptr;
                 // with the elastic KV a slot past the first costs nothing until it holds a position: its state and its
                 // first cells are ranges the first kv_back maps (and the last kv_trim gives back)
-                aether::core::KvArena* lazy = nullptr;
+                basalt::core::KvArena* lazy = nullptr;
                 if (kv_floor > 0) {
-                    lazy = new aether::core::KvArena();
+                    lazy = new basalt::core::KvArena();
                     std::string ae;
                     if (!lazy->open({bytes}, 1, slot_cap[(size_t) b], ae)) { delete lazy; lazy = nullptr; }
                     else buf = lazy->array(0);
                 }
-                aether::core::qsa_set_kv_lazy(lazy != nullptr);
+                // Non-lazy slots allocate their full K/V up front; stop before starving the reserve, runtime
+                // workspaces and minimum working expert cache on this card.
+                if (lazy == nullptr) {
+                    size_t fb = 0, tb = 0;
+                    if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+                        const uint64_t keep_b = keep_for_slots(b + 1);
+                        if (!slot_fits_vram((uint64_t) fb, bytes, keep_b)) {
+                            basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
+                                                 "(%.2f GiB, %.2f GiB free, %.2f GiB kept for reserve, runtime buffers "
+                                                 "and minimum expert cache); %d slot%s",
+                                              o.batch, b, dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0,
+                                              (double) keep_b / 1073741824.0, b, b == 1 ? "" : "s");
+                            slot_limit = slot_limit_info("slot_budget", dev, bytes, fb, keep_b);
+                            fit = b;
+                            break;
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                SlotSession u(new basalt::core::SessionState(), SlotDelete{true, dev, nullptr});
+                basalt::core::qsa_set_kv_lazy(lazy != nullptr);
                 if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
-                    aether::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
+                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
                     cudaGetLastError();
-                    aether::core::qsa_set_kv_lazy(false);
+                    basalt::core::qsa_set_kv_lazy(false);
                     if (lazy == nullptr && buf != nullptr) cudaFree(buf);
                     delete lazy;
                     size_t fb = 0, tb = 0;
-                    aether::core::gpu_mem_info(&fb, &tb);
-                    aether::log::warn("aether generate", "%d slots: slot %d's session does not fit on CUDA%d "
+                    const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
+                    basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB, %.2f GiB free); %d slot%s", o.batch, b, dev,
                                  (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                    slot_limit = slot_limit_info("slot_allocation_failed", dev, bytes,
+                                                 measured ? std::optional<uint64_t>(fb) : std::nullopt);
                     fit = b;
                     break;
                 }
-                aether::core::qsa_set_kv_lazy(false);
+                basalt::core::qsa_set_kv_lazy(false);
                 if (lazy != nullptr) {
                     u.get_deleter().arena = lazy;
                     u->kv_extra.push_back(lazy);
                     u->ple_prev[0] = u->ple_prev[1] = u->ple_token = -1;
                 } else {
                     u.get_deleter().buf = buf;
-                    aether::core::slot_state_zero(*u, g, nullptr);
+                    basalt::core::slot_state_zero(*u, g, nullptr);
                 }
                 bslot_ss[k].push_back(std::move(u));
                 total += bytes;
-                aether::log::info("aether generate", "slots: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
+                basalt::log::info("basalt generate", "slots: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
                              (long long) slot_cap[(size_t) b], (double) bytes / 1073741824.0);
             }
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
-            aether::core::gpu_mem_info(&fb, &tb);
-            aether::log::info("aether generate", "slots: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
+            basalt::core::gpu_mem_info(&fb, &tb);
+            basalt::log::info("basalt generate", "slots: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
                          (int) bslot_ss[k].size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 1) {
-            aether::log::warn("aether generate", "slots are off: no slot session fits (a smaller "
+            basalt::log::warn("basalt generate", "slots are off: no slot session fits (a smaller "
                                  "--max-context, or KV streaming, --kv-resident, makes them smaller)");
             bslot_ss.clear();
             slot_cap.clear();
             o.batch = 0;
             slot0_is_solo = false;
+            slot0_shared = false;
+            cli::narrow_kv_window_to_sessions(o);   // as above: the one window left fits the KV that was sized
         } else {
             o.batch = fit;
+            cli::narrow_kv_window_to_sessions(o);   // one slot left is the solo window again: it must fit too
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session's state, the solo one's included
                 for (int b = 0; b < o.batch; ++b)
                 {
+                    if (k > 0 && b == 0 && slot0_shared) continue;   // the stage's own session, reported with the stage
                     // what the slot backs now: its state, unless that is a range its first request maps, and its cells
                     const SlotSession& u = bslot_ss[k][(size_t) b];
                     const uint64_t sb = u.get_deleter().arena != nullptr ? 0
-                        : aether::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
+                        : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
                                                          k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
-                    aether::core::LoadProgress::kv(
-                        aether::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
-                        sb + aether::core::session_kv_mapped_bytes(*u), slot_cap[(size_t) b], "slot");
+                    basalt::core::LoadProgress::kv(
+                        basalt::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
+                        sb + basalt::core::session_kv_mapped_bytes(*u), slot_cap[(size_t) b], "slot");
                 }
             slot_cap.resize((size_t) fit);
             // the sessions' VRAM is the expert cache's: say what it costs (the slots carved on CUDA0 may be fewer than
             // were first carved when a later stage ran out)
             uint64_t kept = 0;
-            for (int b = slot0_is_solo ? 1 : 0; b < o.batch; ++b)
-                kept += aether::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
+            for (int b = slot0_shared ? 1 : 0; b < o.batch; ++b)
+                kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
             slot_kv_cuda0 = kept;
-            const uint64_t per_slot = aether::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
-            aether::log::info("aether generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
+            const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
+            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
                          (double) kept / 1073741824.0);
+            if (tp_on) {
+                auto& tp = *context.tp;
+                const basalt::core::OnDevice on1(tp.dev);
+                tp.bslot_ss.clear();
+                for (int b = 0; b < o.batch; ++b) {
+                    if (b == 0 && slot0_is_solo) {
+                        tp.bslot_ss.push_back(SlotSession(&tp.ss, SlotDelete{false}));
+                        continue;
+                    }
+                    const uint64_t sb = basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, -1);
+                    SlotSession u(new basalt::core::SessionState(), SlotDelete{true, tp.dev, nullptr});
+                    void* buf = nullptr;
+                    if (cudaMalloc(&buf, sb) != cudaSuccess ||
+                        basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, tp.ss, 0, -1) == 0) {
+                        if (buf != nullptr) cudaFree(buf);
+                        basalt::log::error("basalt generate", "TP=2 rank 1: slot %d session allocation failed", b);
+                        return 1;
+                    }
+                    u.get_deleter().buf = buf;
+                    basalt::core::slot_state_zero(*u, g, nullptr);
+                    tp.bslot_ss.push_back(std::move(u));
+                }
+                cudaDeviceSynchronize();
+            }
         }
     }
 
+    if (o.serve && !slot_limit.empty()) std::printf("INFO %s\n", slot_limit.c_str());
+
     // the drafter's K/V is elastic like the sessions' (MtpDrafter::load keeps it whole with a K/V per batch slot)
-    aether::core::qsa_set_kv_elastic(kv_floor);
-    if (!slot0_is_solo)
-        aether::core::LoadProgress::kv(aether::core::LoadProgress::cuda(0),
-                                       solo_kv_bytes + aether::core::session_kv_mapped_bytes(ss), o.max_context);
+    basalt::core::qsa_set_kv_elastic(kv_floor);
+    if (!slot0_shared)
+        basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(0),
+                                       solo_kv_bytes + basalt::core::session_kv_mapped_bytes(ss), o.max_context);
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts: the driver can
     // refuse the draft weights after mapping tens of GiB of host pages.
-    aether::core::MtpDrafter mtp;
+    basalt::core::MtpDrafter mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) o.mtp.clear();
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
         if (o.batch > 0) mtp.set_stores(o.batch, slot_cap, kv_floor > 0);   // a draft K/V per batch slot, backed with the slot's cells
         // the draft layer is the canonical model's MTP head (all its experts) even when the target is pruned: the model's
         // widths with the drafter's own expert count; `static` because MtpDrafter keeps a reference
-        static aether::core::ModelGeometry draft_geometry;
-        draft_geometry = aether::core::MtpDrafter::draft_geometry(aether::core::MtpFiles::from(srcs), g);
+        static basalt::core::ModelGeometry draft_geometry;
+        const basalt::core::ModelGeometry& mtp_base_g = tp_on ? context.tp->g_full : g;
+        draft_geometry = basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), mtp_base_g);
         // say before the load that the draft layer is short of VRAM and what leaves it room: the cache is sized
         // before this, and a tight card can leave it nothing
         uint64_t mtp_load_u = 0;
         std::string perr;
         size_t free_b = 0, total_b = 0;
-        if (aether::core::MtpDrafter::plan_bytes(aether::core::MtpFiles::from(srcs), draft_geometry, mtp_load_u, perr) &&
-            mtp_load_u > 0 && aether::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+        if (basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), draft_geometry, mtp_load_u, perr) &&
+            mtp_load_u > 0 && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
             (uint64_t) free_b < mtp_load_u)
-            aether::log::warn("aether generate", "the draft layer's load needs %lld MiB and %lld MiB is free on this "
+            basalt::log::warn("basalt generate", "the draft layer's load needs %lld MiB and %lld MiB is free on this "
                                  "card; a smaller --expert-cache or a larger --vram-reserve-mib leaves it room",
                          (long long) (mtp_load_u >> 20), (long long) (free_b >> 20));
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
-        if (!o.mtp.empty() && !mtp.load(aether::core::MtpFiles::from(srcs), draft_geometry, ss, o.spec, *context.reads, err, o.mtp_window)) {
-            aether::log::error("aether generate", "%s%s (the draft layer's load needs %lld MiB; a smaller "
+        // the drafter's rows follow the verify window: a draft carries the window's rows, so the row buffers hold the
+        // window's width (spec, bounded by kVerifySegMaxT); the chain past them stays within kMtpChainMax
+        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, o.spec, *context.reads, err, o.mtp_window)) {
+            basalt::log::error("basalt generate", "%s%s (the draft layer's load needs %lld MiB; a smaller "
                                                  "--expert-cache or a larger --vram-reserve-mib leaves it room)",
                          err.c_str(), vram_free_note().c_str(), (long long) (mtp_load_u >> 20));
             return 1;
@@ -482,90 +708,143 @@ int sessions(Context& context) {
         // a slot's draft K/V ring is backed and given back with its cells (the solo session's, with its floor)
         if (o.batch > 0 && kv_floor > 0 && mtp.main_store() > 0) {
             for (int b = 0; b < o.batch; ++b)
-                if (aether::core::KvArena* a = mtp.store_arena(b)) bslot_ss[0][(size_t) b]->kv_extra.push_back(a);
-            if (aether::core::KvArena* a = mtp.store_arena(mtp.main_store())) {
+                if (basalt::core::KvArena* a = mtp.store_arena(b)) bslot_ss[0][(size_t) b]->kv_extra.push_back(a);
+            if (basalt::core::KvArena* a = mtp.store_arena(mtp.main_store())) {
                 ss.kv_extra.push_back(a);
-                if (!a->map(std::min<int64_t>(kv_floor, ss.max_cells), err)) { aether::log::error("aether generate", "%s", err.c_str()); return 1; }
+                if (!a->map(std::min<int64_t>(kv_floor, ss.max_cells), err)) { basalt::log::error("basalt generate", "%s", err.c_str()); return 1; }
             }
         }
     }
     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
-    aether::core::Dflash2Drafter dflash2;
-    if (!o.dflash2.empty() && o.spec >= 2 &&
-        !dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
-                      aether::models::qwen4exp::window_rows(o), err)) {
-        aether::log::error("aether generate", "%s%s", err.c_str(), vram_free_note().c_str());
-        return 1;
+    basalt::core::Dflash2Drafter dflash2;
+    if (!o.dflash2.empty() && o.spec >= 2) {
+        // tensor mode: the drafter runs whole on rank 0, from rank 0's taps (the stream is replicated on both ranks)
+        const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
+        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
+                          basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
     }
     const bool df_on = dflash2.on();
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
-    aether::core::DmtpDrafter dmtp;
+    basalt::core::DmtpDrafter dmtp;
     if (!o.dmtp.empty() && o.spec >= 2 &&
         !dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
-                   std::min(o.max_context, (int64_t) 262144), aether::core::dmtp_weights_of(o.dmtp_weights), err)) {
-        aether::log::error("aether generate", "%s%s", err.c_str(), vram_free_note().c_str());
+                   std::min(o.max_context, (int64_t) 262144), basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
+        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
         return 1;
     }
     const bool dm_on = dmtp.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
-    const aether::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
+    const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  Loaded first, the cache is sized around the native
     // head, and the head is not refused after the expert arena has registered tens of GiB of host pages, like the
     // drafter above.
-    const aether::core::WeightRef* wo = wt.find("output.weight");
-    if (wo == nullptr) { aether::log::error("aether generate", "output.weight is missing"); return 1; }
+    const basalt::core::WeightRef* wo = wt.find("output.weight");
+    if (wo == nullptr) { basalt::log::error("basalt generate", "output.weight is missing"); return 1; }
     const int64_t n_vocab = wo->ne1;
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
-    std::optional<aether::program::grammar::PackVocab> grammar_vocab;
+    std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     if (o.serve && o.grammar) {
         std::vector<uint8_t> vj, tj;
         std::string gerr;
-        aether::program::grammar::PackVocab pv;
-        if (!aether::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
-            !aether::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr))
+        basalt::program::grammar::PackVocab pv;
+        if (!basalt::core::read_range(model_file.range("tokenizer/vocab.json"), vj, gerr) ||
+            !basalt::core::read_range(model_file.range("tokenizer/token_type.json"), tj, gerr))
             return fatal_start_error("--grammar on: the pack has no tokenizer files: " + gerr);
         std::vector<int32_t> ends;
         for (int64_t e : o.eos_ids) ends.push_back((int32_t) e);
-        if (!aether::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
+        if (!basalt::program::grammar::vocab_from_pack(std::string_view((const char*) vj.data(), vj.size()),
                                                        std::string_view((const char*) tj.data(), tj.size()),
                                                        (size_t) n_vocab, ends, pv, gerr))
             return fatal_start_error("--grammar on: " + gerr);
         grammar_vocab = std::move(pv);
     }
-    aether::core::NativeHead native_head;
-    aether::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
-    if (multi_gpu && mtp_on) {
+    basalt::core::NativeHead native_head;
+    basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
+    if (multi_gpu && (mtp_on || df_on)) {
         if (!mtp_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
-            aether::log::error("aether generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
         context.after->push_back([&mtp_head](std::string& e) {
-            const aether::core::OnDevice on(0);
+            const basalt::core::OnDevice on(0);
             return mtp_head.finish(e);
         });
     }
     if (!multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
         if (!native_head.load(o.native_shards, *context.model_file, g.n_embd, n_vocab, *context.reads, err)) {
-            aether::log::error("aether generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
         context.after->push_back([&native_head](std::string& e) {
-            const aether::core::OnDevice on(0);
+            const basalt::core::OnDevice on(0);
             return native_head.finish(e);
         });
-        aether::log::info("aether generate", "native head: %s, %llu bytes, in %.1f s",
-                     native_head.i8p() != nullptr ? "int8 rows (bit planes)" : aether::ggml_type_name((uint32_t) native_head.type()),
+        basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
+                     native_head.i8p() != nullptr ? "int8 rows (bit planes)" : basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
+        if (tp_on) {
+            auto& tp = *context.tp;
+            const basalt::core::Json* rec = model_file.meta().get("head_i8");
+            const basalt::core::FileRange hr = model_file.range("head_i8");
+            if (native_head.i8p() == nullptr || rec == nullptr || hr.empty() || rec->get("scales_offset") == nullptr) {
+                basalt::log::error("basalt generate", "TP=2 requires an int8 LM head (head_i8)");
+                return 1;
+            }
+            // the vocab split in two halves on a 128-row boundary: rank 0 keeps the full head_i8 (for DFlash 2) and
+            // computes [0, r0), rank 1 loads [r0, n_vocab)
+            tp.head_r0 = (int) (((n_vocab / 2) / 128) * 128);
+            tp.head_r1 = (int) n_vocab - tp.head_r0;
+            const uint64_t slice_bytes = basalt::kernels::w8a8_plane_bytes(tp.head_r1, (int) g.n_embd);
+            const int max_t = std::max(basalt::kernels::verify_window_rows(o.batch, o.spec), 64);
+            const basalt::core::OnDevice on1(tp.dev);
+            if (cudaMalloc(&tp.head_w, slice_bytes) != cudaSuccess ||
+                cudaMalloc((void**) &tp.head_logits, (size_t) max_t * (size_t) tp.head_r1 * sizeof(float)) != cudaSuccess ||
+                (tp.link == basalt::kernels::TpLink::Host &&
+                 cudaHostAlloc((void**) &tp.head_xfer, (size_t) max_t * (size_t) tp.head_r1 * sizeof(float),
+                               cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)) {
+                basalt::log::error("basalt generate", "TP=2 rank 1: no room for head_i8 slice (%.1f MiB)",
+                                   (double) slice_bytes / 1048576.0);
+                return 1;
+            }
+            const int file = context.reads->file(hr.path);
+            const uint64_t codes_bytes = (uint64_t) tp.head_r1 * (uint64_t) g.n_embd;
+            basalt::core::LoadItem c;
+            c.file = file;
+            c.off = hr.offset + (uint64_t) tp.head_r0 * (uint64_t) g.n_embd;
+            c.bytes = codes_bytes;
+            c.dev = tp.head_w;
+            c.device = tp.dev;
+            context.reads->add(c);
+            basalt::core::LoadItem sc = c;
+            sc.off = hr.offset + rec->get("scales_offset")->u64() + (uint64_t) tp.head_r0 * 4;
+            sc.bytes = (uint64_t) tp.head_r1 * 4;
+            sc.dev = static_cast<uint8_t*>(tp.head_w) + ((codes_bytes + 15) & ~15ull);
+            context.reads->add(sc);
+            context.after->push_back([&tp, n_embd = (int) g.n_embd](std::string& e) {
+                const basalt::core::OnDevice on(tp.dev);
+                basalt::kernels::i8p_pack(tp.head_w, n_embd, tp.head_r1, nullptr);
+                if (cudaDeviceSynchronize() != cudaSuccess) {
+                    e = "TP=2 rank 1: the int8 head's bit planes failed";
+                    return false;
+                }
+                return true;
+            });
+            basalt::log::info("basalt generate", "TP=2 LM head split: rank 0 [0, %d), rank 1 [%d, %lld) (%.1f MiB on CUDA%d)",
+                              tp.head_r0, tp.head_r0, (long long) n_vocab, (double) slice_bytes / 1048576.0, tp.dev);
+        }
     }
     std::vector<float> logits((size_t) n_vocab);
     float* d_logits = nullptr;
     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
-        aether::log::error("aether generate", "the logits buffer failed%s", vram_free_note().c_str());
+        basalt::log::error("basalt generate", "the logits buffer failed%s", vram_free_note().c_str());
         return 1;
     }
 

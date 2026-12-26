@@ -1,18 +1,18 @@
 #include "experts.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/core/progress.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
-#include "aether/models/qwen4exp/prefill/moe_fused.hpp"
-#include "aether/prefill/moe_fp4.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/models/qwen4exp/prefill/kernels.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
@@ -51,7 +51,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
+    if (ahead_n > 0 && l + 1 < LE && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
@@ -71,15 +71,20 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // (the sync below also orders this layer's writes of slot/src/bounds after the previous
     // layer's kernels that read them)
     if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
-    else cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost, m.cs);
-    // CPU share (small chunks, experts with a host copy): the layer's activations go to the host on
-    // their own stream while the routing is read
-    if (!cpu_download()) return false;
+    else if (cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+        err = "prefill: cannot read expert IDs";
+        return false;
+    }
+    // Widen before the routing sync so both the CPU copy and the GPU products see the same FP32 rows.
+    if (cpu_maybe) m.mixed32(T, m.cs);
     // a stall here is the GPU (this layer's attention and router, or the previous layer's
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
-    cudaStreamSynchronize(m.cs);
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = "prefill: waiting for expert routing failed";
+        return false;
+    }
     core::progress_at("reading the prompt (batched): layer", l, p0);
     if (guess_for == l + 1) {   // the guessed rows per expert of the next layer
         m.guess_rows.assign((size_t) m.g->n_expert, 0);
@@ -95,9 +100,8 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
         ++m.cnt[(size_t) e];
     }
-    // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K).
-    // Mixed v8 FP4+MX8 / Block-16 Hadamard NVFP4 layers stay on GPU 0's fast W4A8 MMQ + MXFP8 prefill path.
-    if (ppc && pre_mmq && !mixed_v8_l && lay.nvfp4_hadamard == 0) {
+    // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
+    if (ppc && pre_mmq) {
         on_peer.assign((size_t) m.g->n_expert, 0);
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
@@ -113,27 +117,11 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     cpu_select();
     {
         int32_t r = 0;
-        if (mixed_v8_l && !fp4_l) {
-            // W4A8 MMQ + MXFP8 mixed v8: partition local experts contiguously (NVFP4 first, MXFP8 second)
-            for (int32_t e = 0; e < m.g->n_expert; ++e)
-                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
-                    lay.gu_type(l, e) != GGML_TYPE_MXFP8) {
-                    m.off[(size_t) e] = r;
-                    r += m.cnt[(size_t) e];
-                }
-            for (int32_t e = 0; e < m.g->n_expert; ++e)
-                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
-                    lay.gu_type(l, e) == GGML_TYPE_MXFP8) {
-                    m.off[(size_t) e] = r;
-                    r += m.cnt[(size_t) e];
-                }
-        } else {
-            for (int32_t e = 0; e < m.g->n_expert; ++e)
-                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
-                    m.off[(size_t) e] = r;
-                    r += m.cnt[(size_t) e];
-                }
-        }
+        for (int32_t e = 0; e < m.g->n_expert; ++e)
+            if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
+                m.off[(size_t) e] = r;
+                r += m.cnt[(size_t) e];
+            }
         // the peer's rows in order_peer's order: its groups need them contiguous
         for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)
             if (on_peer[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
@@ -152,32 +140,18 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
         copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
     } else {
-        cudaMemcpyAsync(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
-        cudaMemcpyAsync(m.src_dev, m.src_host.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, m.cs);
+        const size_t bytes = (size_t) T * K * sizeof(int32_t);
+        if (cudaMemcpyAsync(m.slot_dev, slot_h, bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess ||
+            cudaMemcpyAsync(m.src_dev, src_h, bytes, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+            err = "prefill: cannot submit expert row indexes";
+            return false;
+        }
     }
-    // the experts, in id order (or NVFP4 then MXFP8 for mixed v8 W4A8 MMQ): resident ones from VRAM, the others through the staging ring
-    mixed_fp4_end = 0;
-    if (mixed_v8_l && !fp4_l) {
-        for (int32_t e = 0; e < m.g->n_expert; ++e)
-            if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
-                (on_peer.empty() || !on_peer[(size_t) e]) && lay.gu_type(l, e) != GGML_TYPE_MXFP8)
-                order.push_back(e);
-        mixed_fp4_end = order.size();
-        for (int32_t e = 0; e < m.g->n_expert; ++e)
-            if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
-                (on_peer.empty() || !on_peer[(size_t) e]) && lay.gu_type(l, e) == GGML_TYPE_MXFP8)
-                order.push_back(e);
-        for (int32_t e = 0; e < m.g->n_expert; ++e)
-            if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
-                !on_peer.empty() && on_peer[(size_t) e])
-                order_peer.push_back(e);
-    } else {
-        for (int32_t e = 0; e < m.g->n_expert; ++e)
-            if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
-                (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
-    }
-    // CPU share: the pool runs the CPU's experts while this thread stages and runs the GPU's; their
+    // the experts, in id order: resident ones from VRAM, the others through the staging ring
+    for (int32_t e = 0; e < m.g->n_expert; ++e)
+        if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
+            (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
     return true;
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

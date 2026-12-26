@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 /// The smallest chunk the prompt split reads across the cards: a part whose chunk is below it is read on CUDA0 alone.
 constexpr int64_t kSplitMinChunk = 4096;
@@ -21,4 +21,4 @@ inline int64_t admission_floor_slots(int64_t floor, int64_t split_floor, int64_t
     return peers > 0 && new_cells >= read_cells ? std::max(floor, split_floor) : floor;
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

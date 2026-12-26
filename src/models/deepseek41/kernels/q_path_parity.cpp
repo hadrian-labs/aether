@@ -1,17 +1,17 @@
 // Query-path parity: q_latent's normed latent against a double-precision CPU norm of the same projection, its fused
 // q8_1 rows against native_quantize_q8_1 of the latent (byte for byte), each token independent of the call's width.
 // Prints a microbench line.
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/models/deepseek41/attn.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/deepseek41/attn.hpp"
 #include "test_util.hpp"
 
 #include <cuda_fp16.h>
 
 #include <random>
 
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 using dstest::Dev;
-namespace K = aether::kernels;
+namespace K = basalt::kernels;
 
 namespace {
 

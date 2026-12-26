@@ -1,50 +1,30 @@
-#include "aether/core/device_copy.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/platform/compiler.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/models/qwen4exp/kernels/dense_tc.hpp"
-#include "aether/models/qwen4exp/kernels/i8p_head.hpp"
-#include "aether/models/qwen4exp/kernels/q6k_head.hpp"
-#include "aether/models/qwen4exp/kernels/q80_vhead.hpp"
-#include "aether/kernels/logprobs.hpp"
-#include "aether/kernels/sampler.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include <exception>
 #include <string>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
-bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
-    if (next_ && !next_->set_logit_bias(bias, err)) return false;
-    if (next_) return true;   // an earlier stage: the head, and so the sampling, is on the last one
-    const OnDevice on_device(device_);
-    if (!bias.empty() && bias.size() != (size_t) n_vocab_) {
-        err = "logit_bias: the vocabulary size does not match";
-        return false;
-    }
-    if (bias != logit_bias_host_ && !bias.empty()) {
-        const size_t bytes = bias.size() * sizeof(float);
-        if ((!logit_bias_device_ && cudaMalloc((void**) &logit_bias_device_, bytes) != cudaSuccess) ||
-            // on cs_, the stream the draws run on: a plain cudaMemcpy does not order against it
-            cudaMemcpyAsync(logit_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-            err = "logit_bias: the upload failed";
-            return false;
-        }
-    }
-    logit_bias_host_ = bias;
-    sampling_.logit_bias = bias.empty() ? nullptr : logit_bias_device_;
-    return true;
-}
-
 int Verifier::head_keep() const {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
     if (sampling_.logit_bias != nullptr) return 0;
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
@@ -58,10 +38,13 @@ int Verifier::head_keep() const {
 }
 
 void Verifier::set_head_keep(int keep) {
+    const bool tp_head = tp_sync_ != nullptr && le_ >= g_->n_layers;
     // the window records the two-stage head only where it ends the model, without the head split
-    const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_);
+    const bool on = head_keep_d_ != nullptr && le_ >= g_->n_layers && (hs_rows_ == 0 || hs_two_ || tp_head);
     head_screened_ = on && keep > 0;
+    if (tp_peer_ != nullptr) tp_peer_->set_head_keep(keep);
     if (!on || keep == head_keep_set_) return;
+    const OnDevice on_device(device_);
     cudaMemsetAsync(head_keep_d_, keep, 1, cs_);   // the low byte: the value is 0..64, the rest of the word is 0
     head_keep_set_ = keep;
 }
@@ -69,19 +52,48 @@ void Verifier::set_head_keep(int keep) {
 // on cs_, behind the window: whatever follows on the stream reads exact logits
 bool Verifier::head_exact_again() const {
     if (!head_screened_) return true;
+    if (tp_peer_ != nullptr) {
+        const bool rescore = last_t_ <= basalt::kernels::i8p_vhead_columns() &&
+                             head_ != nullptr && head_->i8p() != nullptr && tp_peer_->tp_head_w_ != nullptr &&
+                             vhead_scratch_ != nullptr && tp_peer_->vhead_scratch_ != nullptr;
+        {
+            const OnDevice on1(tp_peer_->device_);
+            if (rescore) {
+                basalt::kernels::w8a8_quantize(tp_peer_->head_mixed_, tp_peer_->xq_, (int) g_->n_embd, last_t_,
+                                               tp_peer_->cs_);
+                basalt::kernels::i8p_head_slice(tp_peer_->tp_head_w_, (int) g_->n_embd, tp_r1_, tp_r1_, tp_peer_->xq_,
+                                                last_t_, tp_peer_->tp_head_logits_, tp_r1_, tp_peer_->cs_);
+            }
+            basalt::kernels::tp_push_logits_f32(tp_peer_->tp_head_logits_, tp_peer_->tp_peer_logits_, last_t_, tp_r1_,
+                                                tp_peer_->tp_peer_ld_, *tp_peer_->tp_sync_, tp_peer_->cs_);
+        }
+        const OnDevice on0(device_);
+        if (rescore) {
+            basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
+            basalt::kernels::i8p_head_slice(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, tp_r0_, xq_, last_t_,
+                                            head_logits_, (int) n_vocab_, cs_);
+        }
+        basalt::kernels::tp_wait_logits(*tp_sync_, cs_);
+        if (tp_r1_rows_ != nullptr)
+            cudaMemcpy2DAsync(head_logits_ + tp_r0_, (size_t) n_vocab_ * sizeof(float), tp_r1_rows_,
+                              (size_t) tp_r1_ * sizeof(float), (size_t) tp_r1_ * sizeof(float), (size_t) last_t_,
+                              cudaMemcpyDefault, cs_);
+        head_screened_ = false;
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
     const OnDevice on_device(device_);
     if (head_->i8p() != nullptr) {
         // a replayed window leaves the plane's host record at the last capture's: round it again from the head input
-        aether::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
-        aether::kernels::i8p_head(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);
+        basalt::kernels::w8a8_quantize(head_mixed_, xq_, (int) g_->n_embd, last_t_, cs_);
+        basalt::kernels::i8p_head(head_->i8p(), (int) g_->n_embd, (int) n_vocab_, xq_, last_t_, head_logits_, cs_);
     } else
-        aether::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
+        basalt::kernels::q80p_mmvq(head_->weights(), xq_, head_logits_, (int) g_->n_embd, (int) n_vocab_, last_t_, cs_);
     head_screened_ = false;
     return cudaPeekAtLastError() == cudaSuccess;
 }
 
 bool Verifier::exact_head_rows(int T, std::string& err) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     if (head_screened_) {
         if (head_exact_again()) return true;
         err = "verify head: the exact pass failed";
@@ -107,7 +119,7 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
 bool Verifier::reserve_wide_sampler(std::string& err) {
     if (next_ != nullptr) return next_->reserve_wide_sampler(err);   // a layer split: the head is on the last stage
     const OnDevice on_device(device_);
-    if (aether::kernels::sampler_wide_reserve((int) n_vocab_, cs_)) return true;
+    if (basalt::kernels::sampler_wide_reserve((int) n_vocab_, cs_)) return true;
     err = "the sampler has no VRAM for a list longer than 64 entries (top_k 0 or above 64): about " +
           std::to_string((16 * (int64_t) n_vocab_ >> 20) + 1) + " MiB plus the sort's own";
     return false;
@@ -141,7 +153,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         }
     }
     // a batch window's row draws with its own slot's sampling and position, as the window drew it
-    aether::kernels::SamplerParams sp;
+    basalt::kernels::SamplerParams sp;
     const int32_t* hist = nullptr;
     int hist_n = 0;
     if (last_batch_ && t < last_t_) {
@@ -158,7 +170,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
     sp.n_drawn = 0;
     sp.drafts = nullptr;
     if (bias != nullptr) sp.logit_bias = row_bias_device_;
-    aether::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
+    basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_, hist, hist_n, sp,
                   m_out_, cs_);
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "resample_row: the sampling failed"; return false; }
     token = ((volatile int32_t*) h_out_)[0];
@@ -166,23 +178,23 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
 }
 
 bool Verifier::row_logprobs(int t0, int n, const int32_t* picks, int top, float* host, bool bounded) {
-    using aether::kernels::kLogprobStride;
+    using basalt::kernels::kLogprobStride;
     if (next_ != nullptr) return next_->row_logprobs(t0, n, picks, top, host, bounded);   // a layer split: the head is on the last stage
     if (head_logits_ == nullptr || host == nullptr || picks == nullptr || t0 < 0 || n <= 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
-    if (head_screened_ && !bounded && !head_exact_again()) return false;
+    if (head_screened_ && (!bounded || tp_peer_ != nullptr) && !head_exact_again()) return false;
     if (lp_cap_ < (size_t) n) {
         if (lp_buf_ != nullptr) cudaFree(lp_buf_);
         lp_buf_ = nullptr;
         lp_cap_ = 0;
-        const size_t floats = aether::kernels::row_logprobs_scratch_floats(n, (int) n_vocab_) + (size_t) n * (kLogprobStride + 1);
+        const size_t floats = basalt::kernels::row_logprobs_scratch_floats(n, (int) n_vocab_) + (size_t) n * (kLogprobStride + 1);
         if (cudaMalloc((void**) &lp_buf_, floats * sizeof(float)) != cudaSuccess) return false;
         lp_cap_ = (size_t) n;
     }
-    float* d_out = lp_buf_ + aether::kernels::row_logprobs_scratch_floats((int) lp_cap_, (int) n_vocab_);
+    float* d_out = lp_buf_ + basalt::kernels::row_logprobs_scratch_floats((int) lp_cap_, (int) n_vocab_);
     int32_t* d_picks = reinterpret_cast<int32_t*>(d_out + lp_cap_ * kLogprobStride);
     if (cudaMemcpyAsync(d_picks, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) return false;
-    aether::kernels::row_logprobs(head_logits_ + (size_t) t0 * (size_t) n_vocab_, n, (int) n_vocab_, d_picks, top, d_out,
+    basalt::kernels::row_logprobs(head_logits_ + (size_t) t0 * (size_t) n_vocab_, n, (int) n_vocab_, d_picks, top, d_out,
                                   lp_buf_, cs_);
     return cudaMemcpyAsync(host, d_out, (size_t) n * kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost, cs_) ==
                cudaSuccess && cudaStreamSynchronize(cs_) == cudaSuccess;
@@ -193,8 +205,8 @@ bool Verifier::copy_logits(int t, float* host) const {
     if (head_logits_ == nullptr || host == nullptr || t < 0 || n_vocab_ <= 0) return false;
     const OnDevice on_device(device_);
     if (head_screened_ && (!head_exact_again() || cudaStreamSynchronize(cs_) != cudaSuccess)) return false;
-    return aether::core::device_copy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
+    return basalt::core::device_copy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

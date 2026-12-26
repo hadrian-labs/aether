@@ -1,7 +1,7 @@
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
 int sources(Context& context) {
     auto& o = *context.o;
@@ -22,7 +22,7 @@ int sources(Context& context) {
     // fills and the PCIe share of the misses.  When `cudaHostRegister` fails the arena falls back to 4 KB anonymous
     // pages, reported by `note()`.  A stale CUDA error left set by a failed `cudaHostRegister` would be read later by
     // `gr_read`'s launch check: see the note in `pinned.cu`.
-    aether::core::FileExpertSource src;
+    basalt::core::FileExpertSource src;
     {   // the card, and whether this build has code for it (a binary built for other GPUs fails at its first kernel
         // otherwise, after the whole expert arena has loaded) - before the arena starts loading
         int dev = 0;
@@ -30,27 +30,27 @@ int sources(Context& context) {
         const bool named = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess;
         if (!named) cudaGetLastError();
         const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
-        aether::log::info("aether generate", "GPU %d: %s, compute capability %d.%d", dev, name,
+        basalt::log::info("basalt generate", "GPU %d: %s, compute capability %d.%d", dev, name,
                      p.major, p.minor);
         {   // a build whose libcudart is older than its headers (a CUDA 13 kit with a dangling libcudart.so that
             // CMake resolved to the system's CUDA 12 one) reads cudaDeviceProp shifted - silently, and slowly
             int rt = 0;
             if (cudaRuntimeGetVersion(&rt) == cudaSuccess && rt / 1000 != CUDART_VERSION / 1000)
-                aether::log::warn("aether generate", "this engine was compiled with CUDA %d.%d headers but "
+                basalt::log::warn("basalt generate", "this engine was compiled with CUDA %d.%d headers but "
                                      "loaded a CUDA %d.%d runtime (libcudart): GPU properties can read wrong and some "
                                      "kernels go unused. Rebuild it against one toolkit (cmake -DCUDAToolkit_ROOT=<the "
                                      "toolkit>, with its libcudart.so present)",
                              CUDART_VERSION / 1000, CUDART_VERSION % 1000 / 10, rt / 1000, rt % 1000 / 10);
         }
-        const std::string e = aether::core::device_code_error();
+        const std::string e = basalt::core::device_code_error();
         if (!e.empty()) {
-            aether::log::error("aether generate", "this engine has no code for %s (sm_%d%d): %s - rebuild it for this "
+            basalt::log::error("basalt generate", "this engine has no code for %s (sm_%d%d): %s - rebuild it for this "
                                  "card (build it for this GPU's architecture)", name, p.major, p.minor, e.c_str());
             return 1;
         }
     }
-    aether::core::ArenaExpertSource arena_src;
-    aether::core::ExpertSource* srcp = nullptr;
+    basalt::core::ArenaExpertSource arena_src;
+    basalt::core::ExpertSource* srcp = nullptr;
     if (g.dense()) {
         // a dense model has no experts: no source, arena or pool (the stages that read them skip themselves)
     } else if (o.mmap_experts) {
@@ -59,22 +59,24 @@ int sources(Context& context) {
         if (!src.open(expert_files.experts, g.n_layers, g.n_expert, err)) {
             return fatal_start_error(err);
         }
-        aether::log::info("aether generate", "experts via mmap (--mmap-experts)");
+        basalt::log::info("basalt generate", "experts via mmap%s",
+                          o.resident_cpu_experts ? " (resident mode)" : " (--mmap-experts)");
         srcp = &src;
     } else {
         if (!arena_src.open(expert_files, g.n_layers, g.n_expert, /*threads=*/6, err, o.shared_expert_arena)) {
             return fatal_start_error(err);
         }
         if (!arena_src.ram_warning().empty())   // said before the load's numbers, which it explains
-            aether::log::warn("aether generate", "%s", arena_src.ram_warning().c_str());
-        aether::log::info("aether generate", "expert arena: %s", arena_src.note().c_str());
-        aether::log::info("aether generate", "loaded %.2f GiB at %.2f GiB/s",
-                     (double) aether::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
-                     arena_src.load_gib_per_second());
+            basalt::log::warn("basalt generate", "%s", arena_src.ram_warning().c_str());
+        basalt::log::info("basalt generate", "expert arena: %s", arena_src.note().c_str());
+        if (arena_src.load_gib_per_second() > 0)   // 0: another engine had filled the shared arena
+            basalt::log::info("basalt generate", "loaded %.2f GiB at %.2f GiB/s",
+                         (double) basalt::kernels::cpu::expert_layout().total / (1024.0 * 1024 * 1024),
+                         arena_src.load_gib_per_second());
         srcp = &arena_src;
     }
     // the pool is built once the start-up picks are known (below, with the resident RAM plan)
-    std::optional<aether::kernels::cpu::ExpertPool> pool_store;
+    std::optional<basalt::kernels::cpu::ExpertPool> pool_store;
     uint64_t auto_resident_bytes = 0;   // the start-up pick for the RAM copy (used when no budget is given)
 
     context.src = &src;

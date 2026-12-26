@@ -1,10 +1,10 @@
-// aether/program/serve/loan_moves.cpp - see loan_moves.hpp.
-#include "aether/models/qwen4exp/shared_names.hpp"
+// basalt/program/serve/loan_moves.cpp - see loan_moves.hpp.
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "loan_moves.hpp"
 
 #include <algorithm>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 LoanSplit split_loan(const std::vector<LentEntry>& lent, int64_t first) {
     LoanSplit s;
@@ -76,4 +76,4 @@ bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_
     return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

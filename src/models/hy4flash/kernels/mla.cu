@@ -1,9 +1,9 @@
 // src/models/hy4flash/kernels/mla.cu - the absorbed MLA of Hy4-flash over a window or chunk of rows: the per-head Q8_0
 // products, the query and cache-row preparation, and the attention over the shared latent with a per-head sink. A row's
 // result does not depend on the other rows or on how many there are.
-#include "aether/kernels/mma_f16.cuh"
-#include "aether/kernels/mqa_chunk.cuh"
-#include "aether/models/hy4flash/kernels.hpp"
+#include "basalt/kernels/mma_f16.cuh"
+#include "basalt/kernels/mqa_chunk.cuh"
+#include "basalt/models/hy4flash/kernels.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -14,13 +14,13 @@
 #include <atomic>
 #include <stdexcept>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 namespace {
 
 constexpr int kThreads = 512;
 constexpr int kAttTok = 8;   // rows of one chunked-attention launch
 constexpr int kMaxChunks = 128;   // chunks of a row (8,192 cells)
-namespace mqa = aether::kernels::mqa;
+namespace mqa = basalt::kernels::mqa;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -444,13 +444,13 @@ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __re
 // fp16, accumulated in fp32, as llama.cpp's flash attention does. The softmax is a running one, the sink its first element.
 constexpr int kMmaCells = 32, kLd = 584, kPLd = 40;   // smem row strides in fp16 elements (avoid bank conflicts)
 
-// the FP16 MMA inlines and the BF16 / FP8 -> fp16 conversions Aether's attention kernels share (the wider inputs
+// the FP16 MMA inlines and the BF16 / FP8 -> fp16 conversions Basalt's attention kernels share (the wider inputs
 // saturate to fp16's finite range, which for these cache rows is all they can hold anyway)
-using aether::kernels::mma_f16::bf2_to_h2;
-using aether::kernels::mma_f16::e4m3x2_to_h2;
-using aether::kernels::mma_f16::ldsm4;
-using aether::kernels::mma_f16::ldsm4t;
-using aether::kernels::mma_f16::mma16816h;
+using basalt::kernels::mma_f16::bf2_to_h2;
+using basalt::kernels::mma_f16::e4m3x2_to_h2;
+using basalt::kernels::mma_f16::ldsm4;
+using basalt::kernels::mma_f16::ldsm4t;
+using basalt::kernels::mma_f16::mma16816h;
 
 // Eight values of a cell's row (chunk ch of 72) as raw words, and the same as eight fp16 values. fp16 rows: the eight values. FP8
 // rows: chunks below 64 are eight E4M3 codes then their group's scale, the rest eight BF16 rope values; a code times its
@@ -991,4 +991,4 @@ void mla_query(const void* w_kb, const float* q, const float* kv_raw, const floa
     query_impl(w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, qcur, cache, stream);
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

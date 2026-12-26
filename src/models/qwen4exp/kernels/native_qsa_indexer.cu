@@ -18,9 +18,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-#include "aether/models/qwen4exp/kernels/native_qsa_indexer.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_seg.hpp"
-#include "aether/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cmath>
@@ -30,9 +30,9 @@
 #include <stdexcept>
 #include <string>
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -87,4 +87,4 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

@@ -1,45 +1,46 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
-#include "aether/core/load_progress.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/kernels/iq_kernels.hpp"
-#include "aether/kernels/cpu/expert_layout.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/kernels/bf16_gemv.hpp"
-#include "aether/models/qwen4exp/kernels/native_router.hpp"
-#include "aether/kernels/elementwise.hpp"
-#include "aether/models/qwen4exp/kernels/ple_dev.hpp"
-#include "aether/models/qwen4exp/kernels/fused_gr.hpp"
-#include "aether/models/qwen4exp/kernels/mid_chain.hpp"
-#include "aether/models/qwen4exp/kernels/hc_fused.hpp"
-#include "aether/core/diag.hpp"
-#include "aether/models/qwen4exp/kernels/cvec.hpp"
-#include "aether/kernels/gdn_window.hpp"
-#include "aether/models/qwen4exp/kernels/dense_tc.hpp"
-#include "aether/models/qwen4exp/kernels/gr.hpp"
-#include "aether/models/qwen4exp/kernels/native_ple_postops.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/moe_ffn.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/ple.hpp"
-#include "aether/models/qwen4exp/kernels/qsa_dec_fused.hpp"
-#include "aether/kernels/quantize_act.hpp"
-#include "aether/models/qwen4exp/kernels/shared_expert.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/gdn_window.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/kernels/quantize_act.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 // --exp hc_pf_next: a read ends by pulling the next read's int8-row w_down and w_up into L2 (the weights are constant data), so
 // the next read's dependent hops run against L2 rather than DRAM
-static void hc_pf_next(aether::kernels::HcFusedArgs& h, const WeightRef* wd, const WeightRef* wu) {
-    static const bool on = aether::core::exp_flag("hc_pf_next", 0) != 0;
+static void hc_pf_next(basalt::kernels::HcFusedArgs& h, const WeightRef* wd, const WeightRef* wu) {
+    static const bool on = basalt::core::exp_flag("hc_pf_next", 0) != 0;
     if (!on || wd == nullptr || wu == nullptr || wd->i8 == nullptr || wu->i8 == nullptr) return;
     const size_t db = (size_t) wd->ne0 * (size_t) wd->ne1, ub = (size_t) wu->ne0 * (size_t) wu->ne1;
     if ((const char*) wd->i8_scales != (const char*) wd->i8 + db || (const char*) wu->i8_scales != (const char*) wu->i8 + ub) return;
@@ -49,7 +50,7 @@ static void hc_pf_next(aether::kernels::HcFusedArgs& h, const WeightRef* wd, con
 
 // pre(l, group): up to the ring
 bool Verifier::WindowRecorder::pre(int64_t l) {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     const int n = T;
     stamp(l, 0);
     const LayerView v(wt, l);
@@ -156,7 +157,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
-    const bool gs_split = gs_ring && !v_.batch_rec_ && n <= kDmMixMaxT;
+    const bool gs_split = gs_ring && !v_.batch_rec_;
     // a GDN layer's middle as one persistent kernel (mid_chain.hpp) between the layer's two hc reads: the qkv + z pair,
     // the recurrence and the output projection, bitwise the kernels it replaces
     bool mid_ok = false;
@@ -213,10 +214,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kVerifySegMaxT &&
+                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) && n <= kGlueMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
-            if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= 8) {
+            if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kGlueMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
                 h.next_early = ((st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4) ||
                                 (st0.kv_q4 && st0.kv_rot)) &&
@@ -226,13 +227,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             h.pf[0] = wn[1]->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float);
             hc_pf_next(h, wd[1], wu[1]);
             {   // --exp head_pf=MB: the last layer's first read pulls the head's first rows into L2, which the screen reads first
-                static const int64_t head_pf_mb = aether::core::exp_flag("head_pf", 0);
-                if (head_pf_mb > 0 && l == g.n_layers - 1 && v_.head_ != nullptr) {
-                    const void* hw = v_.head_->weights() != nullptr ? v_.head_->weights() : v_.head_->i8p();
-                    if (hw != nullptr) {
-                        h.pf[3] = hw;
-                        h.pf_bytes[3] = (size_t) head_pf_mb << 20;
-                    }
+                static const int64_t head_pf_mb = basalt::core::exp_flag("head_pf", 0);
+                if (head_pf_mb > 0 && l == g.n_layers - 1 && v_.head_ != nullptr && v_.head_->weights() != nullptr) {
+                    h.pf[3] = v_.head_->weights();
+                    h.pf_bytes[3] = (size_t) head_pf_mb << 20;
                 }
             }
             hc_fused_read(h, cs);
@@ -245,8 +243,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // trained on
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
         if (v_.df_layers_[k] + 1 == l)
-            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+            copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;
@@ -292,6 +289,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         dec_moe_mix_combine(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), v_.gs_m_part_, v_.bo_, n * (int) N, cs);
     else if (gs_ring)
         dec_moe_mix_wait(v_.dm_->m_w + 52, (uint32_t) (l - v_.lb_ + 1), cs);
+    if (v_.tp_sync_ != nullptr) {
+        PdlScope ptp(pdl);
+        tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
+    }
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
@@ -303,10 +304,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     ring_fork = pk_ring;
     // the read writes the q8_1 rows, post's gate/up launch plans CUDA0's share
     glue_on = false;
-    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= 8) {   // (the read's published counts are one tile's)
-        const auto& f = aether::kernels::cpu::expert_layout().fmt[(size_t) l];
+    if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kGlueMaxT) {   // (the read's published counts are one tile's)
+        const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
         glue_on = v_.dm_->vram < 0 && v_.tile_type(l) == 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
-        if (!glue_on && f.gu_act != aether::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
+        if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
             note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
@@ -365,7 +366,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const bool sh_pair = !routed && router_multi && !sh_read && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
-                                                         (int) N, (int) g.n_ff));
+                                                         (int) N, (int) g.ffn_width()));
     if (routed) {
     } else if (router_multi) {
         try {
@@ -416,16 +417,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.res0 = v_.dm_->res0 + l * g.n_expert;
         ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
         ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
-        ra.plan = v_.dm_->plan;
+        ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
         const int64_t r = l - v_.lb_;
         ra.ring_m = v_.dm_->m_ring + r; ra.x_m = v_.dm_->m_x + (size_t) r * v_.dm_->x_stride;
         ra.xq_m = v_.dm_->m_xq + (size_t) r * v_.dm_->xq_stride;
         ra.xh = v_.dm_->ptile;
-        if (ra.xh) {
-            ra.xh_m = v_.dm_->m_xh + (size_t) r * v_.dm_->xh_stride;
-            ra.xh_hadamard = aether::kernels::cpu::expert_layout().nvfp4_hadamard;
-        }
-        ra.xq = (v_.tile_type(l) != 0 && (pk_ring || ra.xh)) ? nullptr : v_.nat_xq_;
+        if (ra.xh) ra.xh_m = v_.dm_->m_xh + (size_t) r * v_.dm_->xh_stride;
         ra.host_seq_m = v_.m_seq_; ra.peer_seq_m = v_.dm_->m_w;
         ra.n_x = (int) v_.dm_->xp.size();
         for (int q = 0; q < ra.n_x; ++q) {
@@ -437,12 +434,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
-        ra.rows = v_.dm_->rq != nullptr;
-        ra.warm_rows = v_.dm_->warm != nullptr;
-        ra.peer_idle_gate = aether::core::exp_flag("aether_peer_idle_gate", 0) != 0;
-        ra.peer_min_ent = (v_.dm_->pdev >= 0 && v_.dm_->xp.empty() && v_.warm_src_ != nullptr)
-                              ? (int) aether::core::exp_flag("aether_peer_min_ent", 0)
-                              : 0;
+        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
@@ -496,11 +488,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)
-                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
+                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.ffn_width(), sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
-                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
+                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.ffn_width(), sh_stream,
                                     sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
@@ -512,12 +504,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
     if (dm || v_.tile_type(l) != 0) {}
-    else if (aether::kernels::cpu::expert_layout().native)
-        native_expert_act_rows(aether::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
+    else if (basalt::kernels::cpu::expert_layout().native)
+        native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else
         quantize_q8_0_scaled(xm, v_.hit_xq_, v_.hit_xs_, (int64_t) n * N, cs);
     stamp(l, 18);
     return true;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

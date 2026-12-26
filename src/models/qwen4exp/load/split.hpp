@@ -4,9 +4,9 @@
 // part of the start line; this states the bytes and takes the cut and the stages' devices.
 #pragma once
 
-#include "aether/core/weights.hpp"
-#include "aether/model/split_hooks.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
+#include "basalt/core/weights.hpp"
+#include "basalt/model/split_hooks.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "dense_i8.hpp"
 
 #include <cstdint>
@@ -15,16 +15,21 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::qwen4exp::engine_local {
+namespace basalt::models::qwen4exp::engine_local {
 
-class LayerSplit final : public aether::model::SplitHooks {
+/// What the cut counts a stage holding past its layers before the sessions exist (layer_plan, and the dry run): verify
+/// windows on a later card, the drafter (MTP or DFlash 2) and its copy of the head on the first, the head on the last,
+/// and a later card's share of chain B's pair.
+inline constexpr int64_t kSplitWindowMib = 96, kSplitDrafterMib = 1000, kSplitHeadMib = 600, kSplitPairLaterMib = 160;
+
+class LayerSplit final : public basalt::model::SplitHooks {
 public:
     /// What the bytes are counted over, once the geometry is known.
     struct Open {
-        const aether::core::PackFiles* pack = nullptr;
+        const basalt::core::PackFiles* pack = nullptr;
         const std::vector<std::string>* native_shards = nullptr;
         const std::set<std::string>* skip = nullptr;    ///< tensors no card loads
-        const aether::core::ModelGeometry* g = nullptr;
+        const basalt::core::ModelGeometry* g = nullptr;
         const DenseI8* dense_i8 = nullptr;              ///< the int8 projections by layer
         int64_t k = 0, max_context = 0;
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
@@ -35,14 +40,16 @@ public:
     void set_open(const Open& in) { in_ = in; }
     /// Each card's part beside its layers, once its expert cache is filled.
     std::function<std::string(size_t card)> part;
+    /// The bytes the cut divides (split_spec), for the dry run.
+    basalt::model::SplitSpec bytes(const basalt::model::GpuCards& c) const { return split_spec(c); }
 
 protected:
-    aether::model::SplitSpec split_spec(const aether::model::GpuCards& c) const override;
-    bool split_place(const aether::model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
+    basalt::model::SplitSpec split_spec(const basalt::model::GpuCards& c) const override;
+    bool split_place(const basalt::model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override { return part ? part(card) : std::string(); }
 
 private:
     Open in_;
 };
 
-}  // namespace aether::models::qwen4exp::engine_local
+}  // namespace basalt::models::qwen4exp::engine_local

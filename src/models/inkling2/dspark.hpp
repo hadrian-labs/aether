@@ -31,16 +31,16 @@
 // reference rounds to bf16 at every step; a draft only changes the speed (the target verifies every row).
 #pragma once
 
-#include "aether/core/checkpoint_regions.hpp"
-#include "aether/core/conversation_cache.hpp"
-#include "aether/core/elastic_array.hpp"
-#include "aether/core/loader.hpp"
-#include "aether/model/adapter.hpp"
-#include "aether/models/inkling2/dspark_kernels.hpp"
-#include "aether/models/inkling2/kernels.hpp"
-#include "aether/kernels/gqa_attn.hpp"
-#include "aether/kernels/window_gemm.hpp"
-#include "aether/program/options.hpp"
+#include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/elastic_array.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/models/inkling2/dspark_kernels.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/program/options.hpp"
 #include "models/inkling2/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -52,11 +52,11 @@
 #include <string>
 #include <vector>
 
-namespace aether::prefill::mmq {
+namespace basalt::prefill::mmq {
 class Context;
 }
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 class Dflash2Weights;
 class Dflash2Hook;
@@ -113,7 +113,7 @@ public:
         int32_t *pos3 = nullptr, *ring_bounds = nullptr, *pos3b = nullptr;
         void *act = nullptr, *act_a = nullptr, *act_h = nullptr;
         float *x = nullptr, *q = nullptr, *qr = nullptr, *attn = nullptr, *h = nullptr, *att_scr = nullptr;
-        aether::kernels::wgemm::Workspace ws;
+        basalt::kernels::wgemm::Workspace ws;
         float *approx = nullptr, *ctx_h = nullptr, *ctx_f = nullptr;
         void *hq = nullptr, *lat_q = nullptr, *h_eff_q = nullptr, *head_scr = nullptr;
     };
@@ -184,7 +184,7 @@ public:
     /// The context of `rows` rows from the tap's rows row0.. (a batch window's segment starts past row 0).
     void commit(const int32_t* pos_d, int rows, void* stream, int row0 = 0);
     /// Batched commit for prompt chunks: runs dspark_mix once and projects k_ctx / v_ctx through MMQ.
-    void commit_prompt(const int32_t* pos_d, int rows, aether::prefill::mmq::Context& mmq, const PromptScratch& s, void* stream);
+    void commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::mmq::Context& mmq, const PromptScratch& s, void* stream);
     /// The host's record of the same rows (outside a captured forward).
     void note(int64_t pos0, int rows);
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream, const DsDrawMeta* draw = nullptr);
@@ -218,6 +218,7 @@ public:
     /// The last ensure failed only because the device lacked the memory.
     bool out_of_memory() const;
     uint64_t backing_bytes() const;
+    uint64_t pool_held_bytes() const;
     bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const;
     /// Restores from kv[at..]; `at` moves past what it read. False when kv holds no drafter cells of that shape.
     bool restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream);
@@ -226,7 +227,7 @@ private:
     friend class DsparkBatch;
     struct Cache {
         uint16_t *k = nullptr, *v = nullptr;   ///< fp16 [cap][kv heads][head width], position p at cell p % cap
-        aether::kernels::KvInt8 q8;            ///< or the int8 cache (`q8.k` set; `k`, `v` null)
+        basalt::kernels::KvInt8 q8;            ///< or the int8 cache (`q8.k` set; `k`, `v` null)
         int64_t cap = 0;
         bool ring = false;
     };
@@ -262,7 +263,7 @@ private:
     // block
     float *x_ = nullptr, *q_ = nullptr, *qr_ = nullptr, *attn_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr;
     void *act_a_ = nullptr, *act_h_ = nullptr;   ///< the window gemm's bf16 rows: a product's input, SwiGLU's output
-    aether::kernels::wgemm::Workspace ws_;
+    basalt::kernels::wgemm::Workspace ws_;
     int32_t* pos3b_ = nullptr;
     int64_t att_cells_ = 0;
     // head
@@ -307,7 +308,7 @@ public:
     ~DsparkBatch();
     bool init(const DsparkWeights* w, int max_sessions, int max_rows, int tap_rows, float* tap, int64_t context, std::string& err);
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
-    void commit(DsparkHook* const* hooks, int n_seg, const aether::kernels::WindowSegs* at_d, const int32_t* pos_d, int rows,
+    void commit(DsparkHook* const* hooks, int n_seg, const basalt::kernels::WindowSegs* at_d, const int32_t* pos_d, int rows,
                 void* stream);
     model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
@@ -332,7 +333,7 @@ private:
     float *x_ = nullptr, *h_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *qr_ = nullptr, *attn_ = nullptr;
     float* att_scr_ = nullptr;
     void *act_a_ = nullptr, *act_h_ = nullptr;
-    aether::kernels::wgemm::Workspace ws_;
+    basalt::kernels::wgemm::Workspace ws_;
     // head batch scratch [max_sessions]
     float *hd_ = nullptr, *approx_ = nullptr, *ctx_h_ = nullptr, *ctx_f_ = nullptr, *state_ = nullptr, *latent_ = nullptr;
     float *frc_ = nullptr, *conf_d_ = nullptr, *conf_h_ = nullptr;
@@ -344,10 +345,8 @@ private:
     bool synced_ = true;
 };
 
-/// The flags an Inkling 2 start takes for speculative decoding: --spec N, --draft-log FILE. False when `a` is neither.
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With a drafter in the pack (o.model's) --spec defaults to the whole block (8), else 0; a --spec of 2 or more without one
 /// is dropped with a warning.
 void dspark_finish_flags(program::CommonOptions& o);
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

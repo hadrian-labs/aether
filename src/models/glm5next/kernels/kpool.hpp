@@ -13,7 +13,7 @@
 
 #include <cuda_runtime.h>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 /// The model's pool: kpool = 4 slots of head_dim = 128.
 ///   key  [n_pools][kpool][head_dim] the pool's per-token indexer keys (LayerNormed indexer.attn_k outputs), oldest first
@@ -34,4 +34,4 @@ void kpool_compress(const float* key, const float* gate, const float* ape, float
 void kpool_stage(const float* key, const float* gate, float* pend, size_t pend_rows, float* stage_k, float* stage_g,
                  long long pos, int T, int kpool, int head_dim, cudaStream_t stream);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

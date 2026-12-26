@@ -1,6 +1,6 @@
-// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + BW + VL + VNNI + VBMI).
-// See include/aether/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_avx2.cpp for the pure-integer arithmetic.
-// Compiled for AVX-512 only and reached behind cpu_avx512_ok(), so nothing here can fault on an older CPU.
+// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + DQ + BW + VL + VNNI; no VBMI).
+// See include/basalt/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_avx2.cpp for the pure-integer arithmetic.
+// Compiled for AVX-512 VNNI without VBMI and reached behind cpu_avx512_novbmi_ok(), so nothing here can fault on an older CPU.
 //
 // 512-bit ZMM pure-integer + AVX-512 VNNI path (bit-exact with stq_pair_avx2.cpp and stq_pair_avx2_vnni.cpp):
 // 1. Both chunks (ch0 in low 256-bit lane, ch1 in high 256-bit lane) of output group g / g + 8 are extracted
@@ -14,18 +14,18 @@
 //    equivalence with AVX2 / AVX-VNNI.
 // 4. Pair-major band-group hoisting (up to 4 band-pairs = 128 output rows per `prep_block_q512`) amortizes
 //    activation packing across 128 rows and keeps the inner decode loop compact in L1i / uop-cache.
-#include "aether/kernels/cpu/exl3_cpu.hpp"
-#include "aether/log.hpp"
-#include "aether/platform/compiler.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/compiler.hpp"
 
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 
-namespace aether::kernels::cpu::exl3_detail {
+namespace basalt::kernels::cpu::exl3_detail {
 namespace {
 
-#define STQ512_FORCEINLINE AETHER_FORCEINLINE
+#define STQ512_FORCEINLINE BASALT_FORCEINLINE
 
 struct OddGroup512 {
     alignas(64) uint8_t bctl[64];
@@ -93,7 +93,7 @@ inline OddTables512 make_odd_tables512(int n) {
         for (int u = 0; u < 16; u += t.share) ok = ok && place(u, t.share, false);
         if (ok) break;
         if (t.share == 1) {
-            aether::log::error("aether", "stq pair avx512 tables: no window fits rate n=%d", n);
+            basalt::log::error("basalt", "stq pair avx512 tables: no window fits rate n=%d", n);
             std::abort();
         }
     }
@@ -494,4 +494,4 @@ void stq_rows_avx512(int n, const uint8_t* w, int n_in, const Exl3Act* const* a,
     else stq_rows_sh512<1>(n, w, n_in, a, nt, out, r0, r1);
 }
 
-}  // namespace aether::kernels::cpu::exl3_detail
+}  // namespace basalt::kernels::cpu::exl3_detail

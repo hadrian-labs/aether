@@ -24,51 +24,6 @@ def _truncate(value: str) -> tuple[str, bool]:
     return value[:CHARS], len(value) > CHARS
 
 
-def _trim_for_json(obj, rem: list[int]):
-    """Shallow-trim strings, lists, and dicts once `rem[0]` characters of content have been collected so
-    multi-megabyte 1M-context / base64-image requests never serialize megabytes only to slice to CHARS."""
-    if rem[0] <= 0:
-        return None
-    if isinstance(obj, str):
-        n = len(obj)
-        if n > rem[0]:
-            out = obj[:rem[0]]
-            rem[0] = 0
-            return out
-        rem[0] -= n
-        return obj
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if rem[0] <= 0:
-                break
-            rem[0] -= len(str(k)) + 6
-            out[k] = _trim_for_json(v, rem)
-        return out
-    if isinstance(obj, list):
-        out = []
-        for x in obj:
-            if rem[0] <= 0:
-                break
-            rem[0] -= 4
-            out.append(_trim_for_json(x, rem))
-        return out
-    rem[0] -= 8
-    return obj
-
-
-def _bounded_json(obj, limit: int = CHARS) -> tuple[str, bool]:
-    """Serialize `obj` to indented JSON bounded by `limit` characters in O(limit) time."""
-    budget = [limit + 256]
-    trimmed = _trim_for_json(obj, budget)
-    was_trimmed = budget[0] <= 0
-    try:
-        raw = json.dumps(trimmed, ensure_ascii=False, indent=2)
-    except (TypeError, ValueError):
-        raw = repr(trimmed)
-    return raw[:limit], was_trimmed or len(raw) > limit
-
-
 _SUMMARY_SKIP = frozenset(("input", "output", "reasoning", "response", "tools", "tool_calls"))
 
 
@@ -176,7 +131,11 @@ class Monitor:
 
     # ------------------------------------------------------------------ lifecycle
     def begin(self, path: str, req: dict):
-        text, cut = _bounded_json(req, CHARS)
+        try:
+            raw = json.dumps(req, ensure_ascii=False, indent=2)
+        except (TypeError, ValueError):
+            raw = repr(req)
+        text, cut = _truncate(raw)
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
                   "started_at": time.time(), "finished_at": None, "state": "queued",
@@ -335,7 +294,7 @@ class Monitor:
                 kind = item.get("type")
                 if kind == "response.output_text.delta":
                     content = item.get("delta") or ""
-                elif kind == "response.reasoning_text.delta":
+                elif kind in ("response.reasoning_text.delta", "response.reasoning_summary_text.delta"):
                     reasoning = item.get("delta") or ""
                 elif kind == "response.output_item.added" and (item.get("item") or {}).get("type") == "function_call":
                     it = item["item"]

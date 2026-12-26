@@ -1,4 +1,4 @@
-// aether/program/serve/loan_moves.hpp - the residency-table side of a prompt loan beside decoding slots.
+// basalt/program/serve/loan_moves.hpp - the residency-table side of a prompt loan beside decoding slots.
 //
 // A loan that does not cover the next one gives back the entries the next loan leaves alone and keeps the rest; before
 // a loan (or the KV) takes the expert cache's last slots, the experts there the decoding slots routed lately trade
@@ -6,14 +6,14 @@
 // so a trade never reads it: that expert comes from its RAM copy.  Plain tables in, decisions out; no engine state.
 #pragma once
 
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 /// A residency-table entry the prompt path borrowed: (layer * n_expert + expert, cache slot).
 using LentEntry = std::pair<int32_t, int32_t>;
@@ -100,4 +100,4 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
 /// leaves the cache for the read, and the decoding slots compute every expert where they did before it.
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

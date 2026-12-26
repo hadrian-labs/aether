@@ -1,14 +1,14 @@
-// src/core/host_plan.cpp - see include/aether/core/host_plan.hpp.
-#include "aether/core/host_plan.hpp"
+// src/core/host_plan.cpp - see include/basalt/core/host_plan.hpp.
+#include "basalt/core/host_plan.hpp"
 
-#include "aether/platform/memory.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstring>
 #include <mutex>
 #include <utility>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 
 namespace {
 std::mutex g_mu;
@@ -61,4 +61,4 @@ uint64_t host_plan_release() {
     return n;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

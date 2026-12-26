@@ -10,13 +10,13 @@
 //   - --bench: time a call (gate/up + down) and bandwidth over the experts' weights the call reads, at 1, 4, 8, 64, 256 and 320 rows;
 //   - --bench-small: a single conversation's window of 1..8 rows over 128 distinct experts, L2 cleared: gate/up, down and
 //     finish alone and chained.
-#include "aether/core/device_copy.hpp"
-#include "aether/ggml/ggml.h"
-#include "aether/kernels/expert_rows.hpp"
-#include "aether/kernels/iq_kernels.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/inkling2/kernels.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/expert_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -34,8 +34,8 @@
 #include <tuple>
 #include <vector>
 
-using namespace aether::models::inkling2;
-namespace bk = aether::kernels;
+using namespace basalt::models::inkling2;
+namespace bk = basalt::kernels;
 
 namespace {
 
@@ -47,12 +47,12 @@ int failures = 0;
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
     cudaMalloc(&p, h.size() * sizeof(T) + 64);
-    aether::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    basalt::core::device_copy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    aether::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
+    basalt::core::device_copy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
     return h;
 }
 template <class T> T* zeros(size_t n) {
@@ -350,7 +350,7 @@ void test_format(int type) {
         Call c = make_call(R, bf, 0);
         for (int sg = 0; sg < S; ++sg)
             for (int t = 0; t < T; ++t) c.pos[(size_t) (sg * T + t)] = 40 + 13 * sg + t;
-        aether::core::device_copy(c.d_pos, c.pos.data(), c.pos.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(c.d_pos, c.pos.data(), c.pos.size() * 4, cudaMemcpyHostToDevice);
         std::vector<std::vector<float>> rings(S);
         Segments segs;
         segs.at.n = S;
@@ -371,12 +371,12 @@ void test_format(int type) {
             Call one = make_call(T, bf, 0);
             std::copy(c.ids.begin() + (size_t) sg * T * K, c.ids.begin() + (size_t) (sg + 1) * T * K, one.ids.begin());
             std::copy(c.w.begin() + (size_t) sg * T * K, c.w.begin() + (size_t) (sg + 1) * T * K, one.w.begin());
-            aether::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, cudaMemcpyHostToDevice);
-            aether::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, cudaMemcpyHostToDevice);
-            aether::core::device_copy(one.xh, c.xh + (size_t) sg * T * E, (size_t) T * E * 2, cudaMemcpyDeviceToDevice);
-            aether::core::device_copy(one.d_resid, c.d_resid + (size_t) sg * T * E, (size_t) T * E * 4, cudaMemcpyDeviceToDevice);
-            aether::core::device_copy(one.d_taps, c.d_taps, (size_t) E * kConv * 4, cudaMemcpyDeviceToDevice);
-            aether::core::device_copy(one.d_pos, c.d_pos + sg * T, (size_t) T * 4, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.xh, c.xh + (size_t) sg * T * E, (size_t) T * E * 2, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_resid, c.d_resid + (size_t) sg * T * E, (size_t) T * E * 4, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_taps, c.d_taps, (size_t) E * kConv * 4, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_pos, c.d_pos + sg * T, (size_t) T * 4, cudaMemcpyDeviceToDevice);
             float* ring1 = dev(rings[(size_t) sg]);
             run(X, one, finish_of(one, ring1), X.dtable, st);
             cudaStreamSynchronize(st);
@@ -433,11 +433,11 @@ void test_format(int type) {
             std::copy(c8.x.begin(), c8.x.begin() + (size_t) t * E, one.x.begin());
             std::copy(c8.resid.begin(), c8.resid.begin() + (size_t) t * E, one.resid.begin());
             one.taps = c8.taps;
-            aether::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, cudaMemcpyHostToDevice);
-            aether::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, cudaMemcpyHostToDevice);
-            aether::core::device_copy(one.xh, c8.xh, (size_t) t * E * 2, cudaMemcpyDeviceToDevice);
-            aether::core::device_copy(one.d_resid, one.resid.data(), one.resid.size() * 4, cudaMemcpyHostToDevice);
-            aether::core::device_copy(one.d_taps, one.taps.data(), one.taps.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_ids, one.ids.data(), one.ids.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_w, one.w.data(), one.w.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.xh, c8.xh, (size_t) t * E * 2, cudaMemcpyDeviceToDevice);
+            basalt::core::device_copy(one.d_resid, one.resid.data(), one.resid.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(one.d_taps, one.taps.data(), one.taps.size() * 4, cudaMemcpyHostToDevice);
             // the ring the t rows leave: ring0 with their slots as the 8-row window wrote them
             std::vector<float> ring_t = ring0;
             for (int r = 0; r < t; ++r) {
@@ -485,7 +485,7 @@ void test_format(int type) {
         std::vector<float> pre((size_t) c.rows * K * E, 0.f);   // the off-card pairs' rows, as the merge leaves them
         for (int i = 0; i < c.rows * K; ++i)
             if (!off[(size_t) c.ids[(size_t) i]]) std::copy(part.begin() + (size_t) i * E, part.begin() + (size_t) (i + 1) * E, pre.begin() + (size_t) i * E);
-        aether::core::device_copy(c2.part, pre.data(), pre.size() * 4, cudaMemcpyHostToDevice);
+        basalt::core::device_copy(c2.part, pre.data(), pre.size() * 4, cudaMemcpyHostToDevice);
         float* ring2 = dev(ring0);
         bk::moe_plan(c2.d_ids, c2.rows, K, NE, doff, c2.ptr, c2.start, c2.ng, c2.dst, c2.tok, st);
         ExpertCall e = expert_call(X, c2, doff);
@@ -530,7 +530,7 @@ void bench(int type, bool same) {
         if (same) {
             for (int r = 0; r < R; ++r)
                 for (int q = 0; q < K; ++q) c.ids[(size_t) r * K + q] = 3 + 7 * q;
-            aether::core::device_copy(c.d_ids, c.ids.data(), c.ids.size() * 4, cudaMemcpyHostToDevice);
+            basalt::core::device_copy(c.d_ids, c.ids.data(), c.ids.size() * 4, cudaMemcpyHostToDevice);
         }
         float* ring = zeros<float>((size_t) kConvRing * E);
         MoeFinish f = finish_of(c, ring);

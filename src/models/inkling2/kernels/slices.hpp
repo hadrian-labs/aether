@@ -5,7 +5,7 @@
 
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 /// Of the counts lo..hi, the one with the least sum over `resident` (blocks a multiprocessor, one per plan) of the waves
 /// a launch of heads x count blocks takes on `sms` multiprocessors, per slice; the larger count on a tie. One count for
@@ -27,4 +27,4 @@ inline int slice_count(int sms, const std::vector<int>& resident, int heads, int
     return best;
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

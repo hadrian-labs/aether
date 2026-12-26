@@ -4,7 +4,7 @@
 // MIT licence: see THIRD_PARTY_LICENSES.
 #pragma once
 
-#include "aether/ggml/ggml.h"
+#include "basalt/ggml/ggml.h"
 
 #include <math.h>
 #include <stdio.h>

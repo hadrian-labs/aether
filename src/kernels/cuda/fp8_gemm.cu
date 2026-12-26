@@ -1,14 +1,14 @@
-// src/kernels/cuda/fp8_gemm.cu - see include/aether/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
+// src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM and its
 // activation quantizer (ninfer src/ops/linear/kernels/fp8/fp8_a8.cu, fp8_a8_tma_mma.cuh; Apache-2.0).
-#include "aether/log.hpp"
-#include "aether/kernels/fp8_gemm.hpp"
-#include "aether/kernels/fp8_tma/fp8_gemm.cuh"
+#include "basalt/log.hpp"
+#include "basalt/kernels/fp8_gemm.hpp"
+#include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 
 #include <cuda.h>
 
 #include <type_traits>
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace fp8_tma {
 
 namespace {
@@ -42,7 +42,7 @@ TmaMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
     if (f == nullptr || f(&result, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<std::uint8_t*>(pointer), dimensions,
                           strides, box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, CU_TENSOR_MAP_L2_PROMOTION_NONE,
                           CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS) {
-        aether::log::error("aether", "fp8 gemm: FP8 TMA descriptor for [%d x %d] (box %d x %d) failed", rows, k, block_rows,
+        basalt::log::error("basalt", "fp8 gemm: FP8 TMA descriptor for [%d x %d] (box %d x %d) failed", rows, k, block_rows,
                      block_k);
         std::abort();
     }
@@ -138,7 +138,7 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
 void check(const Fp8A8Gemm& g) {
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
         g.k % 128 != 0 || g.rows % 64 != 0) {
-        aether::log::error("aether", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
+        basalt::log::error("basalt", "fp8 gemm: invalid operands (rows %d, k %d, tokens %d)", g.rows, g.k, g.tokens);
         std::abort();
     }
 }
@@ -206,4 +206,4 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

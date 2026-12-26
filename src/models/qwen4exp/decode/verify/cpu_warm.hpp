@@ -1,15 +1,15 @@
 #pragma once
 
 #include "common.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/kernels/cpu/expert.hpp"
-#include "aether/models/qwen4exp/geometry.hpp"
-#include "aether/kernels/cpu/pool.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/kernels/cpu/expert.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include <atomic>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 
 // The CPU tier's cache warm-up.  After layer l's doorbell the parked pool workers score layer l + 1's router on layer
 // l's FFN input (the ring's q8_1 rows; the router in 4-bit with one scale per 32 values, a prediction only: half the
@@ -20,22 +20,17 @@ struct CpuWarm {
     std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: per 32 values, value i in the low nibble of byte i
                               ///< and value i + 16 in its high nibble, each the code plus 8
     std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
-    static constexpr int kMaxBlobs = 4;
     int n_expert = 0, n_embd = 0, k = 0;
-    size_t bytes = 0, down_off = 0, up_off = 0, gu_row = 0, d_row = 0;
-    int n_ff = 0;
+    size_t bytes = 0, down_off = 0;   ///< a blob's bytes, where its down rows start
     ExpertSource* src = nullptr;
-    aether::kernels::cpu::ExpertPool* pool = nullptr;
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
-    const uint8_t* xh = nullptr;                      ///< the ring's packed f16 rows (ptile mode), or null
     const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
     std::vector<float> logits;                        ///< [kVerifyDmMaxRows][n_expert]
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
-    const uint8_t* blobs[kMaxBlobs] = {};             ///< top predicted CPU experts to warm (up to 4)
-    int n_blobs = 0;
+    const uint8_t* blob = nullptr;                    ///< the expert to read, or null
     std::atomic<uint64_t> sink{0};
 };
 
@@ -46,4 +41,4 @@ bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int
 bool warm_router(const std::vector<int8_t>& q, const std::vector<float>& sc, int8_t** rq, float** rs);
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

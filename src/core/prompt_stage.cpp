@@ -1,11 +1,11 @@
-// src/core/prompt_stage.cpp - see include/aether/core/prompt_stage.hpp.
-#include "aether/core/prompt_stage.hpp"
+// src/core/prompt_stage.cpp - see include/basalt/core/prompt_stage.hpp.
+#include "basalt/core/prompt_stage.hpp"
 
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
 #include <cstdio>
 
-namespace aether::core {
+namespace basalt::core {
 
 void log_prompt_split(const char* area, const std::vector<PromptStage>& stages) {
     std::string t;
@@ -15,12 +15,12 @@ void log_prompt_split(const char* area, const std::vector<PromptStage>& stages) 
                       (double) st.bytes / 1073741824.0, st.home == StageHome::Card ? "on the card" : "in page-locked RAM");
         t += b;
     }
-    aether::log::info(area, "prompt split: layers %s", t.c_str());
+    basalt::log::info(area, "prompt split: layers %s", t.c_str());
 }
 
 void log_prompt_split_off(const char* area, const std::string& why, bool lost) {
-    if (lost) aether::log::warn(area, "prompt split: off (%s)", why.c_str());
-    else aether::log::info(area, "prompt split: off (%s)", why.c_str());
+    if (lost) basalt::log::warn(area, "prompt split: off (%s)", why.c_str());
+    else basalt::log::info(area, "prompt split: off (%s)", why.c_str());
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

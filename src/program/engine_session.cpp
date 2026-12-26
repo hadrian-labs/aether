@@ -1,12 +1,12 @@
 // src/program/engine_session.cpp - see engine_session.hpp.
-#include "aether/log.hpp"
-#include "aether/program/engine_session.hpp"
+#include "basalt/log.hpp"
+#include "basalt/program/engine_session.hpp"
 
 #include <filesystem>
 
-#include "aether/platform/file.hpp"
-#include "aether/platform/system.hpp"
-#include "aether/program/load_summary.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
+#include "basalt/program/load_summary.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -16,22 +16,29 @@
 #include <thread>
 #include <cmath>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 
-namespace aether::program {
+namespace basalt::program {
 
 namespace {
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
+void read_expert_counts(Done& d, const std::vector<std::string>& fields, size_t first) {
+    if (fields.size() <= first + 1) return;
+    d.hits = std::atoll(fields[first].c_str());
+    d.lookups = std::atoll(fields[first + 1].c_str());
+}
+
 // Follows the engine's log file while the start waits for READY and prints the load summary.
 class LogFollower {
 public:
     LogFollower(const std::string& path, const std::string& label)
-        : path_(path), t0_(Clock::now()), sum_(label, aether::platform::stderr_is_terminal(), 0.0),
+        : path_(path), t0_(Clock::now()), sum_(label, basalt::platform::stderr_is_terminal(), 0.0),
           thread_([this] { run(); }) {}
     ~LogFollower() { stop(false); }
     void stop(bool ready) {
@@ -51,7 +58,7 @@ private:
     double now() const { return secs(t0_, Clock::now()); }
     static void emit(const std::string& s) {
         if (s.empty()) return;
-        aether::log::raw_text(s);
+        basalt::log::raw_text(s);
     }
     void poll() {
         std::ifstream f(path_, std::ios::binary);
@@ -84,7 +91,7 @@ private:
 
     std::string path_, partial_;
     Clock::time_point t0_;
-    aether::program::LoadSummary sum_;
+    basalt::program::LoadSummary sum_;
     std::streamoff offset_ = 0;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -97,8 +104,8 @@ bool Engine::start(const std::string& engine_bin, const std::vector<std::string>
                    std::string& err) {
     std::vector<std::string> argv = {engine_bin, "--serve"};
     argv.insert(argv.end(), args.begin(), args.end());
-    if (!aether::platform::spawn_piped(argv, log_path, child_, err)) return false;
-    aether::platform::set_stop_child(child_.child);
+    if (!basalt::platform::spawn_piped(argv, log_path, child_, err)) return false;
+    basalt::platform::set_stop_child(child_.child);
     log_path_ = log_path;
     std::string line;
     LogFollower follower(log_path, label);
@@ -116,8 +123,14 @@ bool Engine::start(const std::string& engine_bin, const std::vector<std::string>
         }
     }
     follower.stop(false);
-    err = "the engine exited before READY" + engine_failure(log_path);
-    reap();
+    const int status = reap();
+    const std::string log_error = engine_failure(log_path);
+    err = "the engine exited before READY";
+    if (!log_error.empty()) err += log_error;
+    else {
+        const std::string diagnostic = basalt::platform::child_exit_diagnostic(status);
+        if (!diagnostic.empty()) err += ": " + diagnostic;
+    }
     return false;
 }
 
@@ -157,7 +170,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
             d.accepted = std::atoll(f[6].c_str());
             d.offered = std::atoll(f[7].c_str());
             if (f.size() > 8) d.reused = std::atoll(f[8].c_str());
-            if (f.size() > 10) { d.hits = std::atoll(f[9].c_str()); d.lookups = std::atoll(f[10].c_str()); }
+            read_expert_counts(d, f, 9);
             if (f.size() > 14) d.read_n = std::atoll(f[14].c_str());
             d.ok = true;
             return true;
@@ -171,7 +184,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
 }
 
 // The request in slot 0 (BGEN): its prompt read and first token until BADM, then its windows until BDONE <slot> <n> <finish>
-// <ms> <accepted> <offered> <windows>, whose time is the decode's (from the admission on).
+// <ms> <accepted> <offered> <windows> [<hits> <lookups> <offloaded>], whose time is the decode's (from the admission on).
 bool Engine::slot_request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d) {
     std::string msg = "BGEN 0 " + std::to_string(max_new) + keys + " ";
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -181,7 +194,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
     msg += '\n';
     const auto t0 = Clock::now();
     if (!write_all(msg)) { d.err = "the engine closed its input"; return false; }
-    std::string line;
+    std::string line, admission;
     d.prompt = (long long) ids.size();
     while (read_line(line)) {
         if (line.rfind("BT 0 ", 0) == 0 || line.rfind("T ", 0) == 0) {
@@ -191,12 +204,15 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             long long read = 0, total = 0;
             double ms = 0;
             if (is >> read >> total >> ms) d.prompt_ms = ms;
+        } else if (line.rfind("DONE ", 0) == 0) {
+            admission = line;   // only a request ending here takes its expert counts from DONE
         } else if (line.rfind("BADM 0 ", 0) == 0) {
             if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
             if (line == "BADM 0 0") {   // done at its first token
                 d.wall_s = secs(t0, Clock::now());
                 d.generated = 1;
                 d.finish = "length";
+                read_expert_counts(d, split(admission, ' '), 9);
                 d.ok = true;
                 return true;
             }
@@ -211,6 +227,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             d.decode_ms = std::atof(f[4].c_str());
             d.accepted = std::atoll(f[5].c_str());
             d.offered = std::atoll(f[6].c_str());
+            read_expert_counts(d, f, 8);
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {
@@ -240,30 +257,31 @@ void Engine::stop() {
     if (child_.child.id <= 0 && child_.child.handle == nullptr) return;
     const std::string q = "QUIT\n";
     if (child_.in_fd >= 0) {
-        (void) aether::platform::pipe_write_all(child_.in_fd, q.data(), q.size());
-        aether::platform::close_fd(child_.in_fd);
+        (void) basalt::platform::pipe_write_all(child_.in_fd, q.data(), q.size());
+        basalt::platform::close_fd(child_.in_fd);
         child_.in_fd = -1;
     }
     for (int i = 0; i < 600; ++i) {
-        if (aether::platform::child_wait(child_.child, 100) >= 0) { finish_reap(); return; }
+        if (basalt::platform::child_wait(child_.child, 100) >= 0) { finish_reap(); return; }
     }
-    aether::platform::child_terminate(child_.child);
+    basalt::platform::child_terminate(child_.child);
     reap();
 }
 
-bool Engine::write_all(const std::string& s) { return aether::platform::pipe_write_all(child_.in_fd, s.data(), s.size()); }
+bool Engine::write_all(const std::string& s) { return basalt::platform::pipe_write_all(child_.in_fd, s.data(), s.size()); }
 
 bool Engine::read_line(std::string& line) {
     for (;;) {
         const size_t nl = buf_.find('\n', rpos_);
         if (nl != std::string::npos) {
             line.assign(buf_, rpos_, nl - rpos_);
+            while (!line.empty() && line.back() == '\r') line.pop_back();
             rpos_ = nl + 1;
             if (rpos_ > (1u << 20)) { buf_.erase(0, rpos_); rpos_ = 0; }
             return true;
         }
         char tmp[65536];
-        const int64_t n = aether::platform::pipe_read(child_.out_fd, tmp, sizeof tmp);
+        const int64_t n = basalt::platform::pipe_read(child_.out_fd, tmp, sizeof tmp);
         if (n <= 0) return false;
         buf_.append(tmp, (size_t) n);
     }
@@ -274,17 +292,17 @@ int engine_plan(const std::string& engine_bin, const std::vector<std::string>& a
     std::vector<std::string> argv = {engine_bin};
     argv.insert(argv.end(), args.begin(), args.end());
     argv.push_back("--gpu-plan");
-    aether::platform::PipedChild child;
+    basalt::platform::PipedChild child;
     std::string err;
-    if (!aether::platform::spawn_piped(argv, log_path, child, err)) return -1;
-    aether::platform::close_fd(child.in_fd);
+    if (!basalt::platform::spawn_piped(argv, log_path, child, err)) return -1;
+    basalt::platform::close_fd(child.in_fd);
     char buf[4096];
     answer.clear();
-    for (int64_t n; (n = aether::platform::pipe_read(child.out_fd, buf, sizeof buf)) > 0;) answer.append(buf, (size_t) n);
-    aether::platform::close_fd(child.out_fd);
-    const int code = aether::platform::child_wait(child.child, 20000);
-    if (code < 0) aether::platform::child_terminate(child.child);
-    aether::platform::child_close(child.child);
+    for (int64_t n; (n = basalt::platform::pipe_read(child.out_fd, buf, sizeof buf)) > 0;) answer.append(buf, (size_t) n);
+    basalt::platform::close_fd(child.out_fd);
+    const int code = basalt::platform::child_wait(child.child, 20000);
+    if (code < 0) basalt::platform::child_terminate(child.child);
+    basalt::platform::child_close(child.child);
     return code;
 }
 
@@ -294,6 +312,13 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
     if (at == std::string::npos) return {};
     const size_t b = at + key.size(), e = plan_answer.find('"', b);
     return e == std::string::npos ? std::string() : plan_answer.substr(b, e - b);
+}
+
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format) {
+    const size_t at = plan_answer.find("\"supported\":[");
+    if (at == std::string::npos) return false;
+    const size_t end = plan_answer.find(']', at);
+    return end != std::string::npos && plan_answer.find("\"" + format + "\"", at) < end;
 }
 
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
@@ -315,13 +340,13 @@ std::string default_beside(const std::string& self, const std::string& name, con
     if (!self.empty()) {
         const std::filesystem::path p(self);
         const std::string beside = (p.parent_path() / (name + p.extension().string())).string();
-        if (aether::platform::path_executable(beside)) return beside;
+        if (basalt::platform::path_executable(beside)) return beside;
     }
     return built;
 }
 
 std::string default_engine(const std::string& self, const std::string& built) {
-    return default_beside(self, "aether", built);
+    return default_beside(self, "basalt", built);
 }
 
 std::string default_fixtures(const std::string& root, const std::string& built) {
@@ -342,18 +367,19 @@ std::string community_refusal(const std::vector<std::string>& extra, const std::
            " would make the row incomparable";
 }
 
-void Engine::reap() {
+int Engine::reap() {
     // wait for it, up to the time a normal exit needs, then let go whether or not it ended
-    (void) aether::platform::child_wait(child_.child, 10000);
+    const int status = basalt::platform::child_wait(child_.child, 10000);
     finish_reap();
+    return status;
 }
 
 void Engine::finish_reap() {
-    if (child_.in_fd >= 0) aether::platform::close_fd(child_.in_fd);
-    if (child_.out_fd >= 0) aether::platform::close_fd(child_.out_fd);
+    if (child_.in_fd >= 0) basalt::platform::close_fd(child_.in_fd);
+    if (child_.out_fd >= 0) basalt::platform::close_fd(child_.out_fd);
     child_.in_fd = child_.out_fd = -1;
-    aether::platform::clear_stop_child();
-    aether::platform::child_close(child_.child);
+    basalt::platform::clear_stop_child();
+    basalt::platform::child_close(child_.child);
 }
 
 std::vector<std::string> split(const std::string& s, char sep) {
@@ -370,20 +396,19 @@ bool all_digits(const std::string& s) {
 }
 
 bool parse_depth(const std::string& s, long long& tokens) {
-    std::string d = s;
-    std::transform(d.begin(), d.end(), d.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-    if (d.empty()) return false;
-    char* e = nullptr;
-    if (d.back() == 'k') {
-        const double v = std::strtod(d.c_str(), &e);
-        if (e != d.c_str() + d.size() - 1 || v <= 0) return false;
-        tokens = (long long) (v * 1024);
+    if (s.empty()) return false;
+    if (s.back() == 'k' || s.back() == 'K') {
+        char* e = nullptr;
+        const double v = std::strtod(s.c_str(), &e);
+        const double scaled = v * 1024;
+        if (e != s.data() + s.size() - 1 || !(scaled >= 1 && scaled < 0x1p63)) return false;
+        tokens = (long long) scaled;
         // "262k" names the 262144 context: a number that rounds, in thousands, to a power of two is that power
         for (long long p = 32768; p <= (1ll << 30); p *= 2)
             if (std::llround((double) p / 1000.0) == std::llround(v)) tokens = p;
     } else {
-        if (!all_digits(d)) return false;
-        tokens = std::atoll(d.c_str());
+        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), tokens);
+        if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
     }
     return tokens > 0;
 }
@@ -430,8 +455,8 @@ std::string engine_failure(const std::string& log_path) {
     while (std::getline(f, line)) {
         if (line.empty()) continue;
         lines.push_back(line);
-        aether::log::Parsed p;
-        if (aether::log::parse(line, p) && p.level == aether::log::Level::error) errors.push_back(line);
+        basalt::log::Parsed p;
+        if (basalt::log::parse(line, p) && p.level == basalt::log::Level::error) errors.push_back(line);
     }
     if (errors.empty() && lines.size() > 8) lines.erase(lines.begin(), lines.end() - 8);
     std::string r;
@@ -442,22 +467,26 @@ std::string engine_failure(const std::string& log_path) {
 bool read_id_lines(const std::string& path, std::vector<std::vector<int64_t>>& lines, std::string& err) {
     std::ifstream f(path);
     if (!f) { err = "cannot read " + path; return false; }
+    const auto separator = [](char c) { return c == ',' || c == ' ' || c == '\t' || c == '\r'; };
     std::string line;
     while (std::getline(f, line)) {
         std::vector<int64_t> v;
-        const char* p = line.c_str();
-        char* e = nullptr;
-        for (;;) {
-            while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r') ++p;
-            if (*p == '\0') break;
-            const long long x = std::strtoll(p, &e, 10);
-            if (e == p) { err = path + ": not a list of token ids"; return false; }
-            v.push_back(x);
-            p = e;
+        const char* p = line.data();
+        const char* end = p + line.size();
+        while (p != end) {
+            if (separator(*p)) { ++p; continue; }
+            int32_t id = 0;
+            const auto [next, ec] = std::from_chars(p, end, id);
+            if (ec != std::errc{} || id < 0 || (next != end && !separator(*next))) {
+                err = path + ": not a list of token ids";
+                return false;
+            }
+            v.push_back(id);
+            p = next;
         }
         if (!v.empty()) lines.push_back(std::move(v));
     }
     return true;
 }
 
-}  // namespace aether::program
+}  // namespace basalt::program

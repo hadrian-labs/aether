@@ -7,7 +7,7 @@
 #include <memory>
 #include <string>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 class InklingModel;
 
@@ -54,4 +54,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

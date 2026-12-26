@@ -8,8 +8,8 @@
 
 #include <cstdio>
 
-using namespace aether::models::glm5next;
-using namespace aether::models::glm5next::prefillp;
+using namespace basalt::models::glm5next;
+using namespace basalt::models::glm5next::prefillp;
 
 namespace {
 

@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
 __global__ void cell_expand_kernel(const int32_t* __restrict__ top_pools, const int32_t* __restrict__ pool_idxs,
@@ -62,4 +62,4 @@ void cell_expand(const int32_t* top_pools, const int32_t* pool_idxs, const int32
                                                          kpool, n_top_pool, use_tail, n_sel);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

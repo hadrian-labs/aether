@@ -2,9 +2,9 @@
 // dispatch (hc_fp8_mix.cu), for hc_fp8_mix_parity: a read forced onto one route, and the stream route's kernels alone.
 #pragma once
 
-#include "aether/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
-namespace aether::kernels::hc_fp8_mix_internal {
+namespace basalt::kernels::hc_fp8_mix_internal {
 
 constexpr int kWidth = 2048, kRank = 256, kStreams = 4, kTotal = kWidth * kStreams;
 constexpr int kDownParts = 16;            // the down product's K segments, an E4M3 activation scale each
@@ -24,4 +24,4 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream);
 /// kernel reads what the down kernel last wrote there. False when w_down or w_up has no copy.
 bool stream_kernel(const HcFusedArgs& a, bool up, void* stream);
 
-}  // namespace aether::kernels::hc_fp8_mix_internal
+}  // namespace basalt::kernels::hc_fp8_mix_internal

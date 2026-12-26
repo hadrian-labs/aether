@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/qsa_topk_part.cu - see include/aether/models/qwen4exp/kernels/qsa_select.hpp
+// src/models/qwen4exp/kernels/qsa_topk_part.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp
 // (qsa_block_topk_part).
 //
 // The prompt path's block top-k as a partitioned radix select, adapted from NInfer (Apache-2.0, see
@@ -11,16 +11,16 @@
 // selects among the partitions' candidates, FAN lists of candidates a CTA: past FAN partitions a level of merges
 // first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
 // never another kernel. The kept blocks' cells go out in ascending order.
-#include "aether/models/qwen4exp/kernels/qsa_select.hpp"
-#include "aether/log.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
 
 #include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdlib>
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int PT = 256;            // threads a CTA
@@ -423,10 +423,10 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "qsa_block_topk_part: %s", cudaGetErrorString(e));
-        std::exit(1);
+        basalt::log::error("basalt", "qsa_block_topk_part: %s", cudaGetErrorString(e));
+        core::end_engine(1);
     }
     return true;
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

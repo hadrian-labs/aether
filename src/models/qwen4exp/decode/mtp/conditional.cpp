@@ -1,6 +1,6 @@
 #include "common.hpp"
 
-namespace aether::core {
+namespace basalt::core {
 
 using namespace mtp_detail;
 
@@ -8,14 +8,16 @@ using namespace mtp_detail;
 // is copied once, by the round.  The host applies the same rule to the same probabilities, so it waits only for
 // the drafts the graph makes; the device side only removes the host round trip between steps.
 bool MtpDrafter::prewarm(std::string& err) {
+    if (dead_) { err = kDeadMsg; return false; }
     const OnDevice on_device(device_);
-    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    // the chain's steps, as in draft_rows: bounded by the window's rows, the caller's ask, and kMtpChainMax - 1
+    const int max_steps = std::min(std::min(max_t_ - 1, max_drafts_), kMtpChainMax - 1);
     if (cond_off_ || max_steps < 2) return true;
     const int saved = tier_;
     bool ok = true;
     for (int tier = 0; ok && tier < (tier2_.empty() ? 1 : 2); ++tier) {
         tier_ = tier2_.empty() ? saved : tier;
-        for (int T = 1; ok && T <= std::min(max_t_, aether::kernels::kVerifySegMaxT) && !cond_off_; ++T)
+        for (int T = 1; ok && T <= std::min(max_t_, basalt::kernels::kVerifySegMaxT) && !cond_off_; ++T)
             ok = capture_cond(T, max_steps);
     }
     tier_ = saved;
@@ -31,7 +33,7 @@ bool MtpDrafter::capture_cond(int T, int steps) {
         cudaGraphExecDestroy(exec);
         exec = nullptr;
     }
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     std::string err;
     cudaGraph_t top = nullptr;
     cudaGraphConditionalHandle h[kMtpChainMax] = {};
@@ -93,7 +95,7 @@ bool MtpDrafter::capture_cond(int T, int steps) {
     }
     if (!ok) {
         const cudaError_t e = cudaGetLastError();
-        aether::log::warn("aether mtp", "the conditional draft graph failed (%s%s%s); one graph per "
+        basalt::log::warn("basalt mtp", "the conditional draft graph failed (%s%s%s); one graph per "
                              "step from now on",
                      cudaGetErrorString(e), err.empty() ? "" : ", ", err.c_str());
         if (exec) cudaGraphExecDestroy(exec);

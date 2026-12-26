@@ -1,14 +1,14 @@
 // src/models/hy4flash/vision_encoder.cpp - see vision_encoder.hpp.
 #include "models/hy4flash/vision_encoder.hpp"
 
-#include "aether/core/on_device.hpp"
-#include "aether/vision/mmproj.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/vision/mmproj.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() { release(); }
@@ -87,4 +87,4 @@ bool ImageEncoder::encode(const vision::Image& img, const ImagePlan& plan, std::
     return true;
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

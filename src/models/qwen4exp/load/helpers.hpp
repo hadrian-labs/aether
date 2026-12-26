@@ -1,20 +1,20 @@
 #pragma once
 
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dependencies.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
-using aether::models::qwen4exp::serve::vram_floor_mib;
-using aether::models::qwen4exp::engine_local::kSatBoost;
+using basalt::models::qwen4exp::serve::vram_floor_mib;
+using basalt::models::qwen4exp::engine_local::kSatBoost;
 
 
 using Clock = std::chrono::steady_clock;
 
-using aether::models::qwen4exp::Options;
-namespace cli = aether::models::qwen4exp::cli;
-namespace engine_local = aether::models::qwen4exp::engine_local;
-namespace serve_loans = aether::models::qwen4exp::serve;
+using basalt::models::qwen4exp::Options;
+namespace cli = basalt::models::qwen4exp::cli;
+namespace engine_local = basalt::models::qwen4exp::engine_local;
+namespace serve_loans = basalt::models::qwen4exp::serve;
 using engine_local::Drive;
 using engine_local::GpuStage;
 using engine_local::JobRunner;
@@ -35,9 +35,14 @@ int fatal_start_error(const std::string& text);
 std::string vram_free_note();
 // A checkpoint's bytes over every session (the primary, then each stage's) and each session's part the checkpoint pool
 // reserves page-locked blocks of (0: none, for a session whose sizes are unknown or a part too small to pool).
-void checkpoint_parts(const aether::core::ModelGeometry& g, const aether::core::SessionState& ss,
+void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
                       const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts);
-bool for_each_index_name(const aether::core::FileRange& index, const std::function<void(const std::string&)>& f);
+bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);
+/// The tensors the weight arena leaves out because another copy serves them: the native shards' projections, those the pack
+/// holds as int8 copies (meta.dense_i8), the head and the token embedding; a PLE key the dense index holds in BF16 stays.
+/// The start's arena and --gpu-plan's count.
+bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
+                std::set<std::string>& skip, std::string& err);
 int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);
 int adapt_swaps_for_gbps(double gbps, int base, int floor);
@@ -53,14 +58,14 @@ double link_gbps(bool reproducible, std::string* how = nullptr);
 // GPU commits and drafts: `copy_back(layer, out, slot, dst)` queues the copy of a slot of the layer's own cache (a layer
 // split keeps one cache per card) into the buffer, and `wait` waits for every queued copy before the refills are queued.
 template <class Swap, class CopyBack, class Wait>
-bool resident_stage_swaps(aether::core::FileExpertSource& src, const std::vector<int32_t>& host_res, int64_t n_expert,
+bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector<int32_t>& host_res, int64_t n_expert,
                           std::vector<Swap>& swaps, CopyBack&& copy_back, Wait&& wait) {
     if (!src.complement_ready() || swaps.empty()) return true;
     struct Staged { int32_t layer, in, out; int64_t q; };
     std::vector<Staged> staged;
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
-    const auto& lay = aether::kernels::cpu::expert_layout();
+    const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const Swap& s : swaps) {
         if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
         if (lay.has_per_expert(s.layer) && lay.blob_size(s.layer, s.out) > lay.blob_size(s.layer, s.in)) continue;

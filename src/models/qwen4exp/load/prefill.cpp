@@ -1,7 +1,7 @@
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
 int prefill(Context& context) {
     auto& o = *context.o;
@@ -28,7 +28,7 @@ int prefill(Context& context) {
     // ---- the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop then starts at the
     // last prompt position, whose prediction is the first generated token.
     int64_t pos_start = 0;
-    aether::prefill::Prefill prefill;
+    basalt::prefill::Prefill prefill;
     double prefill_batched_ms = 0;
     std::vector<std::pair<int32_t, int32_t>> lent;     // (residency index, slot) lent to the prompt path
     const int64_t n_batched = (o.prefill_until > 0 && o.prefill_until < n_prompt - 1) ? o.prefill_until : n_prompt - 1;
@@ -48,29 +48,30 @@ int prefill(Context& context) {
             }
             if (o.prefill_auto) {
                 o.prefill_chunk = k > 0 ? chunk : serve_loans::request_chunk(n_batched, 1024);
-                aether::log::info("aether generate", "prompt chunk auto: %lld tokens", (long long) o.prefill_chunk);
+                basalt::log::info("basalt generate", "prompt chunk auto: %lld tokens", (long long) o.prefill_chunk);
             } else if (chunk != o.prefill_chunk) {
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
             }
-            const int64_t blob = (int64_t) aether::kernels::cpu::expert_layout().max_blob;
+            const int64_t blob = (int64_t) basalt::kernels::cpu::expert_layout().max_blob;
             if (k > 0) {   // the lent slots are refilled after the prompt
                 const int32_t first = (int32_t) (xcache.slots() - k);
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] >= first) {
                         lent.emplace_back((int32_t) i, host_res[i]);
-                        host_res[i] = aether::core::kNotResident;
+                        host_res[i] = basalt::core::kNotResident;
                     }
                 res_put(d_res);
                 borrow = xcache.device_slot(first);
                 borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
                                                      : (uint64_t) k * (uint64_t) blob;
-                aether::log::info("aether generate", "prompt path borrows %lld cache slots (%.2f GiB)", (long long) k,
+                basalt::log::info("basalt generate", "prompt path borrows %lld cache slots (%.2f GiB)", (long long) k,
                              (double) borrow_bytes / 1073741824.0);
             }
         }
         if (borrow == nullptr)
-            aether::log::info("aether generate", "prompt path allocates its own buffers (no cache slots to borrow)");
+            basalt::log::info("basalt generate", "prompt path allocates its own buffers (no cache slots to borrow)");
         if (!multi_gpu && o.batch <= 0 && !o.no_pool) { prefill.set_cpu_pool(&pool); prefill.set_cpu_share(o.prefill_cpu_share); }
+        if (context.main_link_gbps != nullptr) prefill.set_link_gbps(*context.main_link_gbps);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -97,19 +98,19 @@ int prefill(Context& context) {
             const Clock::time_point tr = Clock::now();
             for (const auto& [i, slot] : lent) {   // queued, one wait
                 const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-                const int64_t nb = (int64_t) aether::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
+                const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
                 if (b == nullptr || !(xcache.fill_slot_queued(slot, b, err, nb))) {
-                    aether::log::error("aether generate", "refilling a lent slot failed: %s", err.c_str());
+                    basalt::log::error("basalt generate", "refilling a lent slot failed: %s", err.c_str());
                     return 1;
                 }
                 host_res[(size_t) i] = slot;
             }
             if (!xcache.sync_queued(err)) {
-                aether::log::error("aether generate", "refilling the lent slots failed: %s", err.c_str());
+                basalt::log::error("basalt generate", "refilling the lent slots failed: %s", err.c_str());
                 return 1;
             }
             res_put(d_res);
-            aether::log::info("aether generate", "%zu lent slots refilled in %.1f ms", lent.size(),
+            basalt::log::info("basalt generate", "%zu lent slots refilled in %.1f ms", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }
         prefill_batched_ms = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
@@ -119,8 +120,8 @@ int prefill(Context& context) {
         // the PLE window of the token path: the two tokens before `pos_start`
         ss.ple_prev[0] = pos_start >= 2 ? (int32_t) o.tokens[(size_t) (pos_start - 2)] : -1;
         ss.ple_prev[1] = pos_start >= 1 ? (int32_t) o.tokens[(size_t) (pos_start - 1)] : -1;
-        const aether::prefill::PrefillStats& ps = prefill.stats();
-        aether::log::info("aether generate", "prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
+        const basalt::prefill::PrefillStats& ps = prefill.stats();
+        basalt::log::info("basalt generate", "prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
                              "streamed %lld (%lld by DMA, host %.1f ms), resident %lld, on the CPU %lld (share %.2f); PLE %.1f ms",
                      (long long) ps.tokens, (long long) ps.chunks, ps.ms_total,
                      ps.ms_total > 0 ? 1000.0 * (double) ps.tokens / ps.ms_total : 0.0, (long long) ps.experts_streamed,

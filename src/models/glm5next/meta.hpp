@@ -13,15 +13,15 @@
 // from the tensors, which the session reads.
 #pragma once
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/model/adapter.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/model/adapter.hpp"
 
 #include <string>
 #include <vector>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
-inline constexpr const char* kArch = "glm5next";        ///< the Aether name, `meta.arch` of the pack
+inline constexpr const char* kArch = "glm5next";        ///< the Basalt name, `meta.arch` of the pack
 inline constexpr const char* kGgufArch = "glm5-next";   ///< the GGUF's own architecture, which the pack's gguf_kv keeps
 
 /// The metadata keys keep the GGUF's prefix, in the pack and in the source file alike.
@@ -98,4 +98,4 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     return d;
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

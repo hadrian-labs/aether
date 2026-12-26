@@ -12,7 +12,7 @@
 #include <string_view>
 #include <vector>
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
 /// How a held sequence meets a prompt.
 struct HeldMeet {
@@ -33,9 +33,12 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
 /// at any length: a prompt token may span held ids and the other way, but an id without bytes meets only its
 /// equal at a token boundary on both sides.
 template <class Bytes>
-HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
+HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes,
+                   int64_t* shared = nullptr) {
+    if (shared) *shared = 0;
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
+    if (shared) *shared = k;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
     if (!respell || k == 0) return {};
     int64_t i = k, j = k;
@@ -73,10 +76,44 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
     return {h, j, false};
 }
 
-/// Whether a prompt that grows from `n` to `grown` tokens still leaves `want` tokens of answer in a context of `ctx`
-/// (the engine keeps 8 free). A prompt that does not grow always fits: the request was admitted with it.
-inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) {
-    return grown <= n || (ctx >= 8 && grown <= ctx - 8 && want <= ctx - 8 - grown);
+/// Answer tokens after respelling, or zero to keep the admitted prompt. Only a pass asking for all remaining
+/// room with clipping enabled can give any of it up. A thinking budget or a fixed answer must still fit in full.
+inline int64_t respell_cap(int64_t grown, int64_t n, int64_t want, int64_t ctx, bool clip) {
+    if (grown <= n) return want;
+    if (ctx <= 8 || grown >= ctx - 8) return 0;
+    const int64_t room = ctx - 8 - grown;
+    if (want <= room) return want;
+    return clip && want == ctx - 8 - n ? room : 0;
+}
+
+/// The tokens the prompt grows to when the candidate's held ids stand for them: the held span, then the prompt's
+/// own tokens from the boundary.
+inline int64_t respell_grown(const HeldMeet& candidate, int64_t n) { return candidate.held + n - candidate.resume; }
+
+/// Why a candidate cannot stand as the respell: `Shorter` - a longer or equal spelling already stands;
+/// `PastMedia` - the media starts inside the span; `NoRoom` - the context leaves the answer no room; `PastCells` -
+/// the cells run out. The cells are judged last, so `PastCells` is the cells alone - the read writes K/V up to the
+/// grown length and backs nothing of its own.
+enum class RespellRefusal { Eligible, Shorter, PastMedia, NoRoom, PastCells };
+
+inline RespellRefusal respell_refusal(const HeldMeet& candidate, const HeldMeet& best, int64_t n, int64_t want,
+                                      int64_t ctx, bool clip, int64_t first_image, int64_t backed) {
+    if (candidate.held <= best.held) return RespellRefusal::Shorter;
+    if (first_image >= 0 && candidate.resume > first_image) return RespellRefusal::PastMedia;
+    const int64_t grown = respell_grown(candidate, n);
+    if (!respell_cap(grown, n, want, ctx, clip)) return RespellRefusal::NoRoom;
+    if (grown > backed) return RespellRefusal::PastCells;
+    return RespellRefusal::Eligible;
+}
+
+// Keep the longest eligible spelling and its answer cap together. An ineligible longer prefix cannot hide a shorter one.
+inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, int64_t ctx, bool clip,
+                         int64_t first_image, int64_t backed, HeldMeet& best, int64_t& best_cap) {
+    if (respell_refusal(candidate, best, n, want, ctx, clip, first_image, backed) != RespellRefusal::Eligible)
+        return false;
+    best = candidate;
+    best_cap = respell_cap(respell_grown(candidate, n), n, want, ctx, clip);
+    return true;
 }
 
 /// The ids two sequences share from the start.
@@ -138,4 +175,4 @@ void splice_held(const int32_t* held, const HeldMeet& m, const int32_t* prompt, 
     out.swap(next);
 }
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

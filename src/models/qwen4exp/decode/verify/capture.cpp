@@ -1,19 +1,21 @@
 #include "common.hpp"
-#include "aether/core/diag.hpp"
-#include "aether/core/load_progress.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/kernels/pdl.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include <algorithm>
 #include <cmath>
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 // Whether the zero-doorbell graph is right for the next window: only while every expert of [lb_, le_) is in VRAM
 // now (the host table is the one the device copy was uploaded from).  A stage with a device-planned tail changes its
 // commit's form with its graphs, so the last commit is settled in the old form first.
 bool Verifier::refresh_ar(std::string& err) {
+    if (tp_sync_ != nullptr) return true;
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return true;
     const int64_t ne = g_->n_expert;
     const int32_t* r = hits_.h_res + lb_ * ne;
@@ -24,7 +26,7 @@ bool Verifier::refresh_ar(std::string& err) {
     if (off == ar_off_) return true;
     if (dm_ != nullptr && !settle_commit(err)) return false;
     ar_off_ = off;
-    aether::log::info("aether verify", "layers [%lld, %lld) %s", (long long) lb_,
+    basalt::log::info("basalt verify", "layers [%lld, %lld) %s", (long long) lb_,
                  (long long) (le_ < 0 ? g_->n_layers : le_),
                  !off ? "are 100% VRAM resident again: the zero-doorbell graph"
                  : dm_ != nullptr ? "have experts out of VRAM: the doorbell graph runs the windows, its MoE tail planned on the device"
@@ -36,21 +38,22 @@ bool Verifier::refresh_ar(std::string& err) {
 void Verifier::pick_ple_dev() {
     if (ple_dev_tried_ || ss_ == nullptr || !ss_->ple.ready() || !ple_stage()) return;
     ple_dev_tried_ = true;
-    if (aether::core::exp_flag("ple_dev", 0) == 0) return;
+    if (basalt::core::exp_flag("ple_dev", 0) == 0) return;
     std::string why;
-    ple_dev_ = aether::kernels::ple_dev_get(*ss_->ple.table, ss_->ple.consts, why);
-    if (ple_dev_ == nullptr) aether::log::warn("aether ple", "device gather off: %s", why.c_str());
+    ple_dev_ = basalt::kernels::ple_dev_get(*ss_->ple.table, ss_->ple.consts, why);
+    if (ple_dev_ == nullptr) basalt::log::warn("basalt ple", "device gather off: %s", why.c_str());
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    const OnDevice on_device(device_);
     pick_ple_dev();
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
     if (exec_t != nullptr && !stale_t) return true;
-    const bool pdl_try = aether::kernels::pdl_requested() && !pdl_off_;
+    const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
     auto retry_plain = [&](const std::string& why) {
-        aether::log::warn("aether verify", "the %d-token window failed with programmatic dependent launch (%s): capturing it without", T,
+        basalt::log::warn("basalt verify", "the %d-token window failed with programmatic dependent launch (%s): capturing it without", T,
                      why.c_str());
         (void) cudaGetLastError();
         pdl_off_ = true;
@@ -65,10 +68,10 @@ bool Verifier::capture(int T, std::string& err) {
     }
     std::string rerr;
     pdl_rec_ = pdl_try;
-    aether::kernels::pdl_count() = 0;
+    basalt::kernels::pdl_count() = 0;
     const bool ok = record_window(T, cs_, rerr);
     pdl_rec_ = false;
-    const long pdl_n = aether::kernels::pdl_count();
+    const long pdl_n = basalt::kernels::pdl_count();
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
@@ -94,10 +97,10 @@ bool Verifier::capture(int T, std::string& err) {
     const cudaError_t us = cudaStreamSynchronize(cs_);
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
-        aether::log::info("aether verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
+        basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
                              "dependent launches", T, cudaGetErrorString(ue), cudaGetErrorString(us), pdl_n);
     else
-        aether::log::info("aether verify", "captured the %d-token window (upload %s, sync %s)", T,
+        basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s)", T,
                      cudaGetErrorString(ue), cudaGetErrorString(us));
     return true;
 }
@@ -116,4 +119,4 @@ bool Verifier::place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, 
     return cudaGraphInstantiateWithFlags(&ex, graph, flags) == cudaSuccess;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

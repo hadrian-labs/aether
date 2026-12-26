@@ -1,9 +1,9 @@
 // src/models/deepseek41/expert_support_test.cpp - the grouped expert kernels' support for the DeepSeek packs (the
 // published ones and UD-Q2_K_XL) and their quantization pairs at the expert geometry: every gate/up x down pair those
 // packs carry is taken, MXFP4 is refused as gate/up. The check is a host function; no GPU.
-#include "aether/kernels/iq_kernels.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
-#include "aether/ggml/ggml.h"
+#include "basalt/ggml/ggml.h"
 
 #include <cstdio>
 
@@ -15,7 +15,7 @@ constexpr int64_t kNEmbd = 5120, kNFf = 2304;
 }  // namespace
 
 int main() {
-    using aether::kernels::native_expert_supported;
+    using basalt::kernels::native_expert_supported;
     const int gu[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS};
     const int down[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                         GGML_TYPE_IQ3_S, GGML_TYPE_MXFP4};

@@ -1,8 +1,8 @@
 // src/models/deepseek41/dspark_kernels.cu - device kernels of the DSpark drafter (see dspark_kernels.hpp).
 #include "models/deepseek41/dspark_kernels.hpp"
 
-#include "aether/kernels/mxfp4_scale.hpp"
-#include "aether/kernels/q8_1_fm.cuh"
+#include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "../../kernels/cuda/philox.cuh"
 
 #include <cuda_fp16.h>
@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::deepseek41 {
+namespace basalt::models::deepseek41 {
 namespace {
 
 constexpr int kRowsPerBlock = 8;        // one warp per output row
@@ -847,8 +847,8 @@ __device__ __forceinline__ void dspark_sample_merge_dev(const int2* __restrict__
         q_p_out[i] = i < n_keep ? (float) ex[i] : 0.0f;
     }
     if (lane == 0) {
-        const float u = aether::kernels::philox_uniform(
-            m.seed, (uint64_t) (m.pos + 1 + step_i), aether::kernels::kPhiloxDraft);
+        const float u = basalt::kernels::philox_uniform(
+            m.seed, (uint64_t) (m.pos + 1 + step_i), basalt::kernels::kPhiloxDraft);
         double cum = 0.0;
         int pi = n_keep - 1;
         for (int i = 0; i < n_keep; ++i) {
@@ -928,4 +928,4 @@ void dspark_sample_batch(const float* col_batch, int n_vocab, const DsparkDrawMe
     check("dspark_sample_batch");
 }
 
-}  // namespace aether::models::deepseek41
+}  // namespace basalt::models::deepseek41

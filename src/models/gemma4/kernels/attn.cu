@@ -1,13 +1,13 @@
 // src/models/gemma4/kernels/attn.cu - the attention's preparation, the rotary tables and the decode attention's merge
-// (aether/models/gemma4/kernels.hpp; the chunks in attn_mma.cu).
+// (basalt/models/gemma4/kernels.hpp; the chunks in attn_mma.cu).
 //
 // A warp holds one head row: lane L the dims [L * hd / 32, (L + 1) * hd / 32), so dim i and its rotary partner i + hd / 2
 // sit in lanes L and L + 16. A rotation's cos and sin come from the rotary tables (RopeTab).
-#include "aether/models/gemma4/kernels.hpp"
+#include "basalt/models/gemma4/kernels.hpp"
 
 #include "attn_split.cuh"
-#include "aether/kernels/bf16_bits.hpp"
-#include "aether/kernels/pdl.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -17,10 +17,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 namespace {
 
-namespace bk = aether::kernels;
+namespace bk = basalt::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -256,4 +256,4 @@ void attn_decode(const Attn& a, int rows, void* stream) {
     check("attn_merge");
 }
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

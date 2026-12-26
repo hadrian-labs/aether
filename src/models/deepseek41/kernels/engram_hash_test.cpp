@@ -1,12 +1,12 @@
 // src/models/deepseek41/kernels/engram_hash_test.cpp - CPU unit tests for engram_hash bounds, null-prev,
 // zero-prime, out-of-range pad_token_id, stack/heap buffer parity, and chunked vs whole-sequence equivalence.
-#include "aether/models/deepseek41/kernels.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 

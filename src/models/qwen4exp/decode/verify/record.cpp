@@ -1,14 +1,15 @@
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/kernels/elementwise.hpp"
-#include "aether/models/qwen4exp/kernels/cvec.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include <algorithm>
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
 // The decode window's overlap structure (all always on): in windows of 2+ tokens the shared expert's side kernels run
@@ -32,10 +33,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 }
 
 bool Verifier::WindowRecorder::run() {
-    using namespace aether::kernels;
+    using namespace basalt::kernels;
     if (!inputs()) return false;
-    fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
-                              !cvec().covers(g.n_layers - 1);
+    fuse_head_gr = (v_.le_ == g.n_layers) &&
+                   ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
+                   !cvec().covers(g.n_layers - 1);
     if (!pre(v_.lb_)) return false;
     for (int64_t l = v_.lb_; l < v_.le_; ++l) {
         if (!post(l)) return false;
@@ -58,4 +60,4 @@ bool Verifier::WindowRecorder::run() {
     return head();
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

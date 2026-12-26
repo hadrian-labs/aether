@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 class PipeGate {
 public:
@@ -69,4 +69,4 @@ inline bool experts_home(const std::vector<int32_t>& res, int64_t lo, int64_t hi
     return true;
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

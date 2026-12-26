@@ -1,14 +1,14 @@
 // src/core/file_reads.cpp - expert blobs read from the pack into RAM places, off the caller's thread.
-#include "aether/core/file_reads.hpp"
+#include "basalt/core/file_reads.hpp"
 
-#include "aether/log.hpp"
-#include "aether/platform/file.hpp"
-#include "aether/platform/memory.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstring>
 
-namespace aether::core {
+namespace basalt::core {
 namespace {
 
 constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
@@ -37,15 +37,6 @@ FileReads::~FileReads() {
 bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
     fd_ = fd;
     std::string why;
-#if defined(_WIN32)
-    // On NTFS, FILE_FLAG_NO_BUFFERING serializes reads one-at-a-time whenever the same file also has cached reads
-    // (such as pack metadata, embeddings, or startup pread_all). Keep FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS
-    // parallel unless AETHER_DIRECT_IO=1 is explicitly requested.
-    mapped_elsewhere = true;
-    if (const char* env = std::getenv("AETHER_DIRECT_IO"); env && env[0] == '1') mapped_elsewhere = false;
-#else
-    if (const char* env = std::getenv("AETHER_DIRECT_IO"); env && env[0] == '0') mapped_elsewhere = true;
-#endif
     if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
         stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
         if (stage_ == nullptr) {
@@ -53,7 +44,7 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, bool map
             return false;
         }
     } else {
-        aether::log::warn("aether", "file experts read through the file cache: %s", why.c_str());
+        basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
     }
     try {
         thread_ = std::thread([this] { run(); });
@@ -68,8 +59,8 @@ void FileReads::start(const std::vector<Blob>& blobs) {
     {
         std::lock_guard<std::mutex> g(mu_);
         batch_ = blobs;
-        ready_blobs_.clear();
-        ready_head_ = 0;
+        for (const Blob& blob : batch_)
+            if (blob.state) blob.state->store(State::Pending, std::memory_order_relaxed);
         ready_ = true;
         done_ = false;
     }
@@ -77,32 +68,32 @@ void FileReads::start(const std::vector<Blob>& blobs) {
     started_ = true;
 }
 
-int FileReads::wait_next(std::string& err) {
-    if (!started_) return -1;
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait(lk, [&] { return ready_head_ < ready_blobs_.size() || done_; });
-    if (ready_head_ < ready_blobs_.size()) {
-        return ready_blobs_[ready_head_++];
-    }
-    started_ = false;
-    if (!ok_) {
-        ok_ = true;
-        err = "cannot read an expert from the pack";
-    }
-    return -1;
-}
-
 bool FileReads::wait(std::string& err) {
     if (!started_) return true;
     std::unique_lock<std::mutex> lk(mu_);
     cv_.wait(lk, [&] { return done_; });
-    ready_blobs_.clear();
-    ready_head_ = 0;
     started_ = false;
     if (ok_) return true;
     ok_ = true;
     err = "cannot read an expert from the pack";
     return false;
+}
+
+bool FileReads::wait_one(const ReadState& state, std::string& err) {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return done_ || state.load(std::memory_order_acquire) != State::Pending; });
+    if (state.load(std::memory_order_acquire) == State::Ready) return true;
+    err = "cannot read an expert from the pack";
+    return false;
+}
+
+void FileReads::complete(const Blob& blob, bool ok) {
+    if (!blob.state) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        blob.state->store(ok ? State::Ready : State::Failed, std::memory_order_release);
+    }
+    cv_.notify_all();
 }
 
 void FileReads::run() {
@@ -122,25 +113,27 @@ void FileReads::run() {
 
 bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     bool ok = true;
-    for (size_t bi = 0; bi < blobs.size(); ++bi) {
-        const Blob& b = blobs[bi];
-        ok = platform::pread_all(fd_, b.dst, b.bytes, b.off) && ok;
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            ready_blobs_.push_back((int) bi);
-        }
-        cv_.notify_all();
+    for (const Blob& b : blobs) {
+        const bool landed = b.bytes == 0 || platform::pread_all(fd_, b.dst, b.bytes, b.off);
+        complete(b, landed);
+        ok = ok && landed;
     }
     return ok;
 }
 
 // Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
+// A blob is ready only if all its pieces land.
 // A piece the unbuffered read fails goes through the file cache.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
+    struct Progress {
+        size_t pending = 0;
+        bool ok = true;
+    };
+    std::vector<Progress> progress(blobs.size());
     pieces_.clear();
-    std::vector<int> blob_left(blobs.size(), 0);
-    for (size_t bi = 0; bi < blobs.size(); ++bi) {
-        const Blob& b = blobs[bi];
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        const Blob& b = blobs[i];
+        if (b.bytes == 0) { complete(b, true); continue; }
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
@@ -148,24 +141,18 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             uint8_t* dst = b.dst + (lo - b.off);
             // the O_DIRECT contract holds: land the piece in its slot, no staging copy
             const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
-            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, (int) bi});
-            ++blob_left[bi];
+            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
+            ++progress[i].pending;
         }
     }
-    auto finish_piece = [&](int bi) {
-        if (--blob_left[(size_t) bi] == 0) {
-            {
-                std::lock_guard<std::mutex> g(mu_);
-                ready_blobs_.push_back(bi);
-            }
-            cv_.notify_all();
-        }
-    };
     bool ok = true;
-    const auto by_cache = [&](const Piece& p) {
-        ok = platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip) && ok;
-        finish_piece(p.blob_idx);
+    const auto landed = [&](const Piece& p, bool success) {
+        Progress& b = progress[p.blob];
+        b.ok = b.ok && success;
+        ok = ok && success;
+        if (--b.pending == 0) complete(blobs[p.blob], b.ok);
     };
+    const auto by_cache = [&](const Piece& p) { landed(p, platform::pread_all(fd_, p.dst, p.copy, p.at + p.skip)); };
     size_t next = 0;
     int in_flight = 0;
     int piece_of[kDepth] = {};
@@ -208,18 +195,16 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const Piece& p = pieces_[(size_t) piece_of[buf]];
             active[buf] = false;
             --in_flight;
-            if (done[c].ok && p.direct && done[c].bytes == p.length) {
-                finish_piece(p.blob_idx);
-            } else if (done[c].ok && done[c].bytes >= p.skip + p.copy) {
+            if (done[c].ok && p.direct && done[c].bytes == p.length) landed(p, true);
+            else if (done[c].ok && !p.direct && done[c].bytes >= p.skip + p.copy) {
                 std::memcpy(p.dst, stage_ + (size_t) buf * kStage + p.skip, p.copy);
-                finish_piece(p.blob_idx);
-            } else {
-                by_cache(p);
+                landed(p, true);
             }
+            else by_cache(p);
             submit(buf);
         }
     }
     return ok;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

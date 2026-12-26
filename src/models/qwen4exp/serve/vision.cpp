@@ -1,7 +1,7 @@
-// src/models/qwen4exp/serve/vision.cpp - pictures on Flash-Next's slots: the encoder on the expert cache's lent tail, the
+// src/models/qwen4exp/serve/vision.cpp - pictures on Flash-Next's slots: the encoder on free VRAM or lent cache slots, the
 // pictures' rows through the prompt path, and every slot's own rows of the image position table.
 //
-// The rope kernels read a cell's (t, h, w) from one table (aether/kernels/mrope.hpp).  It holds an identity range, which
+// The rope kernels read a cell's (t, h, w) from one table (basalt/kernels/mrope.hpp).  It holds an identity range, which
 // every slot without a picture reads, and ranges for the slots whose prompt reads take picture rows (kMropeSlots of them):
 // a slot's windows stage their rotary positions as `offset + cell`, and its prompt reads select the rows from `offset` on
 // as the table.  With a range the offset is `range * cells`.  A text cell past a slot's pictures rotates by the cell
@@ -9,20 +9,20 @@
 // range back and its offset is that shift, so ranges are held only while pictures are read.  Both follow from the slot's
 // pictures alone (their rows, their grids), which is what its running state names, so a conversation parked, restored
 // or continued finds its positions again.
-#include "aether/core/device_copy.hpp"
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
-#include "aether/models/qwen4exp/vision_geometry.hpp"
-#include "aether/program/image_loan.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "image_refusal.hpp"
 #include "session.hpp"
 
+#include <cmath>
 #include <cstring>
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
-using aether::model::Result;
-using aether::model::Status;
+using basalt::model::Result;
+using basalt::model::Status;
 
 // ---- the table's rows
 
@@ -41,6 +41,8 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
         sv.uploaded_to = 0;
         sv.needs_sync = false;
         ver.set_slot_rope_offset(b, sv.off);
+        if (pipe_batch_on) ver_b.set_slot_rope_offset(b, sv.off);
+        if (tp.active) tp.ver.set_slot_rope_offset(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
     }
@@ -77,6 +79,8 @@ bool Engine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e)
     sv.range = range;
     sv.off = (int32_t) (range * cells);
     ver.set_slot_rope_offset(b, sv.off);
+    if (pipe_batch_on) ver_b.set_slot_rope_offset(b, sv.off);
+    if (tp.active) tp.ver.set_slot_rope_offset(b, sv.off);
     if (mtp_on) mtp.set_rope_offset(b, sv.off);
     return true;
 }
@@ -122,14 +126,21 @@ bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& 
 
     if (sv.needs_sync) {
         {
-            const aether::core::OnDevice on0(0);
+            const basalt::core::OnDevice on0(0);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
         }
         for (auto& st : stages) {
-            const aether::core::OnDevice on(st->dev);
+            const basalt::core::OnDevice on(st->dev);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        if (tp.active && tp.mrope != nullptr) {
+            const basalt::core::OnDevice on1(tp.dev);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
@@ -142,18 +153,26 @@ bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& 
     const size_t bytes = (size_t) (target - from) * 3 * sizeof(int32_t);
     bool ok = true;
     {
-        const aether::core::OnDevice on0(0);
+        const basalt::core::OnDevice on0(0);
         ok = (sync_upload
-                  ? aether::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  ? basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
                   : cudaMemcpyAsync(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, main_stream)) ==
              cudaSuccess;
     }
     for (auto& st : stages) {
-        const aether::core::OnDevice on(st->dev);
+        const basalt::core::OnDevice on(st->dev);
         ok = ok &&
              (sync_upload
-                  ? aether::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  ? basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
                   : cudaMemcpyAsync(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, st->stream)) ==
+                 cudaSuccess;
+    }
+    if (tp.active && tp.mrope != nullptr) {
+        const basalt::core::OnDevice on1(tp.dev);
+        ok = ok &&
+             (sync_upload
+                  ? basalt::core::device_copy(tp.mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice)
+                  : cudaMemcpyAsync(tp.mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice, tp.stream)) ==
                  cudaSuccess;
     }
     if (!ok) { e = "the image position upload failed"; return false; }
@@ -168,12 +187,16 @@ bool Engine::vis_ensure(int b, int64_t need_end, bool sync_upload, std::string& 
 void Engine::vis_table_shift(int32_t off) {
     const int64_t shift = (int64_t) off * 3;
     {
-        const aether::core::OnDevice on0(0);
-        aether::kernels::mrope_table_set(d_mrope + shift);
+        const basalt::core::OnDevice on0(0);
+        basalt::kernels::mrope_table_set(d_mrope + shift);
     }
     for (auto& st : stages) {
-        const aether::core::OnDevice on(st->dev);
-        aether::kernels::mrope_table_set(st->mrope + shift);
+        const basalt::core::OnDevice on(st->dev);
+        basalt::kernels::mrope_table_set(st->mrope + shift);
+    }
+    if (tp.active && tp.mrope != nullptr) {
+        const basalt::core::OnDevice on1(tp.dev);
+        basalt::kernels::mrope_table_set(tp.mrope + shift);
     }
 }
 
@@ -199,7 +222,7 @@ std::vector<Engine::VisImg> Engine::vis_head_imgs(int b, int64_t pos) const {
 
 // ---- the picture rows through the prompt path
 
-Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, aether::model::ImageGrid grid) {
+Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     if (mrope_host.empty()) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     if (n_rows <= 0) return {};
     if (pos < 0 || pos + n_rows > o.max_context) return {Status::Error, "qwen4exp: the picture passes the context"};
@@ -217,7 +240,7 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
     row_ptr.assign((size_t) (pos + n_rows), nullptr);
     for (int j = 0; j < n_rows; ++j) row_ptr[(size_t) (pos + j)] = rows + (size_t) j * (size_t) g.n_embd;
     std::vector<int32_t> pads((size_t) (pos + n_rows + 1), (int32_t) o.image_pad_id);
-    aether::model::PrefillRequest r;
+    basalt::model::PrefillRequest r;
     r.tokens = pads.data() + pos;
     r.n_tokens = n_rows;
     r.pos = pos;
@@ -239,17 +262,73 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
 
 // ---- the encoder
 
-// The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
-// missing meanwhile, and vis_detach gives each its expert back from RAM.
+// Tensor mode keeps both halves of every expert resident. Sample the second card after the last startup allocation.
+void Engine::state_tp_vision_room() const {
+    if (!tp.active || !o.vision_in_engine) return;
+    const basalt::core::OnDevice on_vis(tp.dev);
+    size_t free_b = 0, total_b = 0;
+    if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d free VRAM query failed (%s)", tp.dev,
+                          cudaGetErrorString(status));
+        return;
+    }
+    const auto geo = vision_geometry();
+    const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
+    const int fit = tensor_image_tokens(free_b, geo.min_tokens, geo.max_tokens, bytes);
+    if (fit == geo.max_tokens) return;
+    if (!fit) {
+        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, even a %d-token "
+                          "image needs %zu MiB. Lower --max-running or --max-context",
+                          tp.dev, free_b >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
+        return;
+    }
+    const int side = (int) std::sqrt((double) fit) * geo.patch * geo.merge;
+    basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, %zu MiB needed for "
+                      "%d image tokens. Estimated limit %d tokens (%dx%d square). Lower --max-running or --max-context",
+                      tp.dev, free_b >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
+}
+
+// Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked
+// missing meanwhile, and vis_detach gives each its expert back from RAM or the mapped experts file.
 bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
+    if (tp.active) {
+        if (vis_attached_tokens >= tokens) return true;
+        if (vis_attached_tokens > 0) vis_detach();
+        ba_join();
+        if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+        const basalt::core::OnDevice on_vis(tp.dev);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            e = std::string("device: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        const size_t bytes = vis_enc.arena_bytes((int) tokens);
+        void* buf = nullptr;
+        if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            e = "TP=2 dynamic vision: could not allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" +
+                std::to_string(tp.dev) + ". Lower --max-running or --max-context";
+            if (tokens > vision_geometry().min_tokens) e += " or use a smaller image";
+            return false;
+        }
+        std::string eerr;
+        if (!vis_enc.attach(buf, bytes, (int) tokens, eerr)) {
+            cudaFree(buf);
+            e = eerr.empty() ? "the encoder could not be placed" : eerr;
+            return false;
+        }
+        vis_tp_buf = buf;
+        vis_attached_tokens = tokens;
+        return true;
+    }
     if (pf_parts.empty()) { e = "the in-engine image encoder needs an expert cache"; return false; }
     if (vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
     // the encoder runs on the main card: make it current for the whole borrow, refill and table upload (the caller's
     // thread may have been left on a stage's device).  The stage cards are touched only by the res_upload below.
-    const aether::core::OnDevice on_main(0);
+    const basalt::core::OnDevice on_main(0);
     if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
@@ -258,9 +337,10 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     for (const PfPart& q : pf_parts)
         if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
     const uint64_t need = vis_enc.arena_bytes(tokens);
-    // The room: the main card's cache tail down to the first slot whose expert has no RAM copy to refill it from.  A
-    // layer split keeps only its own layers in this cache (the others' host_res values are another cache's slot
-    // numbers), so the floor is read over this card's rows alone.
+    // The room: prefer the main card's cache tail down to the first slot whose expert has no RAM copy (or the prompt
+    // path's loan), and fall back to the mapped experts file when the live cache holds the encode. A layer split keeps
+    // only its own layers in this cache (the others' host_res values are another cache's slot numbers), so the floor
+    // is read over this card's rows alone.
     std::vector<uint8_t> in_ram;
     if (srcp == &src && src.complement_ready()) {
         in_ram.resize(host_res.size());
@@ -273,39 +353,44 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     const size_t row1 = (size_t) std::max<int64_t>(0, p.le) * (size_t) g.n_expert;
     // The prompt path may hold no loan at all (a split's main card often keeps its own buffers), so `first` is -1 and
     // the whole tail down to the floor is lendable.
-    auto lendable = [&]() {
-        const int64_t floor = aether::program::image_lend_floor_rows(host_res, in_ram, p.cache->slots(), row0, row1);
-        const int64_t lend_first = p.first >= 0 ? p.first : p.cache->slots();
-        return p.cache->slots() - std::min<int64_t>(floor, lend_first);
+    const bool file_refill = srcp == &src;
+    auto lendable = [&](bool allow_file) {
+        const int64_t floor = basalt::program::image_lend_floor_rows(host_res, in_ram, p.cache->slots(), row0, row1);
+        return basalt::program::image_lend_room(p.cache->slots(), floor, p.first, allow_file);
     };
-    int64_t k = serve_loans::cache_slots_for(*p.cache, need), room = lendable();
-    if (k > room && kv_floor > 0 && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
+    auto need_kv_giveback = [&](int64_t need_slots, int64_t ram_room) {
+        return basalt::program::image_kv_giveback_needed(need_slots, p.cache->slots(), ram_room, host_res, in_ram,
+                                                         row0, row1, file_refill);
+    };
+    int64_t k = serve_loans::cache_slots_for(*p.cache, need), room = lendable(false);
+    if (need_kv_giveback(k, room) && kv_floor > 0 && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
         // The encoder is on CUDA0. Return only the backing beyond its sessions' live cells, then regrow
         // the cache after each trim so there is no need to touch a different card's KV or evict a conversation.
-        std::vector<aether::program::KvHold> holds;
+        std::vector<basalt::program::KvHold> holds;
         holds.reserve(vis_kv_holds.size());
         for (size_t b = 0; b < vis_kv_holds.size(); ++b) {
             auto& s = slot_state((int) b);
             const auto& hold = vis_kv_holds[b];
-            holds.push_back({aether::core::session_kv_cells(s),
+            holds.push_back({basalt::core::session_kv_cells(s),
                              std::min<int64_t>(s.max_cells, hold.positions + (hold.active ? kKvWindowCells : 0)),
                              hold.active});
         }
         int64_t given = 0;
-        for (const auto& [b, keep] : aether::program::kv_giveback_order(holds, o.batch > 0 ? 0 : kv_floor)) {
+        for (const auto& [b, keep] : basalt::program::kv_giveback_order(holds, o.batch > 0 ? 0 : kv_floor)) {
             auto& s = slot_state(b);
             if (!kv_release(s, keep, e)) return false;
-            given += holds[(size_t) b].backed - aether::core::session_kv_cells(s);
+            given += holds[(size_t) b].backed - basalt::core::session_kv_cells(s);
             // Per-expert slot sizes can vary, so both room and the required slot count depend on the live tail.
             k = serve_loans::cache_slots_for(*p.cache, need);
-            room = lendable();
-            if (k <= room) break;
+            room = lendable(false);
+            if (!need_kv_giveback(k, room)) break;
         }
         if (given > 0)
-            aether::log::info("aether serve", "image encoder: %lld spare KV cells given back for the encode", (long long) given);
+            basalt::log::info("basalt serve", "image encoder: %lld spare KV cells given back for the encode", (long long) given);
     }
-    if (k <= 0 || k > room) {
-        e = image_lend_refusal(k, room, need, p.cache->slots(), p.cache->bytes());
+    const int64_t usable = file_refill ? lendable(true) : room;
+    if (k <= 0 || k > usable) {
+        e = image_lend_refusal(k, usable, need, p.cache->slots(), p.cache->bytes());
         return false;
     }
     const int32_t first = (int32_t) (p.cache->slots() - k);
@@ -314,7 +399,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
             const size_t i = (size_t) (l * g.n_expert + ex);
             if (host_res[i] >= first) {
                 p.lent.emplace_back((int32_t) i, host_res[i]);
-                host_res[i] = aether::core::kNotResident;
+                host_res[i] = basalt::core::kNotResident;
             }
         }
     res_upload();
@@ -328,26 +413,36 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
-// the lent slots get their experts back from RAM, in the same slots, then the table goes up again
+// the lent slots get their experts back from RAM or the mapped file, in the same slots, then the table goes up again
 void Engine::vis_detach() {
+    if (tp.active) {
+        const basalt::core::OnDevice on_vis(tp.dev);
+        if (vis_attached_tokens > 0) vis_enc.detach();
+        if (vis_tp_buf != nullptr) {
+            cudaFree(vis_tp_buf);
+            vis_tp_buf = nullptr;
+        }
+        vis_attached_tokens = 0;
+        return;
+    }
     if (pf_parts.empty()) return;
     // the refill targets the main card's cache: its own device must be current while the copies are queued
-    const aether::core::OnDevice on_main(0);
+    const basalt::core::OnDevice on_main(0);
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
     std::string e;
     for (const auto& [i, slot] : p.lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
-        const int64_t nb = (int64_t) aether::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
+        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
         if (b == nullptr || !p.cache->fill_slot_queued(slot, b, e, nb)) {
-            aether::log::error("aether serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
+            basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
             return;
         }
         host_res[(size_t) i] = slot;
     }
     if (!p.lent.empty() && !p.cache->sync_queued(e)) {
-        aether::log::error("aether serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
+        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;
     }
     p.lent.clear();
@@ -356,8 +451,9 @@ void Engine::vis_detach() {
     res_upload();
 }
 
-bool Engine::vis_encode(const std::vector<float>& patches, aether::vision::Size sz, std::vector<float>& rows, std::string& e) {
+bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
+    const basalt::core::OnDevice on_vis(tp.active ? tp.dev : 0);
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
         return false;
@@ -369,25 +465,25 @@ bool Engine::vis_encode(const std::vector<float>& patches, aether::vision::Size 
 
 bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, aether::model::ImageGrid& grid) {
+Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
     if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
-    aether::vision::Image img;
+    basalt::vision::Image img;
     std::string err;
-    if (!aether::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
-    const aether::vision::Geometry geo = vision_geometry();
-    const aether::vision::Size sz = aether::vision::fit_size(img.w, img.h, geo);
+    if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
+    const basalt::vision::Geometry geo = vision_geometry();
+    const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
-    aether::vision::normalize_planar(aether::vision::to_canvas(img, sz), planar);
-    aether::vision::patchify(planar, sz, geo, patches);
+    basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);
+    basalt::vision::patchify(planar, sz, geo, patches);
     if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
     n_rows = (int) (rows.size() / (size_t) e_.g.n_embd);
-    grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge)};
+    grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};
     return {};
 }
 
 Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
     std::string err;
-    if (!e_.vis_encode(patches, aether::vision::Size{w, h}, rows, err)) return {Status::Error, err};
+    if (!e_.vis_encode(patches, basalt::vision::Size{w, h}, rows, err)) return {Status::Error, err};
     return {};
 }
 
@@ -396,10 +492,11 @@ void Session::images_done() {
     e_.vis_kv_holds.clear();
 }
 
-Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, aether::model::ImageGrid grid) {
+Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
+                                   const basalt::model::PrefillCallbacks&) {
     clear_drawn();
     reading_ = true;
     return e_.slot_embeddings(b_, rows, n_rows, pos, grid);
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

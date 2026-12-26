@@ -1,8 +1,8 @@
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
-namespace aether::models::qwen4exp::generate {
+namespace basalt::models::qwen4exp::generate {
 
 // A byte count in GiB with one decimal, rounded down (a safe limit must not round up past itself).
 std::string gib_text(uint64_t bytes) {
@@ -11,31 +11,47 @@ std::string gib_text(uint64_t bytes) {
     return buf;
 }
 
-// A start-ending failure: one `aether error:` line, which the server shows as the reason.  Returns the exit code.
+// A start-ending failure: one `basalt error:` line, which the server shows as the reason.  Returns the exit code.
 int fatal_start_error(const std::string& text) {
-    aether::log::error("aether", "%s", text.c_str());
+    basalt::log::error("basalt", "%s", text.c_str());
     return 1;
 }
-void checkpoint_parts(const aether::core::ModelGeometry& g, const aether::core::SessionState& ss,
+void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
                       const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts) {
     bytes = 0;
     parts.clear();
-    auto add = [&](const aether::core::SessionState& u) {
-        bytes += aether::core::conversation_checkpoint_bytes(u, g);
-        aether::core::ConversationStateSizes z;
+    auto add = [&](const basalt::core::SessionState& u) {
+        bytes += basalt::core::conversation_checkpoint_bytes(u, g);
+        basalt::core::ConversationStateSizes z;
         std::string ze;
-        const bool known = aether::core::conversation_session_sizes(g, u, z, ze);
-        parts.push_back(known && z.gdn >= aether::core::CheckpointBytes::allocator_type::kMinBytes ? (uint64_t) z.gdn : 0);
+        const bool known = basalt::core::conversation_session_sizes(g, u, z, ze);
+        parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes ? (uint64_t) z.gdn : 0);
     };
     add(ss);
     for (const auto& st : stages) add(st->ss);
+}
+
+bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
+                std::set<std::string>& skip, std::string& err) {
+    if (!basalt::core::NativeDense::served_names(shards, true, skip, err)) return false;
+    // the projections the pack holds as int8 copies are served from those (meta.dense_i8; an int8-only pack has no GGUF
+    // blocks for them)
+    if (const basalt::core::Json* di = meta.get("dense_i8"))
+        if (const basalt::core::Json* t = di->get("tensors"))
+            for (const auto& kv : t->members)
+                if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
+    skip.insert("output.weight");
+    // a PLE key the dense index holds in BF16 stays in the arena
+    if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack, skip, err)) return false;
+    skip.insert("token_embd.weight");
+    return true;
 }
 
 // " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 std::string vram_free_note() {
     (void) cudaGetLastError();
     size_t free_b = 0, total_b = 0;
-    if (aether::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
         return {};
     }
@@ -46,10 +62,10 @@ std::string vram_free_note() {
 }
 
 /// Calls `f` with the tensor name of every row of a pack index (the first field of each non-comment line).
-bool for_each_index_name(const aether::core::FileRange& index, const std::function<void(const std::string&)>& f) {
+bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f) {
     std::vector<uint8_t> raw;
     std::string err;
-    if (!aether::core::read_range(index, raw, err)) return false;
+    if (!basalt::core::read_range(index, raw, err)) return false;
     const std::string text(raw.begin(), raw.end());
     size_t at = 0;
     while (at < text.size()) {
@@ -104,9 +120,9 @@ int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap) {
 // same.  `how` (when given) says which, for the log; 0 when neither can say.
 double link_gbps(bool reproducible, std::string* how) {
     if (!reproducible) {
-        if (how == nullptr) return aether::core::probe_h2d_gbps();
+        if (how == nullptr) return basalt::core::probe_h2d_gbps();
         std::string bursts;
-        const double gbps = aether::core::probe_h2d_gbps(&bursts);
+        const double gbps = basalt::core::probe_h2d_gbps(&bursts);
         *how = "best of " + bursts;
         return gbps;
     }
@@ -117,7 +133,7 @@ double link_gbps(bool reproducible, std::string* how) {
         cudaGetLastError();
         return 0.0;
     }
-    return aether::core::device_rates(dev).link_bytes * kCopyShare / 1e9;
+    return basalt::core::device_rates(dev).link_bytes * kCopyShare / 1e9;
 }
 
 

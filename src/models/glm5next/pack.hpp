@@ -1,18 +1,18 @@
-// src/models/glm5next/pack.hpp - the glm5-next .aether pack as the loader sees it: geometry, the tensor table and the
+// src/models/glm5next/pack.hpp - the glm5-next .basalt pack as the loader sees it: geometry, the tensor table and the
 // routed-experts layout, all read from the pack's meta section. The meta.geometry object carries the whole `glm5-next.*`
 // GGUF block with the prefix stripped, so the keys read as "block_count", "attention.indexer.kpool", and so on. The
 // drafter (next-n) block's tensors live under the mtp/* sections, laid out like the main ones; the first
 // leading_dense_block_count model layers have no routed experts. There is no Engram in this architecture.
 #pragma once
 
-#include "aether/core/model_file.hpp"
+#include "basalt/core/model_file.hpp"
 
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 struct Geometry {
     int n_layers = 0;          ///< blocks incl. the drafter
@@ -92,4 +92,4 @@ struct Pack {
 /// Opens the pack and fills `p`. False with `err` when it is not a glm5-next pack or is malformed.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

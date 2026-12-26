@@ -1,7 +1,7 @@
 // src/models/glm5next/cache.cpp - the cache sizing formulas.
 #include "models/glm5next/cache.hpp"
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 CacheDims cache_dims(const Geometry& g) {
     CacheDims d;
@@ -43,4 +43,4 @@ uint64_t cache_bytes(const CacheDims& d, uint64_t context, int n_seq) {
     return (uint64_t) n_seq * per_seq * sizeof(float);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

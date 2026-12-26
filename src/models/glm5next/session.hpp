@@ -5,7 +5,7 @@
 // owns everything the forward needs so plan() can hand a ready session to the engine.
 #pragma once
 
-#include "aether/model/adapter.hpp"
+#include "basalt/model/adapter.hpp"
 #include "models/glm5next/cache_buf.hpp"
 
 #include <cuda_runtime.h>
@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 class GlmModel;
 class GlmForward;
@@ -130,4 +130,4 @@ private:
 std::unique_ptr<model::ModelSession> make_session_impl(GlmModel& model, const CacheDims& dims,
                                                        uint64_t context, int n_seq, std::string& err);
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

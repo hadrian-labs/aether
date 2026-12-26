@@ -1,10 +1,11 @@
-// src/program/host_rates.cpp - see include/aether/program/host_rates.hpp.
-#include "aether/program/host_rates.hpp"
+// src/program/host_rates.cpp - see include/basalt/program/host_rates.hpp.
+#include "basalt/program/host_rates.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -12,10 +13,10 @@
 #include <sstream>
 #include <thread>
 
-#include "aether/platform/cpu.hpp"
-#include "aether/platform/memory.hpp"
+#include "basalt/platform/cpu.hpp"
+#include "basalt/platform/memory.hpp"
 
-namespace aether::program {
+namespace basalt::program {
 
 namespace {
 constexpr size_t kBytes = 2ull << 30;
@@ -89,4 +90,32 @@ std::vector<std::pair<std::string, double>> parse_link_rates(const std::string& 
     return out;
 }
 
-}  // namespace aether::program
+std::vector<std::string> parse_integrated_devices(const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream w(line);
+        std::string tag, bus, extra;
+        if (!(w >> tag >> bus) || tag != "integrated" || (w >> extra)) continue;
+        const auto is_hex = [](unsigned char c) { return std::isxdigit(c) != 0; };
+        const size_t first_colon = bus.find(':');
+        if (first_colon == std::string::npos) continue;
+        bool valid_bus = true;
+        for (size_t pos = 0; pos <= bus.size();) {
+            const size_t next = bus.find(':', pos);
+            const size_t end = next == std::string::npos ? bus.size() : next;
+            if (!std::any_of(bus.begin() + (std::ptrdiff_t) pos, bus.begin() + (std::ptrdiff_t) end, is_hex)) {
+                valid_bus = false;
+                break;
+            }
+            if (next == std::string::npos) break;
+            pos = next + 1;
+        }
+        if (!valid_bus) continue;
+        const std::string k = normalize_bus_id(bus);
+        if (!k.empty() && std::find(out.begin(), out.end(), k) == out.end()) out.push_back(k);
+    }
+    return out;
+}
+
+}  // namespace basalt::program

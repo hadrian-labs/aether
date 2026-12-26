@@ -1,17 +1,18 @@
 // src/models/qwen4exp/serve/prompt_split.cpp - request prompt_split operations.
-#include "aether/core/gpu_mem_info.hpp"
-#include "aether/core/device_copy.hpp"
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
+#include "slot_read.hpp"
 
-namespace aether::models::qwen4exp::serve {
+namespace basalt::models::qwen4exp::serve {
 
 PromptRead::SplitPlan PromptRead::split_plan(int64_t a0, int64_t b0, const char* no_split) {
     SplitPlan plan;
     if (!rt_.split_ready) return plan;   // (the start line said why)
     // every part longer than a chunk that is not read across says why, with its numbers
     auto decline = [&](const std::string& why) {
-        aether::log::info("aether serve", "prompt split: %lld tokens read on CUDA0 (%s)", (long long) (b0 - a0),
+        basalt::log::info("basalt serve", "prompt split: %lld tokens read on CUDA0 (%s)", (long long) (b0 - a0),
                           why.c_str());
     };
     const char* skip = no_split != nullptr ? no_split : nullptr;
@@ -37,15 +38,15 @@ PromptRead::SplitPlan PromptRead::split_plan(int64_t a0, int64_t b0, const char*
     for (int k = 1; k < stages; ++k) {
         PromptStage& st = *rt_.pstages[(size_t) (stages - 1 - k)];
         const int64_t l1 = k + 1 < stages ? cuts[(size_t) k] : rt_.g.n_layers;
-        const aether::core::OnDevice on(st.dev);
+        const basalt::core::OnDevice on(st.dev);
         uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
         if (!rt_.split_region(st, b0 + 64, pr.chunk, cuts[(size_t) k - 1], l1, w_at, s_at, b_at)) {
-            aether::log::info("aether serve", "prompt split: %lld tokens do not fit CUDA%d's slots; read on CUDA0",
+            basalt::log::info("basalt serve", "prompt split: %lld tokens do not fit CUDA%d's slots; read on CUDA0",
                               (long long) (b0 - a0), st.dev);
             return plan;
         }
     }
-    aether::log::info("aether serve", "prompt split: %lld tokens read across, %s", (long long) (b0 - a0),
+    basalt::log::info("basalt serve", "prompt split: %lld tokens read across, %s", (long long) (b0 - a0),
                       rt_.split_layers_text(stages, cuts).c_str());
     plan.chunk = pr.chunk;
     plan.head = pr.head;
@@ -80,9 +81,9 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         run.push_back(st);
     }
     PromptStage& last = *run.back();
-    std::vector<aether::prefill::PrefillStats> st0;
+    std::vector<basalt::prefill::PrefillStats> st0;
     for (PromptStage* st : run) st0.push_back(st->sp.stats());
-    const aether::prefill::PrefillStats sm0 = rt_.sp.stats();
+    const basalt::prefill::PrefillStats sm0 = rt_.sp.stats();
     // the tiers' swaps land first: no copy may still write a slot a stage takes
     for (PromptStage* st : run) {
         st->tier->apply_pending(true);
@@ -91,7 +92,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     }
     auto give_back_now = [&](PromptStage& st) {
         std::string ge;
-        const aether::core::OnDevice on(st.dev);
+        const basalt::core::OnDevice on(st.dev);
         (void) cudaDeviceSynchronize();
         (void) cudaGetLastError();
         (void) (st.tier->give_back(st.lent, ge) && st.tier->give_back_wait(st.lent, ge));
@@ -101,8 +102,8 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     };
     for (PromptStage* stp : run) {
         PromptStage& st = *stp;
-        const aether::core::OnDevice on(st.dev);
-        const aether::core::ExpertCache& pc = st.tier->cache();
+        const basalt::core::OnDevice on(st.dev);
+        const basalt::core::ExpertCache& pc = st.tier->cache();
         uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
         if (st.l0 >= st.l1 || !rt_.split_region(st, b0 + 64, chunk, st.l0, st.l1, w_at, s_at, b_at)) {
             e = "prompt split: too few tier slots for the prompt";
@@ -118,11 +119,11 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         }
         if (st.tier_at == 0) rt_.peer_due_lent(st.lent);
         st.buf = base + (pc.slot_offsets() ? (size_t) pc.slot_offsets()[first]
-                                           : (size_t) first * aether::kernels::cpu::expert_layout().max_blob);
+                                           : (size_t) first * basalt::kernels::cpu::expert_layout().max_blob);
         st.buf_bytes = (uint64_t) (s_at - st.buf);
         // the stage's experts in the tier: its layers' that kept their slots
         const std::vector<int32_t>& r = st.tier->residency();
-        std::fill(st.res.begin(), st.res.end(), aether::core::kNotResident);
+        std::fill(st.res.begin(), st.res.end(), basalt::core::kNotResident);
         std::copy(r.begin() + (std::ptrdiff_t) (st.l0 * rt_.g.n_expert), r.begin() + (std::ptrdiff_t) (st.l1 * rt_.g.n_expert),
                   st.res.begin() + (std::ptrdiff_t) (st.l0 * rt_.g.n_expert));
         if (cudaMemcpyAsync(w_at, st.image, (size_t) st.image_bytes, cudaMemcpyHostToDevice, st.stream) !=
@@ -131,16 +132,16 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             give_back_all();
             return false;
         }
-        aether::core::prompt_session_clear(st.ss, rt_.g, (void*) st.stream);
+        basalt::core::prompt_session_clear(st.ss, rt_.g, (void*) st.stream);
     }
     // a part after the start of the context: each stage's layers' state so far, every cell (after the clear),
     // all cards at once
     if (a0 > 0) {
         bool ok = true;
         for (PromptStage* st : run) {
-            const aether::core::OnDevice on(st->dev);
+            const basalt::core::OnDevice on(st->dev);
             ok = ok && cudaStreamSynchronize(st->stream) == cudaSuccess &&
-                 aether::core::session_copy_state(st->ss, *view, rt_.g, st->l0, st->l1, 0, a0,
+                 basalt::core::session_copy_state(st->ss, *view, rt_.g, st->l0, st->l1, 0, a0,
                                                   [&](void* d, const void* sr, uint64_t nb) {
                                                       return st->state_in.copy(d, sr, nb, e);
                                                   }, e,
@@ -158,7 +159,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     // (relayout waits for the stream: the weights and the session are in place after it); each stage runs alone
     // until the chain is set below
     for (PromptStage* st : run) {
-        const aether::core::OnDevice on(st->dev);
+        const basalt::core::OnDevice on(st->dev);
         st->sp.set_stage(st->l0, st == &last ? -1 : st->l1, nullptr);
         if (!st->sp.relayout(chunk, st->buf, st->buf_bytes, e)) {
             give_back_all();
@@ -186,7 +187,9 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     // came in (the card before writes it again two chunks later, and not at all for the last); after its last
     // chunk, every stage's state to the main session and the slots' experts back, while the main card reads
     // its own last chunk
-    const int64_t first_cell = rt_.mtp_on ? std::max<int64_t>(0, rt_.mtp.first_needed()) : INT64_MAX;
+    const int owner = rt_.mtp_store_for_slot(slot_);
+    const int64_t first_needed = rt_.mtp.prompt_first_needed(this->last + 1);
+    const int64_t first_cell = rt_.mtp_on ? std::max<int64_t>(0, first_needed) : INT64_MAX;
     bool given = false;
     int64_t given_at = -1;   // the cell the stages' state came back up to
     double ms_copy = 0;
@@ -206,7 +209,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             at += cl[i];
         }
     }
-    const aether::prefill::Prefill& before_last = run.size() >= 2 ? run[run.size() - 2]->sp : rt_.sp;
+    const basalt::prefill::Prefill& before_last = run.size() >= 2 ? run[run.size() - 2]->sp : rt_.sp;
     const int64_t aside_rows = std::max<int64_t>(0, before_last.hand_rows() - chunk);
     int aside_buf = 0;
     int64_t aside_at = 0;
@@ -222,7 +225,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         const auto tc = Clock::now();
         bool ok = true;
         for (PromptStage* st : run)
-            ok = ok && aether::core::session_copy_state(*view, st->ss, rt_.g, st->l0, st->l1, a0, c_end,
+            ok = ok && basalt::core::session_copy_state(*view, st->ss, rt_.g, st->l0, st->l1, a0, c_end,
                                                         [&](void* d, const void* sr, uint64_t nb) {
                                                             return st->state_back.copy(d, sr, nb, ce);
                                                         }, ce,
@@ -259,7 +262,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
             float* h = before_last.hand_buffer(aside_buf);
             const int64_t nr = std::min(aside_rows - aside_at, T - r);
             float* dst = h == nullptr ? nullptr : h + (size_t) (chunk + aside_at) * HCN;
-            if (dst == nullptr || aether::core::device_copy(dst, R_rows + (size_t) r * HCN, (size_t) nr * HCN * sizeof(float),
+            if (dst == nullptr || basalt::core::device_copy(dst, R_rows + (size_t) r * HCN, (size_t) nr * HCN * sizeof(float),
                                              cudaMemcpyDeviceToHost) != cudaSuccess) {
                 ce = "prompt split: reading the draft layer's rows back failed";
                 return false;
@@ -271,7 +274,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         }
         if (r0 < T && p0 >= in_place_from) {
             float* h = const_cast<float*>(last.sp.hand_in());
-            if (h == nullptr || aether::core::device_copy(h + (size_t) r0 * HCN, R_rows + (size_t) r0 * HCN,
+            if (h == nullptr || basalt::core::device_copy(h + (size_t) r0 * HCN, R_rows + (size_t) r0 * HCN,
                                            (size_t) (T - r0) * HCN * sizeof(float),
                                            cudaMemcpyDeviceToHost) != cudaSuccess) {
                 ce = "prompt split: reading the draft layer's rows back failed";
@@ -285,8 +288,8 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         const int64_t done = p0 + T;
         last_end.store(done);
         if (progress_) progress_(done);
-        aether::core::progress_at("reading the prompt (batched), done up to token", done);
-        aether::core::progress_beat();
+        basalt::core::progress_at("reading the prompt (batched), done up to token", done);
+        basalt::core::progress_beat();
         return true;
     };
     bool ok = rt_.sp.run(ids + a0, n_tok, a0, e);   // (waits for every stage's chunks)
@@ -306,11 +309,11 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     }
     // KV streaming: the stages wrote their layers' host copies, so a block resident before may be stale
     if (given && rt_.g.n_qsa_layers() > 0 && view->qsa_states[view->qsa_primary()].kv_mode == 1) {
-        const aether::core::OnDevice on0(0);
+        const basalt::core::OnDevice on0(0);
         const int64_t I = std::max<int64_t>(rt_.g.qsa_interval, 1);
         for (PromptStage* st : run)
             for (int64_t q = st->l0 / I; q < st->l1 / I; ++q)
-                aether::kernels::kv_stream_reset(view->qsa_states[q].map, nullptr);
+                basalt::kernels::kv_stream_reset(view->qsa_states[q].map, nullptr);
         if (cudaStreamSynchronize(nullptr) != cudaSuccess && ok) {
             ok = false;
             e = "prompt split: resetting the streamed K/V's residency";
@@ -331,11 +334,8 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         if (!ok || !rt_.mtp_on) break;
         std::vector<int32_t> nxt((size_t) rl.n);
         for (int64_t t = 0; t < rl.n; ++t) nxt[(size_t) t] = (int32_t) ids[(size_t) (rl.cell0 + t + 1)];
-        // into the store the slot decodes from, as the kept chunk's rows go (PromptRead::on_chunk)
-        const int owner = rt_.mtp_store_for_slot(slot_);
-        const int64_t first_needed = rt_.mtp.prompt_first_needed(this->last + 1);
-        const bool batched = rt_.sp.draft_kv(rt_.mtp, owner, first_needed, rl.rows, nxt.data(), rl.n, rl.cell0, e);
-        ok = e.empty() && (batched || rt_.mtp.prefill_store(owner, rl.rows, nxt.data(), rl.n, rl.cell0, e, first_needed));
+        ok = prompt_draft_kv_write(rt_.sp, rt_.mtp, owner, first_needed, rl.rows, nxt.data(), rl.n, rl.cell0, e,
+                                   rt_.vis_sel_off_, [&](int32_t off) { rt_.vis_table_shift(off); });
     }
     relays.clear();
     const double ms_draft = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
@@ -349,7 +349,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     {
         const bool issued = refill_issue.valid() && refill_issue.get();
         for (PromptStage* st : run) {
-            const aether::core::OnDevice on(st->dev);
+            const basalt::core::OnDevice on(st->dev);
             std::string ge;
             if (!st->lent.empty() && !(ok && issued && st->tier->give_back_wait(st->lent, ge)))
                 give_back_now(*st);   // stopped early: nothing of the stage may still write the slots
@@ -360,15 +360,15 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     if (!rt_.drive.d.usage.empty())
         for (PromptStage* st : run) st->sp.route_hist_take(rt_.split_hist, rt_.split_hist_tokens);
     if (!ok) return false;
-    const aether::prefill::PrefillStats& sm1 = rt_.sp.stats();
+    const basalt::prefill::PrefillStats& sm1 = rt_.sp.stats();
     std::string where, cards;
     for (size_t k = 0; k < run.size(); ++k) {
         const PromptStage& st = *run[k];
-        const aether::prefill::PrefillStats& st1 = st.sp.stats();
+        const basalt::prefill::PrefillStats& st1 = st.sp.stats();
         size_t pfree = 0, ptotal = 0;
         {
-            const aether::core::OnDevice on(st.dev);
-            if (aether::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) (void) cudaGetLastError();
+            const basalt::core::OnDevice on(st.dev);
+            if (basalt::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) (void) cudaGetLastError();
         }
         char b[256];
         std::snprintf(b, sizeof b, "%s%lld on CUDA%d, layers %lld-%lld", k ? ", " : "",
@@ -379,7 +379,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                       (long long) (st1.experts_streamed - st0[k].experts_streamed), pfree >> 20);
         cards += b;
     }
-    aether::log::info("aether serve", "prompt split: %lld tokens in chunks of %lld (%s), %.0f ms (setup %.1f, stages "
+    basalt::log::info("basalt serve", "prompt split: %lld tokens in chunks of %lld (%s), %.0f ms (setup %.1f, stages "
                          "%.0f, state back %.0f, draft rows %.0f); %sCUDA0 %.0f ms, %lld streamed",
                       (long long) n_tok, (long long) chunk, where.c_str(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), ms_setup, ms_stages,
@@ -393,14 +393,14 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                                          st.sp.stats().ms_total - st0[0].ms_total)) {
             if (rt_.split_tuner.cut() >= rt_.g.n_layers)
-                aether::log::info("aether serve", "prompt split: off for subsequent reads (was layer %d; CUDA0 alone is faster)",
+                basalt::log::info("basalt serve", "prompt split: off for subsequent reads (was layer %d; CUDA0 alone is faster)",
                                   from);
             else
-                aether::log::info("aether serve", "prompt split: the next read's stage starts at layer %d (was %d)",
+                basalt::log::info("basalt serve", "prompt split: the next read's stage starts at layer %d (was %d)",
                                   rt_.split_tuner.cut(), from);
         }
     }
     return true;
 }
 
-}  // namespace aether::models::qwen4exp::serve
+}  // namespace basalt::models::qwen4exp::serve

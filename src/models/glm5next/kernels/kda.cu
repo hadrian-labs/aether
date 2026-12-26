@@ -12,7 +12,7 @@
 
 #include <type_traits>
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 namespace {
 
 constexpr int kMaxDk = 256;
@@ -156,4 +156,4 @@ void kda_step(const float* state, const float* q, const float* k, const float* v
     kda_step_kernel<<<n_heads, threads, 0, stream>>>(const_cast<float*>(state), q, k, v, g, beta, out, dk, dv);
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

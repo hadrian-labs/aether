@@ -1,19 +1,19 @@
 #include "experts.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/models/qwen4exp/prefill/moe_fused.hpp"
-#include "aether/models/qwen4exp/prefill/moe_fused_iq.hpp"
-#include "aether/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include <algorithm>
 #include <cmath>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::fused() {
     if (static bool said = false; !said) {
         said = true;
-        aether::log::info("aether", "prompt experts on the fused int8 kernels");
+        basalt::log::info("basalt", "prompt experts on the fused int8 kernels");
     }
     // the layer's input to int8 once per token; the rows of each expert from the router's ids
     if (fused_nat) fused::quantize_act_native(m.mixed32(T, m.cs), T, N, m.Xq, m.cs);
@@ -53,19 +53,19 @@ bool Prefill::Run::Chunk::Experts::fused() {
         b.e1 = e;
         if (k > k0) {
             // one copy stream, in order: the batch's last blob covers the others
-            wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         if (fused_nat) {
             const auto& f = lay.fmt[(size_t) l];
-            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, f.up_type, f.up_row};
+            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, f.up_type,
+                                       f.up_row, (int) f.n_embd, (int) f.n_ff};
             fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                   m.Dm, m.cs);
         } else {
             fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
         }
         for (size_t kk = k0; kk < k; ++kk) {
-            cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
+            if (!chunk.record_used((int) (kk % (size_t) m.ring), m.cs)) return false;
             m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
         }
         if (k > k0) {
@@ -76,4 +76,4 @@ bool Prefill::Run::Chunk::Experts::fused() {
     return true;
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

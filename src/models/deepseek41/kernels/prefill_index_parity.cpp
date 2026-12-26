@@ -1,6 +1,6 @@
 // Parity test of the batched prompt index side (gemm_bf16, kv_window_stage, compress_batch, indexer_select_batch)
 // against the decode-width kernels at the real geometry, plus microbench lines.
-#include "aether/models/deepseek41/prefill_index.hpp"
+#include "basalt/models/deepseek41/prefill_index.hpp"
 #include "test_util.hpp"
 
 #include <cuda_fp16.h>
@@ -9,7 +9,7 @@
 #include <set>
 
 using namespace dstest;
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 

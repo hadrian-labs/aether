@@ -18,9 +18,9 @@ void check(bool cond, const char* msg) {
 }  // namespace
 
 int main() {
-    using namespace aether::models::ernie55::ctxp;
-    using aether::core::kElasticKvBase;
-    using aether::core::kElasticKvBaseBatch;
+    using namespace basalt::models::ernie55::ctxp;
+    using basalt::core::kElasticKvBase;
+    using basalt::core::kElasticKvBaseBatch;
 
     // ERNIE-5.5-Flash geometry: 37 HCA (ratio 128, head_dim 512) + 6 MLA-DSA (kv_lora 512, rope 64, idx 128).
     constexpr int n_hca = 37, n_dsa = 6, hca_ratio = 128, hca_dim = 512, kv_lora = 512, rope = 64, idx = 128;
@@ -59,6 +59,13 @@ int main() {
     const int64_t expected_c1 = std::min<int64_t>(kMax, kElasticKvBaseBatch + (int64_t) (spare[1] / cells[1]));
     check(ceil1 == expected_c1, "split_ceiling matches tighter card (Card 1)");
     check(ceil1 == kMax, "2 GiB spare on Card 1 (4 DSA fp8 layers = ~724 MiB @ 262K) reaches full 262K");
+
+    // 6. The MLA-DSA positions a start backs or holds (startup_positions): the sessions' bases with --kv-pool on, every
+    // session's whole context with full, N tokens model-wide (at most full), never below the bases.
+    check(startup_positions(kMax, 1, 0) == kElasticKvBase && startup_positions(kMax, 2, 0) == 2 * kElasticKvBaseBatch, "on: the bases");
+    check(startup_positions(kMax, 2, basalt::core::kKvFloorFull) == 2 * kMax, "full: every session at the whole context");
+    check(startup_positions(kMax, 2, 300000) == 300000 && startup_positions(kMax, 2, 1000000) == 2 * kMax, "N: model-wide, at most full");
+    check(startup_positions(kMax, 2, 100) == 2 * kElasticKvBaseBatch, "N below the bases holds the bases");
 
     // Tighter spare (300 MiB on Card 1) limits ceiling below 262K.
     const double tight[2] = {4.0 * (double) (1ull << 30), 300.0 * 1048576.0};

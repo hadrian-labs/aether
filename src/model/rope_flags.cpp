@@ -1,29 +1,14 @@
-// src/model/rope_flags.cpp - see aether/model/rope_flags.hpp.
-#include "aether/model/rope_flags.hpp"
+// src/model/rope_flags.cpp - see basalt/model/rope_flags.hpp.
+#include "basalt/model/rope_flags.hpp"
 
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/log.hpp"
-#include "aether/model/flags.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/log.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
-namespace aether::model {
-
-bool parse_rope_flag(const std::string& a, FlagArgs& args, RopeFlags& r) {
-    if (a == "--rope-scaling") r.type = args.next("--rope-scaling");
-    else if (a == "--rope-scale") r.scale = std::atof(args.next("--rope-scale"));
-    else if (a == "--rope-freq-base") r.freq_base = std::atof(args.next("--rope-freq-base"));
-    else if (a == "--rope-freq-scale") r.freq_scale = std::atof(args.next("--rope-freq-scale"));
-    else if (a == "--yarn-orig-ctx") r.orig_ctx = std::atof(args.next("--yarn-orig-ctx"));
-    else if (a == "--yarn-ext-factor") r.ext_factor = std::atof(args.next("--yarn-ext-factor"));
-    else if (a == "--yarn-attn-factor") r.attn_factor = std::atof(args.next("--yarn-attn-factor"));
-    else if (a == "--yarn-beta-fast") r.beta_fast = std::atof(args.next("--yarn-beta-fast"));
-    else if (a == "--yarn-beta-slow") r.beta_slow = std::atof(args.next("--yarn-beta-slow"));
-    else return false;
-    return true;
-}
+namespace basalt::model {
 
 std::string rope_flag_words(const RopeFlags& r) {
     const RopeFlags d;
@@ -41,26 +26,26 @@ std::string rope_flag_words(const RopeFlags& r) {
 // start here rather than becoming a NaN angle in a rotation.
 std::optional<int> check_rope_flags(const RopeFlags& r, const char* area) {
     if (!r.type.empty() && r.type != "none" && r.type != "linear" && r.type != "yarn") {
-        aether::log::error(area, "--rope-scaling must be none, linear or yarn (got '%s')", r.type.c_str());
+        basalt::log::error(area, "--rope-scaling must be none, linear or yarn (got '%s')", r.type.c_str());
         return 2;
     }
-    // every knob FINITE first: `atof("nan")` is NaN, and a NaN passes every range comparison below
+    // every knob FINITE first: a NaN passes every range comparison below
     for (const double v : {r.scale, r.freq_base, r.freq_scale, r.orig_ctx, r.ext_factor, r.attn_factor, r.beta_fast, r.beta_slow})
         if (!std::isfinite(v)) {
-            aether::log::error(area, "a rope scaling knob is not a finite number (%g)", v);
+            basalt::log::error(area, "a rope scaling knob is not a finite number (%g)", v);
             return 2;
         }
     // 0 is the absent default; an explicit factor must extend, not shrink
     if (r.scale != 0 && r.scale < 1.0) {
-        aether::log::error(area, "--rope-scale %g must be >= 1 (it extends the context, not shrinks it)", r.scale);
+        basalt::log::error(area, "--rope-scale %g must be >= 1 (it extends the context, not shrinks it)", r.scale);
         return 2;
     }
     if (r.freq_base != 0 && r.freq_base <= 1.0) {
-        aether::log::error(area, "--rope-freq-base must be a base above 1 (0 = the model's)");
+        basalt::log::error(area, "--rope-freq-base must be a base above 1 (0 = the model's)");
         return 2;
     }
     if (r.freq_scale < 0 || r.orig_ctx < 0 || r.ext_factor < -1.0 || r.attn_factor <= 0 || r.beta_fast <= 0 || r.beta_slow <= 0) {
-        aether::log::error(area, "invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
+        basalt::log::error(area, "invalid rope scaling knob (see usage: --yarn-ext-factor <0 = auto, "
                                  "--yarn-orig-ctx 0 = default, the rest positive)");
         return 2;
     }
@@ -111,7 +96,7 @@ bool resolve_rope_scaling(const RopeFlags& f, const RopeKeys& k, int64_t max_con
         c.freq_base = base;
         c.orig_ctx = orig;
         if (knobs)
-            aether::log::info(area, "note: no rope scaling is active (none), so --rope-scale, --rope-freq-scale and the "
+            basalt::log::info(area, "note: no rope scaling is active (none), so --rope-scale, --rope-freq-scale and the "
                                     "--yarn-* knobs have no effect");
     }
     // the resolved config as a whole, with the one rule every rotation site also applies: the ranges cannot see a model
@@ -126,17 +111,17 @@ bool resolve_rope_scaling(const RopeFlags& f, const RopeKeys& k, int64_t max_con
     }
     out = c;
     if (c.type == RST::None) return true;
-    aether::log::info(area, "rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), --max-context %lld "
+    basalt::log::info(area, "rope scaling %s, factor %.6g (freq_scale %.6g, base %.6g, mscale %.6f), --max-context %lld "
                             "against a trained context of %.0f", c.type == RST::YaRN ? "yarn" : "linear", c.factor,
                       c.freq_scale(), c.freq_base, c.mscale(), (long long) max_context, c.orig_ctx);
     if ((double) max_context <= c.orig_ctx)
-        aether::log::info(area, "note: the context is within the trained %.0f - no position needs the extension, and the "
+        basalt::log::info(area, "note: the context is within the trained %.0f - no position needs the extension, and the "
                                 "resolved scaling still applies to every angle", c.orig_ctx);
     // only when there IS a magnitude correction: YaRN's log term (ext_factor != 0) or an explicit --yarn-attn-factor
     if (c.mscale() != 1.0)
-        aether::log::info(area, "note: the %s magnitude correction scales cos and sin by %.6f at every position",
+        basalt::log::info(area, "note: the %s magnitude correction scales cos and sin by %.6f at every position",
                           c.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", c.mscale());
     return true;
 }
 
-}  // namespace aether::model
+}  // namespace basalt::model

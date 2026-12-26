@@ -1,27 +1,27 @@
 #include "state.hpp"
 #include "layout.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/models/qwen4exp/decode/layout.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q4.hpp"
-#include "aether/models/qwen4exp/decode/layer.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/models/qwen4exp/kernels/verify_kernels.hpp"
-#include "aether/models/qwen4exp/kernels/hc_fp8_mix.hpp"
-#include "aether/models/qwen4exp/prefill/gemm.hpp"
-#include "aether/models/qwen4exp/prefill/moe_fused.hpp"
-#include "aether/prefill/moe_mmq.hpp"
-#include "aether/prefill/moe_fp4.hpp"
-#include "aether/core/peer_experts.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
 #include <memory>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed, const float* R_rows,
@@ -36,7 +36,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         kv.kv_hybrid || mtp.device() != m.device)
         return false;
     const auto t0 = Clock::now();
-    const core::ModelGeometry& g = *m.g;
+    // MTP runs unsharded on rank 0 with its own full KV-head geometry even when Prefill holds TP-halved `m.g`.
+    const core::ModelGeometry& g = mtp.geometry() != nullptr ? *mtp.geometry() : *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
     constexpr int64_t kHcFp8MaxT = 512;   // hc_fp8_mix_read's widest window
@@ -48,8 +49,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
     // the hc matrices: the pack's FP8 rows (hc_fp8, read by the drafter's own FP8 read), else BF16
     const uint16_t* w_dn = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_down.weight");
     const uint16_t* w_up = mtp.tensor_hc("attn_hyper_connection.input_mix_weight_up.weight");
-    const bool f8 = aether::kernels::hc_fp8_mix_has(w_dn);
-    if (f8 != aether::kernels::hc_fp8_mix_has(w_up)) return false;   // one FP8 and one BF16 matrix: no read takes both
+    const bool f8 = basalt::kernels::hc_fp8_mix_has(w_dn);
+    if (f8 != basalt::kernels::hc_fp8_mix_has(w_up)) return false;   // one FP8 and one BF16 matrix: no read takes both
     const uint16_t* w_inj = f8 ? mtp.tensor_bf16("attn_hyper_connection.block_inject_weight.weight") : nullptr;
     const void* w_k = mtp.tensor_q8("self_attn.k_proj.weight");
     const void* w_v = mtp.tensor_q8("self_attn.v_proj.weight");
@@ -72,7 +73,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
     if (kv.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
-        B = std::min<int64_t>(B, ((kv.n_slots - 1) * aether::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+        B = std::min<int64_t>(B, ((kv.n_slots - 1) * basalt::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
     if (B < 64) return false;
     uint8_t* q = m.region;
     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
@@ -101,7 +102,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
     if (!mtp.kv_state_for_store(store_id, stp, err)) return false;
     if (!mtp.idle(err)) return false;   // wait for the drafter's store copies before the prompt stream writes
     core::QsaState& st = *stp;
-    aether::kernels::QsaShapes s = aether::kernels::qsa_real_shapes();
+    basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
@@ -143,7 +144,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
             const auto* scales = (const float*) (codes + wemb->codes_bytes);
             const auto* offsets = wemb->has_offset ? (const float*) (codes + wemb->codes_bytes + wemb->scales_bytes)
                                                    : nullptr;
-            aether::kernels::embedding_gather_dev(codes, scales, offsets, tok, (int) nb, wemb->ne0, wemb->code_bits,
+            basalt::kernels::embedding_gather_dev(codes, scales, offsets, tok, (int) nb, wemb->ne0, wemb->code_bits,
                                                   wemb->code_bias, wemb->group_elems,
                                                   (uint64_t) (wemb->ne0 / (8 / wemb->code_bits)),
                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), emb, m.cs);
@@ -155,13 +156,13 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         rms_rows(hn, w_nh, nb, HCN, HCN, EPS, m.cs);
         if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden
-        aether::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
+        basalt::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
         if (f8) {
             // the drafter's own read, as many tokens a call as it takes (a token's bits do not depend on its window);
             // the injection dots land in grs, unused
             for (int64_t t0 = 0; t0 < nb; t0 += kHcFp8MaxT) {
-                aether::kernels::HcFusedArgs h;
+                basalt::kernels::HcFusedArgs h;
                 h.T = (int) std::min<int64_t>(kHcFp8MaxT, nb - t0);
                 h.n_embd = (int) Nn;
                 h.R = Rm + (size_t) t0 * HCN;
@@ -170,7 +171,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
                 h.eps = EPS;
                 h.inject_out = grs + (size_t) t0 * HC;
                 h.mixed = mixed + (size_t) t0 * Nn;
-                if (!aether::kernels::hc_fp8_mix_read(h, m.cs)) {
+                if (!basalt::kernels::hc_fp8_mix_read(h, m.cs)) {
                     cudaStreamSynchronize(m.cs);
                     err = "prefill: the draft layer's FP8 hc read refused its matrices";
                     return false;
@@ -187,16 +188,17 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
         proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
         rms_rows(Kc, w_kn, nb * g.n_head_kv, g.head_dim, g.head_dim, EPS, m.cs);
-        rope(Kc, nb, g.n_head_kv, g.head_dim, KV, c0, aether::kernels::rope_scaling(), m.cs);
+        rope(Kc, nb, g.n_head_kv, g.head_dim, KV, c0, basalt::kernels::rope_scaling(), m.cs);
         if (st.kv_rot) {   // rotated as the drafter's own decode stores them (src/models/qwen4exp/decode/mtp/forward.cpp)
-            aether::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
-            aether::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
+            basalt::kernels::fwht256_inplace_cuda(Kc, nb * g.n_head_kv, m.cs);
+            basalt::kernels::fwht256_inplace_cuda(Vc, nb * g.n_head_kv, m.cs);
         }
         if (st.kv_q4) {
-            aether::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host, nullptr, st.kv_fp4);
+            basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host, nullptr, st.kv_fp4);
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host,
+                      nullptr, (int) g.n_head_kv);
         }
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
@@ -208,4 +210,4 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
     return true;
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

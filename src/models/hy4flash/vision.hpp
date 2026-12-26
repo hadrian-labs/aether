@@ -9,14 +9,14 @@
 // newline in column ow, and the text after it continues at p + max(oh, ow + 1).
 #pragma once
 
-#include "aether/core/model_file.hpp"
-#include "aether/vision/preprocess.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/vision/preprocess.hpp"
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 
 /// 16-pixel patches merged 2 x 2; the processor's min_pixels 4,096 and max_pixels 4,194,304 are 4 and 4,096 merged tokens.
 inline vision::Geometry vision_geometry() {
@@ -96,11 +96,4 @@ private:
     int64_t first_image_ = -1;
 };
 
-/// The tokens of the pack's vocabulary the layout uses (the pack's meta.hf_config).
-struct VisionTokens {
-    int32_t image_start = -1, image_pad = -1, image_end = -1, image_newline = -1;
-};
-/// Reads them from the pack's `meta`; false with `err` when it names none (a pack made without the HF config).
-bool read_vision_tokens(const core::Json& meta, VisionTokens& t, std::string& err);
-
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

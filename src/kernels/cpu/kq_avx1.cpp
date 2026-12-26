@@ -1,12 +1,12 @@
-// src/kernels/cpu/kq_avx1.cpp - the AVX1 router dot for older CPUs (see kq_avx1.hpp).  From rwkeyes' upstream
+// src/kernels/cpu/kq_avx1.cpp - the AVX1 router dot for older CPUs (see kq_avx1.hpp).  From rwkeyes' Strata
 // fork (MIT), its AVX1 floor.
 //
 // It replaces a scalar std::fma fallback that is orders of magnitude slower on a layer's router
 // [512 experts x 5120 embeddings], with no extra memory (the weights stay bf16).
 //
-// Compiled for AVX (/arch:AVX, -mavx; CMakeLists.txt sets that per source); it is only ever called behind
+// Compiled for AVX (/arch:AVX, -mavx; cmake/cpu_prefill_libs.cmake sets that per source); it is only ever called behind
 // cpu_avx1_ok(), so no CPU that lacks AVX can reach it.
-#include "aether/kernels/cpu/kq_avx1.hpp"
+#include "basalt/kernels/cpu/kq_avx1.hpp"
 
 #include <immintrin.h>
 
@@ -16,7 +16,7 @@
 #error "kq_avx1.cpp must be compiled with AVX enabled (see the per-source flags in CMakeLists.txt)"
 #endif
 
-namespace aether::kernels::cpu {
+namespace basalt::kernels::cpu {
 namespace {
 
 // 8 floats -> one float, the same reduction order the AVX2 kernel's hsum_float_8 uses.
@@ -71,4 +71,4 @@ void bf16_rows_dot_multi_avx1(const uint16_t* w, int rows, int cols, const float
     }
 }
 
-}  // namespace aether::kernels::cpu
+}  // namespace basalt::kernels::cpu

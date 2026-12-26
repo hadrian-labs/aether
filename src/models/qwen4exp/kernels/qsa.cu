@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/qsa.cu - the QSA cache, indexer and attention (see include/aether/models/qwen4exp/kernels/qsa.hpp).
+// src/models/qwen4exp/kernels/qsa.cu - the QSA cache, indexer and attention (see include/basalt/models/qwen4exp/kernels/qsa.hpp).
 //
 // The header documents the layouts and the scope; this file documents the four decisions that are about the
 // KERNEL rather than about the interface.
@@ -40,14 +40,14 @@
 //    Every comparison still passed at any sane tolerance, the spare key landing 0.4 f32 ulp away; only a
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
-#include "aether/core/device_copy.hpp"
-#include "aether/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
-#include "aether/kernels/f16_bits.hpp"
-#include "aether/kernels/q8_1_finite.hpp"
-#include "aether/models/qwen4exp/kernels/kv_stream.hpp"
-#include "aether/models/qwen4exp/kernels/rope.hpp"
-#include "aether/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 
 #include <cuda_runtime.h>
 
@@ -56,22 +56,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 constexpr int THREADS = 128;
 
 void fail(const char* what) {
-    aether::log::error("aether", "qsa: %s", what);
+    basalt::log::error("basalt", "qsa: %s", what);
     std::exit(1);
 }
 
 void check_launch(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "qsa: %s launch: %s", what, cudaGetErrorString(e));
+        basalt::log::error("basalt", "qsa: %s launch: %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -82,7 +82,7 @@ void check_launch(const char* what) {
 void check_sync(const char* what) {
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "qsa: %s (synchronise): %s", what, cudaGetErrorString(e));
+        basalt::log::error("basalt", "qsa: %s (synchronise): %s", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -92,26 +92,26 @@ void check_sync(const char* what) {
 void validate(const QsaShapes& s, const char* who) {
     if (s.n_head <= 0 || s.n_head_kv <= 0 || s.head_dim <= 0 || s.idx_dim <= 0 || s.idx_n_head <= 0 ||
         s.idx_block < 2 || s.page_size < 1) {
-        aether::log::error("aether", "qsa: %s: geometry is not set up", who);
+        basalt::log::error("basalt", "qsa: %s: geometry is not set up", who);
         std::exit(1);
     }
     if (s.n_head % s.n_head_kv != 0) {
-        aether::log::error("aether", "qsa: %s: n_head %lld is not a multiple of n_head_kv %lld", who,
+        basalt::log::error("basalt", "qsa: %s: n_head %lld is not a multiple of n_head_kv %lld", who,
                      (long long) s.n_head, (long long) s.n_head_kv);
         std::exit(1);
     }
     if (s.head_dim % 4 != 0) {
-        aether::log::error("aether", "qsa: %s: head_dim %lld must be a multiple of 4 (the gather copies uint2)", who,
+        basalt::log::error("basalt", "qsa: %s: head_dim %lld must be a multiple of 4 (the gather copies uint2)", who,
                      (long long) s.head_dim);
         std::exit(1);
     }
     if (s.n_rot <= 0 || s.n_rot % 2 != 0 || s.n_rot > s.head_dim || s.n_rot > s.idx_dim) {
-        aether::log::error("aether", "qsa: %s: n_rot %lld must be even and <= head_dim %lld and idx_dim %lld", who,
+        basalt::log::error("basalt", "qsa: %s: n_rot %lld must be even and <= head_dim %lld and idx_dim %lld", who,
                      (long long) s.n_rot, (long long) s.head_dim, (long long) s.idx_dim);
         std::exit(1);
     }
     if (s.idx_n_head > 32) {
-        aether::log::error("aether", "qsa: %s: idx_n_head %lld > 32 (one warp per indexer head)", who,
+        basalt::log::error("basalt", "qsa: %s: idx_n_head %lld > 32 (one warp per indexer head)", who,
                      (long long) s.idx_n_head);
         std::exit(1);
     }
@@ -543,7 +543,7 @@ int32_t* step_scratch() {
     static int32_t* d_step = nullptr;
     if (d_step == nullptr) {
         if (cudaMalloc(&d_step, qsa_step_bytes()) != cudaSuccess) {
-            aether::log::error("aether", "qsa: step upload: cudaMalloc failed");
+            basalt::log::error("basalt", "qsa: step upload: cudaMalloc failed");
             std::exit(1);
         }
     }
@@ -552,8 +552,8 @@ int32_t* step_scratch() {
 
 void step_upload_raw(const int32_t* h_step) {
     int32_t* d = step_scratch();
-    if (aether::core::device_copy(d, h_step, qsa_step_bytes(), cudaMemcpyHostToDevice) != cudaSuccess) {
-        aether::log::error("aether", "qsa: step upload: cudaMemcpy failed");
+    if (basalt::core::device_copy(d, h_step, qsa_step_bytes(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        basalt::log::error("basalt", "qsa: step upload: cudaMemcpy failed");
         std::exit(1);
     }
 }
@@ -567,7 +567,7 @@ const int32_t* step_upload(int64_t pos, int64_t n_kv_hint, const QsaShapes& s) {
     // inconsistency `qsa_step_fill` exists to make impossible, so it is worth an exit rather than a silent
     // preference for one of the two.
     if (n_kv_hint >= 0 && n_kv_hint != (int64_t) h[kStepNKv]) {
-        aether::log::error("aether", "qsa: step upload: n_kv %lld disagrees with pos+1 = %d", (long long) n_kv_hint,
+        basalt::log::error("basalt", "qsa: step upload: n_kv %lld disagrees with pos+1 = %d", (long long) n_kv_hint,
                      h[kStepNKv]);
         std::exit(1);
     }
@@ -631,7 +631,7 @@ void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, co
     // `n_kv <= kTopkMaxCells`, so this is the most the kernel can ever write.
     const int64_t width_max = qsa_selection_width(kTopkMaxCells, s);
     if (cap < width_max) {
-        aether::log::error("aether", "qsa: topk_512: cap %lld < the largest possible selection width %lld",
+        basalt::log::error("basalt", "qsa: topk_512: cap %lld < the largest possible selection width %lld",
                      (long long) cap, (long long) width_max);
         std::exit(1);
     }
@@ -678,14 +678,14 @@ void qsa_attend_step(const float* q, const uint16_t* k_scratch, const uint16_t* 
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
         if ((int) smem > max_shared) {
-            aether::log::error("aether", "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit",
+            basalt::log::error("basalt", "qsa: qsa_attend: max_ids %lld needs %zu B of shared, over the %d B limit",
                          (long long) max_ids, smem, max_shared);
             std::exit(1);
         }
         const cudaError_t e =
             cudaFuncSetAttribute(qsa_attend_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
         if (e != cudaSuccess) {
-            aether::log::error("aether", "qsa: qsa_attend: shared opt-in: %s", cudaGetErrorString(e));
+            basalt::log::error("basalt", "qsa: qsa_attend: shared opt-in: %s", cudaGetErrorString(e));
             std::exit(1);
         }
         s_configured = smem;
@@ -748,7 +748,7 @@ void qsa_index(const float* pooled, int64_t n_bid, const float* q_idx, const flo
     // `n_kv`, `n_bid` and `width` are DERIVED from one position, so this refuses a caller whose two arguments
     // disagree rather than launching a kernel that would score the wrong number of blocks.
     if ((n_kv / s.idx_block) != n_bid) {
-        aether::log::error("aether", "qsa: qsa_index: n_bid %lld is not n_kv %lld / r %lld", (long long) n_bid,
+        basalt::log::error("basalt", "qsa: qsa_index: n_bid %lld is not n_kv %lld / r %lld", (long long) n_bid,
                      (long long) n_kv, (long long) s.idx_block);
         std::exit(1);
     }
@@ -762,7 +762,7 @@ void topk_512(const float* cell_scores, int64_t n_kv, const QsaShapes& s, int64_
     validate(s, "topk_512");
     if (n_kv <= 0) return;
     if (n_kv > kTopkMaxCells) {
-        aether::log::error("aether", "qsa: topk_512: n_kv %lld > kTopkMaxCells %lld (one block; phase 3 replaces this)",
+        basalt::log::error("basalt", "qsa: topk_512: n_kv %lld > kTopkMaxCells %lld (one block; phase 3 replaces this)",
                      (long long) n_kv, (long long) kTopkMaxCells);
         std::exit(1);
     }
@@ -800,4 +800,4 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
     if (stream == nullptr) check_sync("qsa_gate_apply");
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

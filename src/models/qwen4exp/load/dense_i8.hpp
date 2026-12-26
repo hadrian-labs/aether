@@ -4,7 +4,7 @@
 // goes with CUDA0. The plan is host only; place() queues the reads and points the weight table at the block.
 #pragma once
 
-#include "aether/core/model_file.hpp"
+#include "basalt/core/model_file.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -12,12 +12,13 @@
 #include <string>
 #include <vector>
 
-namespace aether::core {
+namespace basalt::core {
 class LoadPlan;
 class WeightTable;
-}  // namespace aether::core
+struct ModelGeometry;
+}  // namespace basalt::core
 
-namespace aether::models::qwen4exp {
+namespace basalt::models::qwen4exp {
 
 class DenseI8 {
 public:
@@ -46,12 +47,12 @@ public:
 
     /// The tensors of meta.dense_i8 that `index_names` holds (the draft layer's are bound with it). No meta.dense_i8:
     /// an empty plan. False with `err` on a record without its fields.
-    bool open(const aether::core::Json* di, const std::set<std::string>& index_names, std::string& err) {
+    bool open(const basalt::core::Json* di, const std::set<std::string>& index_names, std::string& err) {
         t_.clear();
         section_.clear();
         if (di == nullptr) return true;
-        const aether::core::Json* sec = di->get("section");
-        const aether::core::Json* tensors = di->get("tensors");
+        const basalt::core::Json* sec = di->get("section");
+        const basalt::core::Json* tensors = di->get("tensors");
         if (sec == nullptr || !sec->is_string() || tensors == nullptr || !tensors->is_object()) {
             err = "dense_i8: the index names no section or tensors";
             return false;
@@ -59,7 +60,7 @@ public:
         section_ = sec->s;
         for (const auto& [name, e] : tensors->members) {
             if (!index_names.count(name)) continue;
-            const aether::core::Json *off = e.get("offset"), *so = e.get("scales_offset"), *in = e.get("in"), *out = e.get("out");
+            const basalt::core::Json *off = e.get("offset"), *so = e.get("scales_offset"), *in = e.get("in"), *out = e.get("out");
             if (off == nullptr || so == nullptr || in == nullptr || out == nullptr) {
                 err = "dense_i8: " + name + " lacks its offset, scales_offset, in or out";
                 return false;
@@ -114,12 +115,31 @@ public:
     /// Places the block of layers [lb, le) at `block` (bytes(lb, le, outside) of memory of device `dev`): every read
     /// queued on `reads`, each tensor's row in `wt` pointing at its codes and scales and, with `q8_1` (a decode's
     /// activation scratch on that device), the projections decode reads also as native int8-row matrices.
-    bool place(const aether::core::ModelFile& mf, aether::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
-               bool outside, int dev, void* q8_1, aether::core::LoadPlan& reads, std::string& err) const;
+    bool place(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt, uint8_t* block, int64_t lb, int64_t le,
+               bool outside, int dev, void* q8_1, basalt::core::LoadPlan& reads, std::string& err) const;
+
+    /// Per-rank byte size of the TP=2 sharded dense_i8 block (same on rank 0 and rank 1).
+    uint64_t bytes_tp2(const basalt::core::ModelGeometry& g_full) const;
+
+    /// Places TP=2 sharded dense_i8 tensors onto rank 0 (dev 0) and rank 1 (dev 1), updating wt0/wt1 shapes and
+    /// native int8-row bindings. Row-sliced and replicated tensors are queued on `reads`; column-sliced tensors are
+    /// split once on host and uploaded directly.
+    bool place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::WeightTable& wt0, uint8_t* block0, void* q8_1_0,
+                        basalt::core::WeightTable& wt1, uint8_t* block1, void* q8_1_1,
+                        const basalt::core::ModelGeometry& g_full, basalt::core::LoadPlan& reads,
+                        std::string& err) const;
 
 private:
     std::vector<Tensor> t_;
     std::string section_;
 };
 
-}  // namespace aether::models::qwen4exp
+/// Sharded per-rank ModelGeometry for TP=2 (halves GDN/QSA heads and shared expert width; keeps routed n_ff and n_embd).
+basalt::core::ModelGeometry tp2_geometry(const basalt::core::ModelGeometry& g_full);
+
+/// D2D-slices the small GDN arena weights (ssm_conv1d, ssm_alpha, ssm_beta, ssm_a, ssm_dt.bias) for `rank` in {0,1} on `dev`
+/// into a freshly allocated device buffer `out_buf` (~6 MB), and updates `wt` pointers and shapes to match `tp2_geometry(g_full)`.
+bool tp2_shard_arena_weights(basalt::core::WeightTable& wt, const basalt::core::ModelGeometry& g_full, int rank, int dev,
+                             void*& out_buf, std::string& err);
+
+}  // namespace basalt::models::qwen4exp

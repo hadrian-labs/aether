@@ -1,7 +1,7 @@
 // Encodes one image with the DeepSeek-V4.1 vision encoder and compares the embedding block with a reference dump
 // ([int32 n_tokens][int32 width][float data], as written by llama.cpp's mtmd debug option).
 //   ds41_vision_parity PROJECTOR.gguf IMAGE REF.bin [OUT.bin]
-#include "aether/models/deepseek41/vision.hpp"
+#include "basalt/models/deepseek41/vision.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -9,7 +9,7 @@
 #include <fstream>
 #include <iterator>
 
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 int main(int argc, char** argv) {
     if (argc < 4) {
@@ -17,12 +17,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     std::string err;
-    aether::vision::Mmproj mp;
-    if (!mp.open(aether::core::FileRange(argv[1]), err, "deepseek41v")) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    basalt::vision::Mmproj mp;
+    if (!mp.open(basalt::core::FileRange(argv[1]), err, "deepseek41v")) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     std::ifstream f(argv[2], std::ios::binary);
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    aether::vision::Image img;
-    if (!aether::vision::decode_image(bytes.data(), bytes.size(), img, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    basalt::vision::Image img;
+    if (!basalt::vision::decode_image(bytes.data(), bytes.size(), img, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     const VisionPlan pl = plan_image(img.w, img.h, mp.hp().merge, mp.hp().min_pixels);
     std::vector<float> rows;
     image_patches(img, pl, rows);

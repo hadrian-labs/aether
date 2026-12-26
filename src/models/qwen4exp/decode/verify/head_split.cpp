@@ -1,16 +1,16 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
-#include "aether/models/qwen4exp/decode/verify.hpp"
-#include "aether/models/qwen4exp/decode/native_head.hpp"
-#include "aether/core/on_device.hpp"
-#include "aether/models/qwen4exp/kernels/cvec.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/qwen4exp/kernels/q5k_head.hpp"
-#include "aether/models/qwen4exp/kernels/q80_vhead.hpp"
-#include "aether/models/qwen4exp/kernels/i8p_head.hpp"
-#include "aether/core/diag.hpp"
-#include "aether/prefill/i8_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/cuda_cc.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/models/qwen4exp/decode/head_split.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -18,23 +18,24 @@
 #include <exception>
 #include <string>
 
-namespace aether::core {
+namespace basalt::core {
 using namespace verify_detail;
 
-// The head's rows are split by the time each card takes for its share: CUDA0 streams its rows, the peer streams
-// its rows and its logits cross PCIe twice (to the host, to CUDA0).  A split that leaves CUDA0 most of the rows
-// does not pay for its two hand-offs, so it is taken only when the peer's share is large.
-// CUDA0's rows of the head split by vocabulary (0: no split), from the cards' bandwidths.
+static bool peer_head_compiled(int dev) {
+    int ccx = 0, ccy = 0;
+    if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return basalt::core::cuda_cc_peer_compiled(ccx, ccy);
+}
+
 static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1) {
-    if (type == 13 ? !aether::kernels::q5k_head_supported(N, T) : type == 14) return 0;
+    if (type == 13 ? !basalt::kernels::q5k_head_supported(N, T) : type == 14) return 0;
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
-    if (bw0 <= 0.0 || bw1 <= 0.0 || rb == 0) return 0;
-    const double pcie = 25e9, cols = 3.0;   // the hand-off rate and a typical window
-    const double c0 = (double) rb / bw0, c1 = (double) rb / bw1 + 2.0 * cols * 4.0 / pcie;
-    const double share0 = c1 / (c0 + c1);
-    if (share0 > 0.75) return 0;
-    const int rows = (int) (share0 * V) / 256 * 256;
-    return rows <= 0 || rows >= V ? 0 : rows;
+    if (bw0 <= 0.0 || bw1 <= 0.0 || rb == 0 || !peer_head_compiled(dev1)) return 0;
+    return basalt::models::qwen4exp::head_split_rows((double) rb, bw0, bw1, basalt::core::device_h2d_gbps(dev1) * 1e9, T, V);
 }
 
 // The two-stage head's split on a slower peer: each card screens its rows' top six bits at its own bandwidth, and the
@@ -42,7 +43,7 @@ static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1)
 // share.  CUDA0's rows (0: no split).
 static int hs_plan_two(int V, int dev0, int dev1) {
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
-    if (bw0 <= 0.0 || bw1 <= 0.0 || bw1 >= bw0) return 0;
+    if (bw0 <= 0.0 || bw1 <= 0.0 || bw1 >= bw0 || !peer_head_compiled(dev1)) return 0;
     constexpr double screen_row = 2080.0, hand_off = 20e-6;   // the bytes a row's screen reads; the trips and the list
     const double c0 = screen_row / bw0, c1 = screen_row / bw1;
     const double r1 = ((double) V * c0 - hand_off) / (c0 + c1);   // r1 c1 + hand_off = (V - r1) c0
@@ -50,181 +51,90 @@ static int hs_plan_two(int V, int dev0, int dev1) {
     return rows > 0 && V - rows >= 4096 ? rows : 0;
 }
 
-// Two-GPU vocabulary split for the int8 bit-plane head (i8p_vhead): supports equal- or lower-bandwidth peers.
-// Each card screens top-6 bits (1536 B/row) in parallel.
-static int hs_plan_two_i8p(int V, int dev0, int dev1) {
-    if (aether::core::exp_flag("aether_i8p_head_split", 1) == 0) return 0;
-    const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
-    if (bw0 <= 0.0 || bw1 <= 0.0) return 0;
-    const double hand_off = std::max(0.0, aether::core::exp_flag("aether_i8p_head_handoff_us", 15.0)) * 1e-6;
-    constexpr double screen_row = 1536.0;
-    const double c0 = screen_row / bw0, c1 = screen_row / bw1;
-    const double r1 = ((double) V * c0 - hand_off) / (c0 + c1);
-    const int rows = (int) (((double) V - r1) / 256.0) * 256;
-    return rows > 0 && V - rows >= 4096 ? rows : 0;
-}
-
-bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1, bool is_i8p) {
-    if (dev1 < 0 || dev1 == dev0) return false;
-    if (is_i8p)
-        return aether::kernels::i8p_supported((int) n_embd) && max_t >= 1 &&
-               hs_plan_two_i8p((int) n_vocab, dev0, dev1) > 0;
-    return type == 8 && aether::kernels::q80p_supported((int) n_embd, std::min(max_t, 8)) &&
+bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
+    // the two-stage head's kernels take at most 8 columns; a wider verify window keeps the whole head
+    return max_t <= 8 && dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, max_t) &&
            hs_plan_two((int) n_vocab, dev0, dev1) > 0;
 }
 
 // the peer's copy of the input: the q8_1 columns, then the list length
-static size_t hs_two_input_bytes(int N, int T) { return aether::kernels::q80p_vhead_input_bytes(N, T); }
+static size_t hs_two_input_bytes(int N, int T) { return basalt::kernels::q80p_vhead_input_bytes(N, T); }
 
-int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1,
-                                bool is_i8p) {
+int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
     if (dev1 < 0 || dev1 == dev0) return 0;
-    if (is_i8p) {
-        if (!hs_two_stage(type, n_vocab, n_embd, max_t, dev0, dev1, true)) return 0;
-        const int t_cap = std::min(max_t, aether::kernels::i8p_vhead_columns());
-        const int64_t r1 = n_vocab - hs_plan_two_i8p((int) n_vocab, dev0, dev1);
-        return (int64_t) aether::prefill::i8::plane_bytes(r1, n_embd) +
-               (int64_t) aether::kernels::i8p_vhead_input_bytes((int) n_embd, t_cap) +
-               (int64_t) t_cap * r1 * 4 + (int64_t) aether::kernels::i8p_vhead_scratch_bytes();
-    }
     if (hs_two_stage(type, n_vocab, n_embd, max_t, dev0, dev1)) {
         const int64_t r1 = n_vocab - hs_plan_two((int) n_vocab, dev0, dev1);
         return r1 * (int64_t) row_bytes + (int64_t) hs_two_input_bytes((int) n_embd, max_t) + (int64_t) max_t * r1 * 4 +
-               (int64_t) aether::kernels::q80p_vhead_scratch_bytes();
+               (int64_t) basalt::kernels::q80p_vhead_scratch_bytes();
     }
     // planned on a solo window, as hs_init plans it; its buffers hold the widest window, a batch window's
-    const int rows = hs_plan(row_bytes, type, (int) n_vocab, (int) n_embd, std::min(max_t, 8),
+    const int rows = hs_plan(row_bytes, type, (int) n_vocab, (int) n_embd, std::min(max_t, basalt::kernels::kVerifySegMaxT),
                              dev0, dev1);
     if (rows == 0) return 0;
     const int64_t r1 = n_vocab - rows;
-    return r1 * (int64_t) row_bytes + (int64_t) aether::kernels::native_q8_1_bytes((int) n_embd, max_t) +
+    return r1 * (int64_t) row_bytes + (int64_t) basalt::kernels::native_q8_1_bytes((int) n_embd, max_t) +
            (int64_t) max_t * r1 * 4;
 }
 
 void Verifier::hs_init() {
-    if (head_ == nullptr || !head_->loaded() || head_->vproxy() != nullptr || dm_ == nullptr || dm_->pdev < 0)
+    // (an int8 head stays whole: its rows are read on CUDA0 only)
+    if (head_ == nullptr || head_->weights() == nullptr || head_->vproxy() != nullptr || dm_ == nullptr || dm_->pdev < 0)
         return;
     const int N = (int) g_->n_embd, V = (int) n_vocab_, T = solo_max_t();
-    if (head_->i8p() != nullptr) {
-        if (head_keep_d_ == nullptr || le_ < g_->n_layers ||
-            !hs_two_stage(head_->type(), V, N, T, device_, dm_->pdev, true))
-            return;
-        const int t_cap = std::min(T, aether::kernels::i8p_vhead_columns());
-        const int rows = hs_plan_two_i8p(V, device_, dm_->pdev), r1 = V - rows;
-        const size_t w_bytes = aether::prefill::i8::plane_bytes(r1, N);
-        const size_t xk = aether::kernels::i8p_vhead_input_bytes(N, t_cap);
-        const size_t lb = aether::kernels::i8p_vhead_list_bytes(t_cap, r1);
-        bool ok;
-        {
-            const OnDevice on(dm_->pdev);
-            ok = cudaMalloc(&hs_w_, w_bytes) == cudaSuccess && cudaMalloc(&hs_xq_, xk) == cudaSuccess &&
-                 cudaMalloc((void**) &hs_y_, (size_t) t_cap * (size_t) r1 * 4) == cudaSuccess &&
-                 cudaMalloc(&hs_scr_, aether::kernels::i8p_vhead_scratch_bytes()) == cudaSuccess &&
-                 cudaMemset(hs_scr_, 0, aether::kernels::i8p_vhead_scratch_bytes()) == cudaSuccess;
-            if (ok) {
-                const uint8_t* src_codes = (const uint8_t*) head_->i8p() + (size_t) rows * (size_t) N;
-                const float* src_scales = aether::prefill::i8::plane_scales(const_cast<void*>(head_->i8p()), V, N) + rows;
-                float* dst_scales = aether::prefill::i8::plane_scales(hs_w_, r1, N);
-                ok = cudaMemcpyPeer(hs_w_, dm_->pdev, src_codes, device_, (size_t) r1 * (size_t) N) == cudaSuccess &&
-                     cudaMemcpyPeer(dst_scales, dm_->pdev, src_scales, device_, (size_t) r1 * sizeof(float)) == cudaSuccess &&
-                     cudaDeviceSynchronize() == cudaSuccess;
-            }
-            if (ok) aether::kernels::i8p_vhead_prepare();
-        }
-        {
-            const OnDevice on(device_);
-            void* d = nullptr;
-            ok = ok && mapped(aether::kernels::i8p_vhead_link_bytes(), &hs_link_, &d) &&
-                 mapped(xk, &hs_input_, &d) && mapped(lb, &hs_list_, &d);
-        }
-        if (!ok) {
-            cudaGetLastError();
-            hs_free();
-            aether::log::warn("aether verify", "the i8p head stays whole on CUDA0: no room for the peer's share");
-            return;
-        }
-        hs_rows_ = rows;
-        hs_dev_ = dm_->pdev;
-        hs_two_ = true;
-        hs_i8p_ = true;
-        hs_seq_ = 0;
-        hs_k_ = (int*) ((uint8_t*) hs_xq_ + (xk - 16));
-        {   // one warm pass per window width 1..min(T, t_cap) at load (seq 0, k 0) so no width pays a lazy module load
-            const OnDevice on(dm_->pdev);
-            const int tw_max = std::min(T, t_cap);
-            for (int tw = 1; tw <= tw_max; ++tw) {
-                aether::kernels::i8p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, tw, hs_scr_, dm_->ps);
-                aether::kernels::i8p_vhead_peer(hs_w_, N, r1, hs_xq_, tw, hs_y_, hs_k_, hs_scr_, dm_->ps,
-                                                (const unsigned*) hs_link_);
-                aether::kernels::i8p_vhead_list(hs_y_, r1, tw, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
-            }
-            if (cudaStreamSynchronize(dm_->ps) != cudaSuccess) {
-                cudaGetLastError();
-                hs_free();
-                aether::log::warn("aether verify", "the i8p head stays whole on CUDA0: the peer's share did not run");
-                return;
-            }
-        }
-        aether::log::info("aether verify", "the i8p head is split by vocabulary: CUDA0 screens %d rows, the peer %d (%.1f MiB)",
-                          rows, r1, (double) w_bytes / 1048576.0);
-        return;
-    }
-    if (head_->weights() == nullptr) return;
     const size_t rb = head_->row_bytes();
     if (head_->planes() && head_keep_d_ != nullptr && le_ >= g_->n_layers &&
         hs_two_stage(head_->type(), V, N, T, device_, dm_->pdev)) {   // the two-stage head's split
         const int rows = hs_plan_two(V, device_, dm_->pdev), r1 = V - rows;
-        const size_t xk = hs_two_input_bytes(N, T), lb = aether::kernels::q80p_vhead_list_bytes(8, r1);
+        const size_t xk = hs_two_input_bytes(N, T), lb = basalt::kernels::q80p_vhead_list_bytes(8, r1);
         bool ok;
         {
             const OnDevice on(dm_->pdev);
             ok = cudaMalloc(&hs_w_, (size_t) r1 * rb) == cudaSuccess && cudaMalloc(&hs_xq_, xk) == cudaSuccess &&
                  cudaMalloc((void**) &hs_y_, (size_t) T * r1 * 4) == cudaSuccess &&
-                 cudaMalloc(&hs_scr_, aether::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess &&
-                 cudaMemset(hs_scr_, 0, aether::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess;
+                 cudaMalloc(&hs_scr_, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess &&
+                 cudaMemset(hs_scr_, 0, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess;
             ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
                                       (size_t) r1 * rb) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
-            if (ok) aether::kernels::q80p_vhead_prepare();   // launched behind the peer's persistent window later
+            if (ok) basalt::kernels::q80p_vhead_prepare();   // launched behind the peer's persistent window later
         }
         {
             const OnDevice on(device_);
             void* d = nullptr;
-            ok = ok && mapped(aether::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
-                 mapped(aether::kernels::q80p_vhead_input_bytes(N, T), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
+            ok = ok && mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
+                 mapped(basalt::kernels::q80p_vhead_input_bytes(N, T), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
         }
         if (!ok) {
             cudaGetLastError();
             hs_free();
-            aether::log::warn("aether verify", "the head stays whole on CUDA0: no room for the peer's share");
+            basalt::log::warn("basalt verify", "the head stays whole on CUDA0: no room for the peer's share");
             return;
         }
         hs_rows_ = rows;
         hs_dev_ = dm_->pdev;
         hs_two_ = true;
-        hs_seq_ = 0;
         hs_k_ = (int*) ((uint8_t*) hs_xq_ + (xk - 16));
         {   // one pass of the peer's part at load (window 0, list length 0, met at once by the zeroed link): its first
             // launches on the persistent window's stream are not paid by a request
             const OnDevice on(dm_->pdev);
-            aether::kernels::q80p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, T, hs_scr_, dm_->ps);
-            aether::kernels::q80p_vhead(hs_w_, hs_xq_, hs_y_, N, r1, T, hs_k_, hs_scr_, dm_->ps, -1, nullptr,
+            basalt::kernels::q80p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, T, hs_scr_, dm_->ps);
+            basalt::kernels::q80p_vhead(hs_w_, hs_xq_, hs_y_, N, r1, T, hs_k_, hs_scr_, dm_->ps, -1, nullptr,
                                         (const unsigned*) hs_link_);
-            aether::kernels::q80p_vhead_list(hs_y_, r1, T, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
+            basalt::kernels::q80p_vhead_list(hs_y_, r1, T, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
             if (cudaStreamSynchronize(dm_->ps) != cudaSuccess) {
                 cudaGetLastError();
                 hs_free();
-                aether::log::warn("aether verify", "the head stays whole on CUDA0: the peer's share did not run");
+                basalt::log::warn("basalt verify", "the head stays whole on CUDA0: the peer's share did not run");
                 return;
             }
         }
-        aether::log::info("aether verify", "the head is split by vocabulary: CUDA0 screens %d rows, the peer %d", rows, r1);
+        basalt::log::info("basalt verify", "the head is split by vocabulary: CUDA0 screens %d rows, the peer %d", rows, r1);
         return;
     }
     const int rows = hs_plan(rb, head_->type(), V, N, T, device_, dm_->pdev);
     if (rows == 0) return;
     // planned on a solo window; the buffers hold the widest window, a batch window's (max_t_ columns)
     const int r1 = V - rows;
-    const size_t xb = aether::kernels::native_q8_1_bytes(N, max_t_);
+    const size_t xb = basalt::kernels::native_q8_1_bytes(N, max_t_);
     bool ok;
     {
         const OnDevice on(dm_->pdev);
@@ -245,12 +155,12 @@ void Verifier::hs_init() {
     if (!ok) {
         cudaGetLastError();
         hs_free();
-        aether::log::warn("aether verify", "the head stays whole on CUDA0: no room for the peer's share");
+        basalt::log::warn("basalt verify", "the head stays whole on CUDA0: no room for the peer's share");
         return;
     }
     hs_rows_ = rows;
     hs_dev_ = dm_->pdev;
-    aether::log::info("aether verify", "the head is split by vocabulary: CUDA0 %d rows, the peer %d rows", rows, r1);
+    basalt::log::info("basalt verify", "the head is split by vocabulary: CUDA0 %d rows, the peer %d rows", rows, r1);
 }
 
 void Verifier::hs_free() {
@@ -269,7 +179,6 @@ void Verifier::hs_free() {
     }
     hs_rows_ = 0; hs_dev_ = -1;
     hs_two_ = false;
-    hs_i8p_ = false;
     hs_w_ = hs_xq_ = hs_hxq_ = hs_scr_ = hs_link_ = hs_input_ = hs_list_ = nullptr;
     hs_y_ = hs_y0_ = hs_hy_ = nullptr;
     hs_k_ = nullptr;
@@ -277,31 +186,16 @@ void Verifier::hs_free() {
     hs_in_ = hs_out_ = nullptr;
 }
 
-void Verifier::hs_arm(int T) {
-    if (!hs_two_ || !head_screened_ || dm_ == nullptr || dm_->ps == nullptr) return;
-    if (hs_i8p_ && T > aether::kernels::i8p_vhead_columns()) return;
-    if (++hs_seq_ == 0) hs_seq_ = 1;   // never 0: the link starts zeroed
-    *(volatile uint32_t*) hs_link_ = hs_seq_;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-}
-
 bool Verifier::hs_launch(int T, std::string& err) {
     if (!hs_two_ || !head_screened_ || dm_ == nullptr || dm_->ps == nullptr) return true;
-    if (hs_i8p_ && T > aether::kernels::i8p_vhead_columns()) return true;
+    basalt::kernels::q80p_vhead_begin(hs_link_);
     const OnDevice on(dm_->pdev);
     const int N = (int) g_->n_embd, r1 = (int) n_vocab_ - hs_rows_;
     try {
-        if (hs_i8p_) {
-            aether::kernels::i8p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, T, hs_scr_, dm_->ps);
-            aether::kernels::i8p_vhead_peer(hs_w_, N, r1, hs_xq_, T, hs_y_, hs_k_, hs_scr_, dm_->ps,
-                                            (const unsigned*) hs_link_);
-            aether::kernels::i8p_vhead_list(hs_y_, r1, T, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
-        } else {
-            aether::kernels::q80p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, T, hs_scr_, dm_->ps);
-            aether::kernels::q80p_vhead(hs_w_, hs_xq_, hs_y_, N, r1, T, hs_k_, hs_scr_, dm_->ps, -1, nullptr,
-                                        (const unsigned*) hs_link_);
-            aether::kernels::q80p_vhead_list(hs_y_, r1, T, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
-        }
+        basalt::kernels::q80p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, T, hs_scr_, dm_->ps);
+        basalt::kernels::q80p_vhead(hs_w_, hs_xq_, hs_y_, N, r1, T, hs_k_, hs_scr_, dm_->ps, -1, nullptr,
+                                    (const unsigned*) hs_link_);
+        basalt::kernels::q80p_vhead_list(hs_y_, r1, T, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
     } catch (const std::exception& e) {
         err = std::string("verify: the peer's share of the head: ") + e.what();
         return false;
@@ -313,4 +207,4 @@ bool Verifier::hs_launch(int T, std::string& err) {
     return true;
 }
 
-}  // namespace aether::core
+}  // namespace basalt::core

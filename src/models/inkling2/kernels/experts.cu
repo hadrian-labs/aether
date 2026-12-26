@@ -2,8 +2,8 @@
 // kernels/cuda/expert_tile.cuh) with the experts' finish in the down's blocks: each segment's experts' sum, its
 // convolution over the rows before it in the window (the ring before the window) and the residual, run by the down block
 // that completes the segment's ticket for a range of channels: the same arithmetic whichever block runs it.
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/inkling2/kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/inkling2/kernels.hpp"
 #include "kernels/cuda/expert_tile.cuh"
 
 #include <cuda_runtime.h>
@@ -11,11 +11,11 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 namespace {
 
-namespace bk = aether::kernels;
-namespace xt = aether::kernels::xt;
+namespace bk = basalt::kernels;
+namespace xt = basalt::kernels::xt;
 
 constexpr int kFf = 1152;   // the experts' width the kernels are built for
 
@@ -301,4 +301,4 @@ void experts_down(const ExpertCall& e, const MoeFinish& mf, int rows, void* stre
 }
 void experts_down_rows(const ExpertCall& e, const MoeFinish& mf, int rows, void* stream) { down_any(e, mf, rows, false, stream); }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

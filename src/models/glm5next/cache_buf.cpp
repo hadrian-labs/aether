@@ -1,9 +1,9 @@
 // src/models/glm5next/cache_buf.cpp - allocating and addressing the three caches.
 #include "models/glm5next/cache_buf.hpp"
 
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 namespace {
 bool alloc_f32(float** out, size_t floats, const char* what, std::string& err) {
@@ -82,7 +82,7 @@ void GlmCaches::reset(int seq, cudaStream_t stream) {
     const size_t f_conv = (size_t) dims_.n_kda * conv_stride_;
     if (cudaMemsetAsync(state_ + (size_t) seq * f_state, 0, f_state * sizeof(float), stream) != cudaSuccess ||
         (f_conv && cudaMemsetAsync(conv_ + (size_t) seq * f_conv, 0, f_conv * sizeof(float), stream) != cudaSuccess)) {
-        aether::log::warn("aether glm5next caches", "reset of sequence %d did not run: %s", seq,
+        basalt::log::warn("basalt glm5next caches", "reset of sequence %d did not run: %s", seq,
                           cudaGetErrorString(cudaGetLastError()));
     }
 }
@@ -116,4 +116,4 @@ std::vector<std::pair<float*, size_t>> GlmCaches::running_blocks(int seq) const 
     return out;
 }
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

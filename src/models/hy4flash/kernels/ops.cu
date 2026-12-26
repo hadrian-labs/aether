@@ -1,9 +1,9 @@
 // src/models/hy4flash/kernels/ops.cu - the sigmoid gate, small products, the stream fill and the Engram apply of
 // Hy4-flash.
-#include "aether/kernels/dp4a.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/hy4flash/kernels.hpp"
-#include "aether/prefill/q8_gemm.hpp"
+#include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -13,9 +13,9 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 namespace {
-namespace bk = aether::kernels;
+namespace bk = basalt::kernels;
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -328,10 +328,10 @@ void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, v
     if ((cols & 63) != 0 || (((uintptr_t) g | (uintptr_t) x) & 15u) != 0 || ((uintptr_t) act & 3u) != 0)
         throw std::invalid_argument("mul_sigmoid_q8_planes: alignment or cols");
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
-    const int64_t sc_ld = aether::prefill::q8::act_scale_ld(rows);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
     gated_q8_planes_vec4_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        g, x, rows, cols, sc_ld, static_cast<int8_t*>(act), aether::prefill::q8::act_scales(act, rows, cols));
+        g, x, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -340,10 +340,10 @@ void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* 
     if ((cols & 63) != 0 || (((uintptr_t) g | (uintptr_t) u) & 15u) != 0 || ((uintptr_t) act & 3u) != 0)
         throw std::invalid_argument("swiglu_q8_planes: alignment or cols");
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
-    const int64_t sc_ld = aether::prefill::q8::act_scale_ld(rows);
+    const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
     gated_q8_planes_vec4_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(
-        g, u, rows, cols, sc_ld, static_cast<int8_t*>(act), aether::prefill::q8::act_scales(act, rows, cols));
+        g, u, rows, cols, sc_ld, static_cast<int8_t*>(act), basalt::prefill::q8::act_scales(act, rows, cols));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -678,4 +678,4 @@ void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

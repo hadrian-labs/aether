@@ -1,13 +1,13 @@
 #pragma once
 
-#include "aether/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/shared_names.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace aether::models::qwen4exp { struct Options; }
-namespace aether::models::qwen4exp::engine_local { struct Drive; }
-namespace aether::core {
+namespace basalt::models::qwen4exp { struct Options; }
+namespace basalt::models::qwen4exp::engine_local { struct Drive; }
+namespace basalt::core {
 struct ModelGeometry;
 struct TokenGraph;
 struct SessionGraphs;
@@ -17,23 +17,23 @@ class ExpertCache;
 class Verifier;
 class MtpDrafter;
 }
-namespace aether::kernels {
+namespace basalt::kernels {
 class PleTable;
 namespace cpu { class ExpertPool; }
 }
 
-namespace aether::models::qwen4exp::cli {
+namespace basalt::models::qwen4exp::cli {
 
 struct StatsReport {
     const Options& o;
-    const aether::core::ModelGeometry& g;
+    const basalt::core::ModelGeometry& g;
     const engine_local::Drive& drive;
-    const aether::kernels::cpu::ExpertPool& pool;
-    const aether::kernels::PleTable& ple_table;
-    const aether::core::ExpertSource* srcp;
-    const aether::core::ExpertCache& xcache;
-    const aether::core::TokenGraph& tgraph;
-    const aether::core::SessionGraphs& gr;
+    const basalt::kernels::cpu::ExpertPool& pool;
+    const basalt::kernels::PleTable& ple_table;
+    const basalt::core::ExpertSource* srcp;
+    const basalt::core::ExpertCache& xcache;
+    const basalt::core::TokenGraph& tgraph;
+    const basalt::core::SessionGraphs& gr;
     double decode_ms;
     int64_t phase_tokens;
     double ms_ple;
@@ -46,13 +46,13 @@ struct StatsReport {
 
 struct SpeculationReport {
     const Options& o;
-    const aether::core::ModelGeometry& g;
+    const basalt::core::ModelGeometry& g;
     const engine_local::Drive& drive;
-    const aether::kernels::cpu::ExpertPool& pool;
-    const aether::core::FileExpertSource& src;
-    const aether::core::ExpertSource* srcp;
-    const aether::core::Verifier& ver;
-    const aether::core::MtpDrafter& mtp;
+    const basalt::kernels::cpu::ExpertPool& pool;
+    const basalt::core::FileExpertSource& src;
+    const basalt::core::ExpertSource* srcp;
+    const basalt::core::Verifier& ver;
+    const basalt::core::MtpDrafter& mtp;
     int64_t rounds;
     int64_t drafts_ok;
     int64_t drafts_total;
@@ -79,4 +79,4 @@ void print_routing_dump(const std::string& path, int64_t records);
 double print_generation(const Options& o, const std::vector<int64_t>& produced, int64_t n_prompt,
                         double total_ms, double prefill_ms, double ttft_ms);
 
-}  // namespace aether::models::qwen4exp::cli
+}  // namespace basalt::models::qwen4exp::cli

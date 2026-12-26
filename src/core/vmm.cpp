@@ -1,14 +1,14 @@
 // src/core/vmm.cpp - the driver's virtual memory functions through the runtime's entry points (no link against the
 // driver library).  Read the header first.
-#include "aether/core/vmm.hpp"
-#include "aether/log.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
 #include <vector>
 
-namespace aether::core::vmm {
+namespace basalt::core::vmm {
 namespace {
 struct Fns {
     CUresult (CUDAAPI* device_get)(CUdevice*, int) = nullptr;
@@ -26,31 +26,16 @@ struct Fns {
     bool ok = false;
 };
 
-template <class F> bool entry(const char* name, F& f) {
-    void* p = nullptr;
-    cudaDriverEntryPointQueryResult q{};
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
-    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    f = reinterpret_cast<F>(p);
-    return true;
-}
-
 const Fns& fns() {
     static const Fns v = [] {
         Fns x;
-        x.ok = entry("cuDeviceGet", x.device_get) && entry("cuDeviceGetAttribute", x.attribute) &&
-               entry("cuMemGetAllocationGranularity", x.granularity) && entry("cuMemAddressReserve", x.reserve) &&
-               entry("cuMemAddressFree", x.address_free) && entry("cuMemCreate", x.create) &&
-               entry("cuMemRelease", x.release) && entry("cuMemMap", x.map) && entry("cuMemUnmap", x.unmap) &&
-               entry("cuMemSetAccess", x.set_access);
-        (void) entry("cuGetErrorName", x.error_name);
+        x.ok = driver_entry("cuDeviceGet", x.device_get) && driver_entry("cuDeviceGetAttribute", x.attribute) &&
+               driver_entry("cuMemGetAllocationGranularity", x.granularity) &&
+               driver_entry("cuMemAddressReserve", x.reserve) && driver_entry("cuMemAddressFree", x.address_free) &&
+               driver_entry("cuMemCreate", x.create) && driver_entry("cuMemRelease", x.release) &&
+               driver_entry("cuMemMap", x.map) && driver_entry("cuMemUnmap", x.unmap) &&
+               driver_entry("cuMemSetAccess", x.set_access);
+        (void) driver_entry("cuGetErrorName", x.error_name);
         return x;
     }();
     return v;
@@ -129,34 +114,24 @@ bool host_mappable(int dev) {
 }
 
 namespace {
-std::vector<int>& host_access_extra() {
-    static std::vector<int> devs;
-    return devs;
-}
-
-// Who may read and write a host VMM piece: the host, the current card, and any additional cards explicitly registered
-// via set_host_access_devices (for `--gpu-mode split`, where later stages read the RAM copy's device aliases).
-// Mapping every unrelated GPU on Windows WDDM consumes non-local commit budget per adapter and causes OOM (code 2).
-std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
+// Who may read and write a host VMM piece: the host, the current card, and every other card that can map host VMM
+// memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
+// stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
+// card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
+std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
-    for (int d : host_access_extra()) {
-        if (d >= 0 && d != dev && host_mappable(d)) {
-            bool dup = false;
-            for (size_t i = 1; i < a.size(); ++i)
-                if (a[i].location.id == d) { dup = true; break; }
-            if (!dup) a.push_back({{CU_MEM_LOCATION_TYPE_DEVICE, d}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
-        }
-    }
+    if (!all_devices) return a;
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
+    for (int d = 0; d < count; ++d)
+        if (d != dev && host_mappable(d))
+            a.push_back({{CU_MEM_LOCATION_TYPE_DEVICE, d}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
     return a;
 }
 }  // namespace
 
-void set_host_access_devices(const std::vector<int>& devs) {
-    host_access_extra() = devs;
-}
-
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     mapped = 0;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -167,12 +142,12 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
     size_t n = (bytes + g - 1) / g * g;
     CUdeviceptr p = 0;
     const auto refused = [&](const char* op, CUresult error, uint64_t off) {
-        aether::log::warn("aether memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
+        basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
                           op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
     };
     CUresult error = v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices);
     uint64_t off = 0;
     for (; off < n;) {
         const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
@@ -208,10 +183,10 @@ void free_host(uint8_t* ptr, uint64_t mapped) {
     fns().address_free(p, mapped);
 }
 
-uint8_t* reserve(uint64_t bytes) {
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
-    if (!v.ok || v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
+    if (!v.ok || v.reserve(&va, (size_t) bytes, (size_t) align, 0, 0) != CUDA_SUCCESS) return nullptr;
     return reinterpret_cast<uint8_t*>(va);
 }
 
@@ -221,7 +196,7 @@ bool release_range(uint8_t* va, uint64_t bytes) {
     if (!v.ok) return false;
     const CUresult r = v.address_free(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
     if (r == CUDA_SUCCESS) return true;
-    aether::log::error("aether memory", "cuMemAddressFree failed: %s (%d) for %llu B",
+    basalt::log::error("basalt memory", "cuMemAddressFree failed: %s (%d) for %llu B",
                        error_name(r), (int) r, (unsigned long long) bytes);
     return false;
 }
@@ -240,7 +215,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     }
     if (const CUresult r = v.map(p, (size_t) bytes, 0, h, 0); r != CUDA_SUCCESS) {
         if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
-        aether::log::warn("aether memory", "cuMemMap failed: %s (%d) for %llu B", error_name(r), (int) r,
+        basalt::log::warn("basalt memory", "cuMemMap failed: %s (%d) for %llu B", error_name(r), (int) r,
                           (unsigned long long) bytes);
         v.release(h);
         return 0;
@@ -251,7 +226,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     if (const CUresult r = v.set_access(p, (size_t) bytes, &access, 1); r != CUDA_SUCCESS) {
         if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
-        aether::log::warn("aether memory", "cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+        basalt::log::warn("basalt memory", "cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
                           (unsigned long long) bytes);
         v.unmap(p, (size_t) bytes);
         v.release(h);
@@ -265,24 +240,27 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
     const CUresult ru = v.unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
     if (ru != CUDA_SUCCESS) {
-        aether::log::warn("aether memory", "cuMemUnmap failed: %s (%d) for %llu B", error_name(ru), (int) ru,
+        basalt::log::warn("basalt memory", "cuMemUnmap failed: %s (%d) for %llu B", error_name(ru), (int) ru,
                           (unsigned long long) bytes);
         return false;
     }
     const CUresult rr = v.release((CUmemGenericAllocationHandle) handle);
     if (rr != CUDA_SUCCESS) {
-        aether::log::warn("aether memory", "cuMemRelease failed: %s (%d) after unmapping %llu B", error_name(rr),
+        basalt::log::warn("basalt memory", "cuMemRelease failed: %s (%d) after unmapping %llu B", error_name(rr),
                           (int) rr, (unsigned long long) bytes);
     }
     return true;
 }
 
-unsigned long long create(uint64_t bytes) {
+unsigned long long create(uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok) return 0;
     const CUmemAllocationProp prop = device_prop(current_device());
     CUmemGenericAllocationHandle h = 0;
-    return v.create(&h, (size_t) bytes, &prop, 0) == CUDA_SUCCESS ? (unsigned long long) h : 0;
+    const CUresult r = v.create(&h, (size_t) bytes, &prop, 0);
+    if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+    return r == CUDA_SUCCESS ? (unsigned long long) h : 0;
 }
 
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
@@ -305,7 +283,7 @@ bool unmap_only(uint8_t* va, uint64_t bytes) {
     if (!v.ok) return false;
     const CUresult r = v.unmap(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes);
     if (r == CUDA_SUCCESS) return true;
-    aether::log::error("aether memory", "cuMemUnmap failed: %s (%d) for %llu B",
+    basalt::log::error("basalt memory", "cuMemUnmap failed: %s (%d) for %llu B",
                        error_name(r), (int) r, (unsigned long long) bytes);
     return false;
 }
@@ -316,8 +294,8 @@ bool release(unsigned long long handle) {
     if (!v.ok) return false;
     const CUresult r = v.release((CUmemGenericAllocationHandle) handle);
     if (r == CUDA_SUCCESS) return true;
-    aether::log::error("aether memory", "cuMemRelease failed: %s (%d)", error_name(r), (int) r);
+    basalt::log::error("basalt memory", "cuMemRelease failed: %s (%d)", error_name(r), (int) r);
     return false;
 }
 
-}  // namespace aether::core::vmm
+}  // namespace basalt::core::vmm

@@ -1,5 +1,5 @@
 // native_qsa_indexer_body.inc - the code of native_qsa_indexer.cu, included once per shape: Q4_NS names the namespace of the copy and Q4_SHAPE the
-// shape its constants come from (include/aether/models/qwen4exp/shape.hpp).
+// shape its constants come from (include/basalt/models/qwen4exp/shape.hpp).
 namespace Q4_NS {
 namespace {
 constexpr int D = Q4_SHAPE.idx_dim, R = 4, ROT = 64, THREADS = 256;

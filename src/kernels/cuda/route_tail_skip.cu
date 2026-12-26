@@ -1,13 +1,13 @@
-// src/kernels/cuda/route_tail_skip.cu - see aether/kernels/route_lossy.hpp.
-#include "aether/kernels/route_lossy.hpp"
+// src/kernels/cuda/route_tail_skip.cu - see basalt/kernels/route_lossy.hpp.
+#include "basalt/kernels/route_lossy.hpp"
 
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdlib>
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 // One block, one thread per window entry.
@@ -47,9 +47,9 @@ void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int
                                                                                n_expert, counts);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        aether::log::error("aether", "route_tail_skip: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "route_tail_skip: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

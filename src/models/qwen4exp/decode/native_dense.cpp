@@ -1,11 +1,11 @@
-#include "aether/models/qwen4exp/decode/native_dense.hpp"
-#include "aether/model/adapter.hpp"
-#include "aether/core/loader.hpp"
+#include "basalt/models/qwen4exp/decode/native_dense.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/core/loader.hpp"
 #include <cstdlib>
-#include "aether/core/weights.hpp"
-#include "aether/artifact/gguf_reader.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/platform/memory.hpp"
+#include "basalt/core/weights.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -16,7 +16,7 @@
 #include <memory>
 #include <set>
 
-namespace aether::core {
+namespace basalt::core {
 namespace {
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 std::set<std::string> g_elsewhere;      // set_served_elsewhere
@@ -25,7 +25,7 @@ bool in_range(const std::string& name) {
     const int l = std::atoi(name.c_str() + 4);
     return l >= g_layer_lb && l < g_layer_le;
 }
-bool eligible(const aether::TensorInfo& tensor, bool include_ple_key) {
+bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
@@ -54,9 +54,9 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
                                std::set<std::string>& out, std::string& err) {
     try {
         for (const auto& path : shards) {
-            aether::GgufFile gguf(path);
+            basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && aether::kernels::native_mmvq_supported(tensor.type) &&
+                if (eligible(tensor, include_ple_key) && basalt::kernels::native_mmvq_supported(tensor.type) &&
                     tensor.shape.size() == 2)
                     out.insert(tensor.name);
         }
@@ -77,14 +77,14 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
     out = 0;
     try {
         for (const auto& path : shards) {
-            aether::GgufFile gguf(path);
+            basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name) || g_elsewhere.count(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
-                if (!aether::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
+                if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += aether::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                out += basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
                                                                  (int) tensor.shape[1]);
             }
         }
@@ -101,14 +101,14 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
     shared = 0;
     try {
         for (const auto& path : shards) {
-            aether::GgufFile gguf(path);
+            basalt::GgufFile gguf(path);
             for (const auto& tensor : gguf.tensors()) {
                 if (!eligible(tensor, include_ple_key) || g_elsewhere.count(tensor.name) ||
-                    !aether::kernels::native_mmvq_supported(tensor.type) ||
+                    !basalt::kernels::native_mmvq_supported(tensor.type) ||
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = aether::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
                                                                                  (int) tensor.shape[1]);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
@@ -124,7 +124,7 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
 
 void NativeDense::set_layer_range(int lb, int le) { g_layer_lb = lb; g_layer_le = le; }
 bool NativeDense::projection_name(const std::string& name) {
-    aether::TensorInfo t;
+    basalt::TensorInfo t;
     t.name = name;
     return name != "blk.1.ple_key.weight" && eligible(t, false);
 }
@@ -191,12 +191,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         std::set<uint64_t> split_numbers;
         bool have_architecture = false;
         for (const auto& path : shards) {
-            aether::GgufFile gguf(path);
+            basalt::GgufFile gguf(path);
             const auto* count = gguf.get("split.count");
             const auto* number = gguf.get("split.no");
             const auto* tensors = gguf.get("split.tensors.count");
             if (gguf.get("general.architecture")) {
-                err = aether::model::check_architecture(gguf);
+                err = basalt::model::check_architecture(gguf);
                 if (!err.empty()) return false;
                 have_architecture = true;
                 if (count && number && tensors && number->u == 0 && count->u > 1) {
@@ -222,23 +222,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             // an ignored tensor must not overlap the native matrix that follows it.
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
-                int block_elements = 0, block_bytes = 0;
-                uint64_t elements = 1;
-                if (tensor.shape.empty() || !aether::block_geometry(tensor.type, block_elements, block_bytes) ||
-                    tensor.shape[0] % (uint64_t) block_elements != 0) {
-                    err = "native dense: invalid block geometry " + tensor.name; return false;
+                const uint64_t bytes = basalt::tensor_payload_bytes(tensor);
+                if (bytes == 0) {
+                    err = "native dense: invalid shape or block geometry " + tensor.name; return false;
                 }
-                for (uint64_t dimension : tensor.shape) {
-                    if (!dimension || elements > (std::numeric_limits<uint64_t>::max)() / dimension) {
-                        err = "native dense: invalid tensor extent " + tensor.name; return false;
-                    }
-                    elements *= dimension;
-                }
-                const uint64_t blocks = elements / (uint64_t) block_elements;
-                if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) block_bytes) {
-                    err = "native dense: tensor byte count overflow " + tensor.name; return false;
-                }
-                const uint64_t bytes = blocks * (uint64_t) block_bytes;
                 if (tensor.offset > payload || bytes > payload - tensor.offset) {
                     err = "native dense: truncated payload " + tensor.name; return false;
                 }
@@ -259,7 +246,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
-                if (!aether::kernels::native_mmvq_supported(tensor.type)) continue;
+                if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
@@ -267,7 +254,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = aether::kernels::native_mmvq_weight_bytes(
+                const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
                 void* where = nullptr;
                 DevicePtr own;
@@ -306,7 +293,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (!loader.run(file_plan, upload_err)) { err = "native dense upload: " + upload_err; return false; }
         }
         void* allocation = nullptr;
-        const auto status = cudaMalloc(&allocation, aether::kernels::native_q8_1_bytes(max_in));
+        const auto status = cudaMalloc(&allocation, basalt::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
         if (status != cudaSuccess) { err = std::string("native dense scratch: ") + cudaGetErrorString(status); return false; }
         // All checks and allocations finish before publishing any reference.
@@ -327,4 +314,4 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
         return false;
     }
 }
-} // namespace aether::core
+} // namespace basalt::core

@@ -1,10 +1,10 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
-#include "aether/core/weights.hpp"
-#include "aether/core/loader.hpp"
-#include "aether/core/load_progress.hpp"
+#include "basalt/core/weights.hpp"
+#include "basalt/core/loader.hpp"
+#include "basalt/core/load_progress.hpp"
 
-#include "aether/platform/file.hpp"
-#include "aether/platform/memory.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -16,7 +16,7 @@
 #include <cstring>
 #include <limits>
 
-namespace aether::core {
+namespace basalt::core {
 namespace {
 
 bool add_u64(uint64_t a, uint64_t b, uint64_t& out) {
@@ -315,7 +315,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // a row that carries a shape only - the GGUF form must serve it
             err = r.name + ": the pack is incomplete: it indexes this tensor but holds no copy the engine reads (only its GGUF "
-                           "form's shape)";
+                           "form's shape). Rebuild the pack with tools/convert/convert.py, or use one that loads";
             return false;
         }
         if (r.file != cur_file) {
@@ -512,4 +512,18 @@ bool WeightTable::set_native(const std::string& name, const void* data, int type
     return true;
 }
 
-}  // namespace aether::core
+bool WeightTable::set_shape(const std::string& name, int64_t ne0, int64_t ne1, const void* data, uint64_t bytes) {
+    const auto it = table_.find(name);
+    if (it == table_.end()) return false;
+    it->second.ne0 = ne0;
+    it->second.ne1 = ne1;
+    it->second.elements = ne0 * (ne1 > 0 ? ne1 : 1);
+    if (data != nullptr) {
+        it->second.data = data;
+        it->second.resident = true;
+    }
+    if (bytes > 0) it->second.bytes = bytes;
+    return true;
+}
+
+}  // namespace basalt::core

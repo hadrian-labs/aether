@@ -2,7 +2,7 @@
 // against a double-precision host reference, independence from the window width and position, chunked hashing
 // against whole-sequence hashing, a microbench, and (with --fixture DIR) real layers against the per-layer
 // fixtures, including the hashed table rows read from the pack (--pack PATH).
-#include "aether/models/deepseek41/kernels.hpp"
+#include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 #include "test_util.hpp"
 
@@ -11,7 +11,7 @@
 #include <cstring>
 
 using namespace dstest;
-using namespace aether::models::deepseek41;
+using namespace basalt::models::deepseek41;
 
 namespace {
 

@@ -2,7 +2,7 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
 // count, so that share is said beside it
@@ -13,7 +13,7 @@ void Runtime::log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded
         std::snprintf(off, sizeof off, "; %lld more read by the GPU over PCIe or from another GPU (%.1f%% of "
                       "all %lld routed)", (long long) offloaded, 100.0 * (double) offloaded / (double) (lookups + offloaded),
                       (long long) (lookups + offloaded));
-    aether::log::info("aether serve", "decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s",
+    basalt::log::info("basalt serve", "decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s",
                       100.0 * (double) hits / (double) lookups, (long long) hits, (long long) lookups, off);
 }
 
@@ -62,7 +62,7 @@ Flow Request::complete() {
     if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
             if (!checkpoint_mount(*c)) {
-                aether::log::warn("aether serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
+                basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
                                   runtime_.err.c_str());
                 runtime_.err.clear();
                 runtime_.live.clear();
@@ -87,37 +87,34 @@ Flow Request::complete() {
     //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
-    ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
+    //      [read ms]   (the net prompt read: from the RESUME to the read's end, without the restore's time)
+    std::string ram_msg;
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        ram_msg = runtime_.ram_stop_reason;
+    }
+    ram_out = !ram_msg.empty() || !kv_stop.empty();
     if (!kv_stop.empty()) {
-        aether::log::warn("aether serve", "request stopped after %lld tokens: %s", (long long) produced_n,
+        basalt::log::warn("basalt serve", "request stopped after %lld tokens: %s", (long long) produced_n,
                           kv_stop.c_str());
         std::printf("ERR %s\n", kv_stop.c_str());
     } else if (ram_out) {
         // the client gets the reason as the request's error; the engine stays up for the next request
-        uint64_t avail = 0, floor = 0;
-        aether::platform::MemoryStalls stalls;
-        (void) aether::platform::ram_guard_level(&avail, &floor, &stalls);
-        // what the engine grew by since it was ready, and what the rest of the drop in free RAM went to
-        const uint64_t rss = (uint64_t) aether::platform::process_memory().rss_mib << 20;
-        const uint64_t own = rss > runtime_.ready_rss ? rss - runtime_.ready_rss : 0;
-        const uint64_t drop = runtime_.ready_avail > avail ? runtime_.ready_avail - avail : 0;
-        const std::string msg = aether::platform::ram_stop_message(avail, floor, aether::platform::ram_hard_floor(floor),
-                                                                   stalls, drop > own ? drop - own : 0, own);
-        aether::log::error("aether", "%s", msg.c_str());
-        std::printf("ERR %s\n", msg.c_str());
+        basalt::log::error("basalt", "%s", ram_msg.c_str());
+        std::printf("ERR %s\n", ram_msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
-    for (const std::string& l : runtime_.gaps.take_lines()) aether::log::raw_text(l);   // the last gap warning lines first
+    for (const std::string& l : runtime_.gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     // a request that yields or goes on in a batch slot: its slot prints the summary when the slot ends
     if (yielded_at < 0 && runtime_.admit_slot < 0)
-        if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) aether::log::raw_text(sum);
+        if (const std::string sum = runtime_.gaps.take_request_summary(slot_b < 0 ? 0 : slot_b); !sum.empty()) basalt::log::raw_text(sum);
     if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
+    if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld %.1f\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                 (long long) resume, (long long) dc.hits, (long long) dc.lookups,
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
-                (long long) dc.offloaded, (long long) windows);
+                (long long) dc.offloaded, (long long) windows, read_ms);
     std::fflush(stdout);
     // Drain the main adaptive pipeline once the reply is out. A peer refill can still own an unpublished slot.
     if (!tiers_settle()) {
@@ -129,9 +126,11 @@ Flow Request::complete() {
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
     else
         std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-    char prompt_txt[192];
-    std::snprintf(prompt_txt, sizeof prompt_txt, "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s)", (long long) n,
-                  (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0);
+    char prompt_txt[256];
+    std::snprintf(prompt_txt, sizeof prompt_txt,
+                  "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
+                  (long long) n, (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0,
+                  read_ms, read_ms > 0 ? 1000.0 * read_n / read_ms : 0.0);
     bool in_batch = false;
     if (runtime_.admit_slot >= 0) {   // the slots: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : batch_first ? !cancelled && (int64_t) runtime_.live.size() == p
@@ -140,17 +139,17 @@ Flow Request::complete() {
         const auto tc0 = Clock::now();
         // the draft layer's cell for the prompt's last token (it pairs with the first generated one), then its K/V
         if (cont && !batch_first && !admit_draft()) {
-            aether::log::error("aether serve", "batch admission failed: %s", runtime_.err.c_str());
+            basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
             cont = false;
         }
         if (cont && in_slot) {   // the slot holds the prompt already; only its draft K/V is staged
             slot_state_back(runtime_.admit_slot);
             if (!slot_draft_keep(runtime_.admit_slot)) {
-                aether::log::error("aether serve", "batch admission failed: %s", runtime_.err.c_str());
+                basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
                 cont = false;
             }
         } else if (cont && !runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err)) {
-            aether::log::error("aether serve", "batch admission failed: %s", runtime_.err.c_str());
+            basalt::log::error("basalt serve", "batch admission failed: %s", runtime_.err.c_str());
             runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
             cont = false;
         }
@@ -166,19 +165,25 @@ Flow Request::complete() {
             slot_init(sl);
             sl.x = x;
             sl.p = p;
-            if (defer_read >= 0) {   // the slot reads the rest of the prompt in its windows, then takes the turn checkpoint
+            if (defer_read >= 0) {   // the slot takes any turn checkpoint still ahead of the deferred read
                 sl.pend.assign(ids32.begin() + defer_read + 1, ids32.begin() + n);
-                sl.pend_check = part_checkpoint(n - 1);
+                if (turn_at > defer_read) sl.pend_check = turn_at;
+                sl.pend_anchor = sl.pend_check >= 0 && turn_anchor;
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
-            if (aether::core::diagnostics().decode_timing) {
+            if (basalt::core::diagnostics().decode_timing) {
                 sl.decode_timing.emplace();
                 sl.decode_timing->adapt0 = runtime_.slot_session(runtime_.admit_slot).decode_adapt_stats();
                 sl.decode_timing->first_tokens = sl.produced;
             }
+            // a token the slot writes first ends this pass's first-token clock
+            sl.first_token_timing = std::move(first_token_timing);
+            first_token_timing.reset();
+            if (sl.first_token_timing && !sl.first_token_timing->emitted)
+                sl.first_token_timing->mark(FirstTokenTiming::Setup, sl.t0);
             sl.sum_prompt = prompt_txt;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
@@ -192,21 +197,22 @@ Flow Request::complete() {
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
+                            sl.grammar_resamples = grammar_resamples;
                             sl.script_guard = script_guard;
                             sl.bias = req_bias_present ? req_bias : std::vector<float>{};
             // the slot keeps its conversation's shortest checkpoint (the system prompt, which other requests may
             // share) and its longest ones (its next turn, and the turn before it for a turn after a side request)
             select_slot_checkpoints(runtime_.checks, runtime_.live,
                                     [](const int32_t* a, size_t n_ids, const int32_t* b) {
-                                        return aether::core::conversation_ids_equal(a, n_ids, b);
+                                        return basalt::core::conversation_ids_equal(a, n_ids, b);
                                     },
                                     sl.checks, runtime_.req_imgs.size() > 1 ? runtime_.req_imgs.back().start : -1,
                                     media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id));
-            aether::log::info("aether batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
+            basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }
         if (!cont) {   // the request ends here, not in the batch: its summary now (slot_b == admit_slot for an admitted request)
-            if (const std::string sum = runtime_.gaps.take_request_summary(runtime_.admit_slot); !sum.empty()) aether::log::raw_text(sum);
+            if (const std::string sum = runtime_.gaps.take_request_summary(runtime_.admit_slot); !sum.empty()) basalt::log::raw_text(sum);
         }
         if (!ram_out)   // (after ERR the server reads no BADM)
             std::printf("BADM %d %d\n", runtime_.admit_slot, cont ? (batch_first ? 2 : 1) : 0);   // 2: no token yet
@@ -225,6 +231,7 @@ Flow Request::complete() {
             sb.imgs = runtime_.live_imgs;
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
             sb.idle_busy = runtime_.busy_now();
+            sb.idle_wall = Clock::now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
             if (sb.cached && !slot_draft_keep(slot_b)) {
                 runtime_.err.clear();
@@ -239,9 +246,13 @@ Flow Request::complete() {
         }
     } else {
         runtime_.solo_idle_busy = runtime_.busy_now();
+        runtime_.solo_idle_wall = Clock::now();
     }
     if (!in_batch) {   // a request that goes on in a batch slot: the slot's end prints its summary
-        aether::log::info("aether serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
+        if (gguard != nullptr) Runtime::log_grammar_counts(*gguard, grammar_resamples);
+        if (first_token_timing && first_token_timing->emitted)
+            basalt::log::info("basalt serve", "%s", first_token_timing->line().c_str());
+        basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
         report_request(dc);
@@ -250,4 +261,4 @@ Flow Request::complete() {
     return Flow::next;
 }
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

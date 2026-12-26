@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <string>
 
-using namespace aether::models::inkling2;
+using namespace basalt::models::inkling2;
 
 namespace {
 int failures = 0;
@@ -56,14 +56,14 @@ int main() {
     const LayerArgs bigger = build_layer_args(fix_ram_rows, fix_pairs, 4 /* cpu_held */, 272.0, fix_n_embd, fix_n_used);
     expect(bigger.main_bytes > fix.main_bytes, "main_bytes grows with the CPU-held count");
     // the price charges the returns: the take rises as the link widens for the same fixture
-    const aether::prefill::ShareRates fix_narrow{1.6e10, 3.9e9, 4.9e6, 4.9e6, 0.0};
+    const basalt::prefill::ShareRates fix_narrow{1.6e10, 3.9e9, 4.9e6, 4.9e6, 0.0};
     const auto fix_narrow_d = layer_arena(fix, fix_narrow);
     expect(fix_narrow_d.take == 0, "a narrow link1 takes none");
-    const aether::prefill::ShareRates fix_wide{1.6e10, 1.6e10, 4.9e6, 4.9e6, 0.0};
+    const basalt::prefill::ShareRates fix_wide{1.6e10, 1.6e10, 4.9e6, 4.9e6, 0.0};
     const auto fix_wide_d = layer_arena(fix, fix_wide);
     expect(fix_wide_d.take > 0, "a wide link1 takes some: the peer computes them");
     expect(fix_wide_d.take < (int) fix.ram_rows.size(), "the wide link1 takes only some of the run");
-    const aether::prefill::ShareRates fix_wider{1.6e10, 2.0e10, 4.9e6, 4.9e6, 0.0};
+    const basalt::prefill::ShareRates fix_wider{1.6e10, 2.0e10, 4.9e6, 4.9e6, 0.0};
     const auto fix_wider_d = layer_arena(fix, fix_wider);
     expect(fix_wider_d.take > fix_wide_d.take, "the take rises as the link widens: the returns are priced");
     expect(fix_wider_d.take > 0 && fix_wider_d.take < (int) fix.ram_rows.size(), "an interior take (0 < take < n) for a wider rate");
@@ -78,7 +78,7 @@ int main() {
     const LayerArgs pin = build_layer_args(pin_ram_rows, 32768, 0 /* cpu_held */, 4.479e6, 2304, 8);
     expect(pin.blob == 4.479e6, "blob is the expert stride the arena reads at");
     expect(pin.main_bytes == 0.0, "every spilled expert is peer-held: main_bytes is 0, never negative");
-    const aether::prefill::ShareRates pin_rates{pin_link0, pin_link1, pin_rows0, pin_rows1, 0.0};
+    const basalt::prefill::ShareRates pin_rates{pin_link0, pin_link1, pin_rows0, pin_rows1, 0.0};
     const auto pin_decision = layer_arena(pin, pin_rates);
     expect(pin_decision.arena, "the pinned rates take the arena: the crossing is the bottleneck");
     expect(pin_decision.take > 0 && pin_decision.take < (int) pin.ram_rows.size(),
@@ -107,13 +107,13 @@ int main() {
     }
 
     // --- the link pre-test: a wide link keeps the second card the run
-    const aether::prefill::ShareRates wide_rates{pin_link0, pin_link0, pin_rows0, pin_rows0, 0.0};
+    const basalt::prefill::ShareRates wide_rates{pin_link0, pin_link0, pin_rows0, pin_rows0, 0.0};
     const auto wide_rate_decision = layer_arena(pin, wide_rates);
     expect(!wide_rate_decision.arena, "a wide link is not taken: the crossing is not the bottleneck");
 
     // --- the margin's two sides: a win under a quarter commits the arena for nothing, a win over it justifies it
     const LayerArgs margin_args{{250, 250, 250, 250}, 0, 1.2e9, 0, 9280, 9216, 0.0, 1.0e6};
-    const aether::prefill::ShareRates margin_rates{1.0e10, 9.0e9, 4.0e6, 1.0e6, 0.0};
+    const basalt::prefill::ShareRates margin_rates{1.0e10, 9.0e9, 4.0e6, 1.0e6, 0.0};
     const auto margin_decision = layer_arena(margin_args, margin_rates);
     expect(!margin_decision.arena, "a win under the margin is not taken");
     expect(pin_decision.arena, "the pinned rates' win is over the margin: the arena is taken");

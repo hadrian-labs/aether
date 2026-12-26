@@ -2,7 +2,7 @@
 #include "dec_moe_prelude.cuh"
 #include "dec_moe_vram.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 
 // cooperative: the grid is resident at once (the down items wait on other blocks' gate/up items)
 template<typename F>
@@ -19,7 +19,7 @@ void dm_vram_launch(F kernel, int blocks, void* stream, const DmPlan* plan, cons
     cfg.numAttrs = 1;
     const cudaError_t e = cudaLaunchKernelEx(&cfg, kernel, plan, xq, L, gate, up, out, sync);
     if (e != cudaSuccess) {
-        aether::log::error("aether", "dec_moe_vram: %s", cudaGetErrorString(e));
+        basalt::log::error("basalt", "dec_moe_vram: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }
@@ -53,4 +53,4 @@ int dm_vram_pair_launch(const NativeExpertLayout& L, bool tma, const DmPlan* pla
     return blocks;
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

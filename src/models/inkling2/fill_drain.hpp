@@ -1,10 +1,10 @@
-// src/models/inkling2/fill_drain.hpp - what a call's end does with a card's projection fill (session.cpp): nothing when
+// src/models/inkling2/fill_drain.hpp - what a call's end does with a card's projection fill (session_forward.cpp): nothing when
 // its join was queued, a wait for its stream otherwise, and an unconfirmed completion when the card's window stream is
 // capturing or its capture status cannot be read (a host wait is not allowed during a capture, and a failed query can be
 // an earlier error of that work).
 #pragma once
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 enum class FillDrain { Done, Wait, Unconfirmed };
 
@@ -16,4 +16,4 @@ inline FillDrain fill_drain(bool pending, bool query_ok, bool capturing) {
     return FillDrain::Wait;
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

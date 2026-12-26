@@ -1,7 +1,7 @@
 // src/models/qwen4exp/kernels/dec_moe_kernels.cuh - the decode MoE tail's route, stage, wait and test kernels (one TU: dec_moe.cu), on dec_moe.cuh's device code.
 #pragma once
 
-namespace aether::kernels {
+namespace basalt::kernels {
 namespace {
 
 // Block 0 plans CUDA0's groups and publishes the ring's header; the other blocks quantize the FFN input (256 values
@@ -49,20 +49,6 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         else if (s_kind[tid] >= 3) atomicAdd(&s_nx[s_kind[tid] - 3], 1);
     }
     __syncthreads();
-    if (a.peer_min_ent > 0 && a.n_x == 0 && s_ncpu == 0 && s_npeer > 0 && s_npeer <= a.peer_min_ent) {
-        __shared__ int32_t s_p0, s_pmulti;
-        if (tid == 0) { s_p0 = -1; s_pmulti = 0; }
-        __syncthreads();
-        if (tid < n && s_kind[tid] == 2) atomicCAS(&s_p0, -1, s_ids[tid]);
-        __syncthreads();
-        if (tid < n && s_kind[tid] == 2 && s_ids[tid] != s_p0) s_pmulti = 1;
-        __syncthreads();
-        if (s_pmulti == 0) {
-            if (tid < n && s_kind[tid] == 2) s_kind[tid] = -1;
-            if (tid == 0) { s_ncpu = s_npeer; s_npeer = 0; }
-            __syncthreads();
-        }
-    }
     int npeers = s_npeer;   // every peer's entries
     for (int q = 0; q < a.n_x; ++q) npeers += s_nx[q];
     const bool plan = a.mode != 2, pub = a.mode != 1;
@@ -129,29 +115,14 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         const long long i = (long long) (blockIdx.x - 1) * kDmThreads + tid;
         const long long nv = (long long) a.n_tok * a.n_embd;
         void* xq = plan ? a.xq : a.xq_pub;
-        const bool need_peer_rows = npeers > 0 || a.warm_rows || (!a.peer_idle_gate && a.rows);
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
             const float xi = a.x[i];
-            if (xq != nullptr && (plan || (need_peer_rows && !a.xh))) q8_1_store(xi, (block_q8_1*) xq, i);
+            if (plan || ((npeers > 0 || a.rows) && !a.xh)) q8_1_store(xi, (block_q8_1*) xq, i);
             if (pub && s_ncpu > 0) a.x_m[i] = xi;
             // the peers' f16 rows: the first eight values of a 16-value group write its pairs (v_j, v_{j+8})
-            if (pub && a.xh && need_peer_rows) {
-                if (a.xh_hadamard == 16) {
-                    float hxi = xi;
-                    const int lane16 = tid & 15;
-#pragma unroll
-                    for (int step = 1; step < 16; step <<= 1) {
-                        const float other = __shfl_xor_sync(0xffffffffu, hxi, step);
-                        hxi = (lane16 & step) ? (other - hxi) : (hxi + other);
-                    }
-                    hxi *= 0.25f;
-                    const float hi8 = __shfl_down_sync(0xffffffffu, hxi, 8);
-                    if ((i & 15) < 8)
-                        ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] = pack_half2(hxi, hi8);
-                } else if ((i & 15) < 8) {
-                    ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] = pack_half2(xi, a.x[i + 8]);
-                }
-            }
+            if (pub && a.xh && (npeers > 0 || a.rows) && (i & 15) < 8)
+                ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] =
+                    pack_half2(xi, a.x[i + 8]);
         }
         if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
             __shared__ float s_gp[kDmThreads / 32];
@@ -167,7 +138,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
                 a.sh_part[blockIdx.x - 1] = gs;
             }
         }
-        if (pub && xq != nullptr && !a.xh && need_peer_rows) {
+        if (pub && !a.xh && (npeers > 0 || a.rows)) {
             __syncthreads();
             // this block's 8 q8_1 blocks (288 bytes) to mapped memory, 16 bytes per thread
             const long long b0 = (long long) (blockIdx.x - 1) * (kDmThreads / 32);
@@ -179,18 +150,19 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         }
     }
     if (!pub) return;
-    __threadfence_system();
+    // system-scope fences only in the last arriving block, not once per block: each publishing block fences GPU scope before arriving
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;
         if (arrived == gridDim.x) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
             *a.ctr = 0u;
-            if (a.stats != nullptr) a.stats[0] = dm_clock();
             __threadfence_system();
+            if (a.stats != nullptr) a.stats[0] = dm_clock();
             // the peer's word: the ring, the tokens and whether it has entries (it fetches nothing otherwise)
-            const bool send_rows = a.rows && (!a.peer_idle_gate || s_npeer > 0);
-            *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
-                                                 (send_rows ? 1u << 29 : 0u);
+            doorbell_store_release(a.peer_seq_m, a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u));
             dm_xring_doorbells(a, s_nx);
             *(volatile uint32_t*) a.host_seq_m = a.ring;
             __threadfence_system();
@@ -208,7 +180,7 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
         dm_stat_record(stats, plan, layer);
         return;
     }
-    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (*peer_done < ring) spin_pause();
+    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) spin_pause();
     if (plan->counts[3] > 0) while (*host_flag < ring) spin_pause();
     __threadfence_system();
     pdl_wait();   // started during the down kernel: its rows are complete once this returns
@@ -236,4 +208,4 @@ __global__ void __launch_bounds__(kDmThreads) dm_test_kernel(NativeExpertLayout 
 
 
 }  // namespace
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

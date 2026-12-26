@@ -19,11 +19,11 @@
 
 #include "models/glm5next/pack.hpp"
 
-namespace aether::prefill::mmq {
+namespace basalt::prefill::mmq {
 class Context;
-}  // namespace aether::prefill::mmq
+}  // namespace basalt::prefill::mmq
 
-namespace aether::models::glm5next {
+namespace basalt::models::glm5next {
 
 class GlmModel;
 class GlmSession;
@@ -267,4 +267,4 @@ private:
     uint32_t join_seq_ = 0;            ///< the value the next block's sum queues behind
 };
 
-}  // namespace aether::models::glm5next
+}  // namespace basalt::models::glm5next

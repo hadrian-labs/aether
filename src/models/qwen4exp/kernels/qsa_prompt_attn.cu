@@ -1,10 +1,10 @@
-// src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/aether/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
+// src/models/qwen4exp/kernels/qsa_prompt_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp.
 #include <cstdlib>
-#include "aether/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q8.hpp"
-#include "aether/models/qwen4exp/kernels/kv_q4.hpp"
-#include "aether/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "aether/kernels/kv_fp4.cuh"
+#include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 for the body's NVFP4 decode
 #include "fwht256.cuh"   // fwht256_regs, which the body's gated NVFP4 kernel rotates q and its output with (the body
                           // is included inside a namespace, so the header comes in here)
@@ -17,11 +17,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
-#include "aether/log.hpp"
+#include "basalt/log.hpp"
 
-#include "aether/models/qwen4exp/shape.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
-namespace aether::kernels {
+namespace basalt::kernels {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;
 using models::qwen4exp::kMoeShape;
@@ -63,4 +63,4 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     }
 }
 
-}  // namespace aether::kernels
+}  // namespace basalt::kernels

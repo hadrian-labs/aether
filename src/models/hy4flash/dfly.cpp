@@ -1,16 +1,16 @@
 // src/models/hy4flash/dfly.cpp - the DFly2 drafter on the device: weights, the tap, and the block pass (dfly.hpp).
-#include "aether/core/device_copy.hpp"
-#include "aether/core/on_device.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/on_device.hpp"
 #include "models/hy4flash/dfly.hpp"
 
-#include "aether/kernels/bf16_gemv.hpp"
-#include "aether/kernels/dense_ops.hpp"
-#include "aether/kernels/native_mmvq.hpp"
-#include "aether/kernels/pdl.hpp"
-#include "aether/kernels/q80_screen.hpp"
-#include "aether/log.hpp"
-#include "aether/models/hy4flash/dfly_kernels.hpp"
-#include "aether/models/hy4flash/kernels.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q80_screen.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/hy4flash/dfly_kernels.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 #include "models/hy4flash/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -21,9 +21,9 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 namespace {
-namespace bk = aether::kernels;
+namespace bk = basalt::kernels;
 }  // namespace
 
 // ---- weights ------------------------------------------------------------------------------------------------------------
@@ -160,7 +160,7 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
         it.conv = s.f32 ? core::Conv::Bf16ToF32 : s.q4 ? core::Conv::Bf16ToQ4_0 : s.q8 ? core::Conv::Bf16ToQ8_0 : core::Conv::Copy;
         reads.add(it);
     }
-    aether::log::info("aether hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (Q8_0 and Q4_0 projections)", d.layers,
+    basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (Q8_0 and Q4_0 projections)", d.layers,
                       d.kv_layers.front(), d.kv_layers.back(), (double) w->bytes() / (double) (1ull << 30));
     out = std::move(w);
     return {};
@@ -398,7 +398,7 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
             err = "no embedding row for the drafter's mask token";
             return false;
         }
-        aether::core::device_copy(&p.bias, w.conf_b, 4, cudaMemcpyDeviceToHost);
+        basalt::core::device_copy(&p.bias, w.conf_b, 4, cudaMemcpyDeviceToHost);
         p.ready = true;
     }
     try {
@@ -646,7 +646,7 @@ model::Result DflyHook::draft_begin(int32_t anchor, int64_t pos, int n, const st
         const std::string base = dump_ + "/dfly_" + std::to_string(pos) + "_";
         auto put = [&](const std::string& name, const void* dev, size_t bytes) {
             std::vector<uint8_t> h(bytes);
-            aether::core::device_copy(h.data(), dev, bytes, cudaMemcpyDeviceToHost);
+            basalt::core::device_copy(h.data(), dev, bytes, cudaMemcpyDeviceToHost);
             if (std::FILE* f = std::fopen((base + name).c_str(), "wb")) {
                 std::fwrite(h.data(), 1, bytes, f);
                 std::fclose(f);
@@ -697,4 +697,4 @@ model::Result DflyHook::draft_end(int32_t* ids, float* conf, int max_n, int& n, 
     return {};
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

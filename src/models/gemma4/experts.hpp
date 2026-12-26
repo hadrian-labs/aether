@@ -2,8 +2,8 @@
 // of blobs, the others computed by the CPU pool beside the card's.
 #pragma once
 
-#include "aether/core/expert_tier.hpp"
-#include "aether/models/gemma4/kernels.hpp"
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -11,7 +11,7 @@
 #include <memory>
 #include <string>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 class Gemma4Model;
 
@@ -61,4 +61,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

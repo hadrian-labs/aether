@@ -4,7 +4,7 @@
 // probed (a call under capture before the first probe, or an optional probe that ran out of memory).
 #pragma once
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 enum class WindowPlan { Rings, Registers, RegistersPingPong };
 
@@ -17,4 +17,4 @@ inline WindowPlan window_plan(bool probed, int plain, int ping_pong, int rings) 
     return ping_pong >= plain ? WindowPlan::RegistersPingPong : WindowPlan::Registers;
 }
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

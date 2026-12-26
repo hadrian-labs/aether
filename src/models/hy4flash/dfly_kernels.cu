@@ -1,6 +1,6 @@
-// src/models/hy4flash/dfly_kernels.cu - kernels of the DFly2 drafter (include/aether/models/hy4flash/dfly_kernels.hpp).
-#include "aether/models/hy4flash/dfly_kernels.hpp"
-#include "aether/models/hy4flash/kernels.hpp"
+// src/models/hy4flash/dfly_kernels.cu - kernels of the DFly2 drafter (include/basalt/models/hy4flash/dfly_kernels.hpp).
+#include "basalt/models/hy4flash/dfly_kernels.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -8,7 +8,7 @@
 
 #include <stdexcept>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 namespace {
 
 constexpr int kMaxRows = 8;
@@ -151,4 +151,4 @@ void dfly_gate_add(const float* base, const float* fused, const float* gate, int
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash

@@ -7,13 +7,13 @@
 // layers let a picture's rows attend to each other both ways.
 #pragma once
 
-#include "aether/vision/preprocess.hpp"
+#include "basalt/vision/preprocess.hpp"
 
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 
 /// The projector's name in the pack's `vision/mmproj` section.
 inline constexpr const char* kProjector = "gemma4v";
@@ -35,4 +35,4 @@ bool plan_image(int w, int h, int patch, int k, int max_cells, ImagePlan& p, std
 /// as the processor's RGB conversion composites it, resized to the plan's size when it says so (Pillow-style bicubic).
 vision::Image encoder_input(const vision::Image& src, const std::vector<uint8_t>& alpha, const ImagePlan& p);
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

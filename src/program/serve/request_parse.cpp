@@ -1,16 +1,19 @@
 // src/program/serve/request_parse.cpp - request parse operations.
 #include "request.hpp"
-#include "aether/core/progress.hpp"
+#include "basalt/core/progress.hpp"
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
 
 #include <algorithm>
 
-namespace aether::program::serve {
+namespace basalt::program::serve {
 
 Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
-    runtime_.ram_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        runtime_.ram_stop_reason.clear();
+    }
     runtime_.err.clear();
     if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;
@@ -54,15 +57,20 @@ Flow Request::parse() {
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
-    // ppl=K [ppl_t=T]: quality gate (aether/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
-    // the chunk teacher-forced through verify windows of T tokens, every token committed
+    // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
+    // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
+    // the same tokens through the same windows without scoring or writing rows (a timing mode); ppl_force=1
+    // drafts and sizes the windows as decoding does and judges the drafts against the chunk's tokens, so every
+    // drafting rule writes the same text (a timing mode for drafting, rows not scored)
     req_ppl = -1;
     req_ppl_t = 3;
-    // score=N [score_top=K]: the ids are a token stream scored from position N on (aether/program/ppl_gate.hpp)
+    req_ppl_score = 1;
+    req_ppl_force = 0;
+    // score=N [score_top=K]: the ids are a token stream scored from position N on (basalt/program/ppl_gate.hpp)
     req_score = -1;
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
-    req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -80,10 +88,11 @@ Flow Request::parse() {
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "script_filter") {
                 const std::string val = tok.substr(eq + 1);
-                if (val == "off") req_script_filter = aether::program::CommonOptions::ScriptFilter::off;
-                else if (val == "auto") req_script_filter = aether::program::CommonOptions::ScriptFilter::auto_mode;
-                else if (val == "ban-cjk") req_script_filter = aether::program::CommonOptions::ScriptFilter::ban_cjk;
-                else { std::printf("ERR script_filter: expected off, auto, or ban-cjk\n"); return Flow::next; }
+                if (val == "off") req_script_filter = basalt::program::CommonOptions::ScriptFilter::off;
+                else if (val == "auto") req_script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
+                else if (val == "ban-cjk") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
+                else if (val == "ban-latin") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_latin;
+                else { std::printf("ERR script_filter: expected off, auto, ban-cjk or ban-latin\n"); return Flow::next; }
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
@@ -123,6 +132,8 @@ Flow Request::parse() {
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "ppl_score") req_ppl_score = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "ppl_force") req_ppl_force = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
             // unknown keys are skipped: the ids start at the first token without '='
@@ -163,12 +174,12 @@ Flow Request::parse() {
              req_xtc_prob > 0.0f) {
         // the list filters run on the top_k survivors (koboldcpp's chain applies them after top_k too); the
         // wide path (top_k off or over 64) does not carry them
-        if (req_top_k <= 0 || req_top_k > aether::kernels::kSamplerNarrowMax)
+        if (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax)
             bad = "tfs, typ, top_a, xtc_p: the list filters need top_k 1..64";
     } else if (req_dyna_low != req_dyna_high || req_smooth_factor > 0.0f) {
         // dynatemp and smoothing reshape the list the pick softmaxes; the engine implements them on the
         // narrow path only (the same list scope), so they are refused on the wide path too
-        if (req_top_k <= 0 || req_top_k > aether::kernels::kSamplerNarrowMax)
+        if (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax)
             bad = "dyna_lo/dyna_hi, sm_f: the dynamic temperature needs top_k 1..64";
     }
     else if (!(req_relax >= 0.0f && req_relax <= 1.0f)) bad = "relax: 0..1";
@@ -182,13 +193,14 @@ Flow Request::parse() {
         std::string bias_error;
         const bool slots_ok = runtime_.o.batch <= 0 || runtime_.slot_logit_bias();
         if (!slots_ok) bias_error = "continuous batching is not supported";
-        const bool ok = slots_ok && aether::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
+        const bool ok = slots_ok && basalt::core::parse_logit_bias(req_bias_text, (int) runtime_.n_vocab, req_bias, bias_error);
         if (!ok) { std::printf("ERR logit_bias: %s\n", bias_error.c_str()); return Flow::next; }
     }
 
     if (geni && endp != nullptr) {
         while (*endp == ' ') ++endp;
-        char* gap = std::strchr(endp, ' ');
+        // the path may contain spaces; the ids after it are one comma-separated token, so the last space separates them
+        char* gap = std::strrchr(endp, ' ');
         if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
     }
 
@@ -209,7 +221,8 @@ Flow Request::parse() {
         } else if (*endp == '#') {   // a prompt held by handle, then the ids this request adds after it
             char* after = nullptr;
             std::lock_guard<std::mutex> lk(runtime_.gent_mu);
-            const auto it = runtime_.prompts.find(std::strtoull(endp + 1, &after, 10));
+            held_handle = std::strtoull(endp + 1, &after, 10);
+            const auto it = runtime_.prompts.find(held_handle);
             if (it == runtime_.prompts.end()) {
                 pe = "the held prompt is gone";
             } else {
@@ -234,7 +247,7 @@ Flow Request::parse() {
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;
-        gguard = std::make_unique<aether::program::grammar::Guard>(*runtime_.grammar_vocab);
+        gguard = std::make_unique<basalt::program::grammar::Guard>(*runtime_.grammar_vocab);
         const size_t gp = req_gprompt > 0 && (size_t) req_gprompt < ids.size() ? (size_t) req_gprompt : ids.size();
         if (!gguard->begin(req_grammar_text, ids.data(), gp, gerr)) gguard.reset();
         else if (gp < ids.size() && gguard->on()) {
@@ -247,7 +260,7 @@ Flow Request::parse() {
                     bad = true;
                     break;
                 }
-                aether::core::progress_beat();
+                basalt::core::progress_beat();
             }
             if (bad) {
                 gerr = "the tokens already generated do not satisfy the grammar";
@@ -257,7 +270,7 @@ Flow Request::parse() {
         else if (!gguard->on()) gguard.reset();
         if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); return Flow::next; }
     } else if (!req_grammar_text.empty()) {
-        aether::log::warn("aether grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
+        basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
     size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
     uint16_t sys_scripts = 0;
@@ -293,4 +306,4 @@ Flow Request::parse() {
     return Flow::proceed;
 }
 
-}  // namespace aether::program::serve
+}  // namespace basalt::program::serve

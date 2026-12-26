@@ -1,12 +1,12 @@
 #include "state.hpp"
 #include "layout.hpp"
-#include "aether/models/qwen4exp/prefill/prefill.hpp"
-#include "aether/models/qwen4exp/decode/mtp.hpp"
-#include "aether/core/host_plan.hpp"
-#include "aether/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/host_plan.hpp"
+#include "basalt/core/peer_experts.hpp"
 #include <string>
 
-namespace aether::prefill {
+namespace basalt::prefill {
 using namespace detail;
 
 float* Prefill::hand_buffer(int b) const { return b == 0 || b == 1 ? impl_->hand[b] : nullptr; }
@@ -53,6 +53,27 @@ bool Prefill::drain_pipeline(std::string& err) {
 }
 
 bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+    bool settled = false;
+    struct PipelineGuard {
+        Prefill& self;
+        bool& settled;
+        ~PipelineGuard() noexcept {
+            if (settled) return;
+            try {
+                self.impl_->warm.pending = false;
+                if (self.impl_->warm.fut.valid()) {
+                    self.impl_->warm.stop.store(true, std::memory_order_release);
+                    self.impl_->warm.fut.wait();
+                }
+            } catch (...) {}
+            for (Prefill* stage = &self; stage != nullptr; stage = stage->next_) {
+                if (stage->next_run_.valid()) {
+                    try { (void) stage->next_run_.get(); } catch (...) {}
+                }
+            }
+        }
+    } guard{*this, settled};
+
     const bool body_ok = run_impl(tokens, n, pos0, err);
     // the tokens the warm-up reads belong to this request: wait for it once the run that reads them is over
     impl_->warm.pending = false;
@@ -64,6 +85,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
+    settled = true;
 
     if (!body_ok) return false;
     if (!drain_ok) {
@@ -73,4 +95,4 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     return true;
 }
 
-}  // namespace aether::prefill
+}  // namespace basalt::prefill

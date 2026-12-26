@@ -1,5 +1,5 @@
 // src/models/gemma4/kernels/attn_mma.cu - the attention on the fp16 tensor cores, flash style: the prompt attention
-// (aether/models/gemma4/kernels.hpp) and the decode attention's chunks (attn_split.cuh). The m16n8k16 fragment use (the
+// (basalt/models/gemma4/kernels.hpp) and the decode attention's chunks (attn_split.cuh). The m16n8k16 fragment use (the
 // scores' accumulators reused as the probabilities' A fragments, keys and values through ldmatrix) follows
 // FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT).
 //
@@ -14,8 +14,8 @@
 // current one is computed, and each tile is converted to fp16 key and value tiles first (a full layer whose keys are its
 // values derives K = rope(V * k_norm) there). The softmax is online, in fp32, base 2.
 #include "attn_split.cuh"
-#include "aether/kernels/pdl.hpp"
-#include "aether/models/gemma4/kernels.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/models/gemma4/kernels.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -25,10 +25,10 @@
 #include <stdexcept>
 #include <string>
 
-namespace aether::models::gemma4 {
+namespace basalt::models::gemma4 {
 namespace {
 
-namespace bk = aether::kernels;
+namespace bk = basalt::kernels;
 
 // What a launch reads: the prompt's rows at pos0.. of one conversation (pos null), or the decode rows at their own
 // positions in their segments' caches (`out` then the scratch). span_end > 0: the prompt's rows are one picture's, and a
@@ -453,4 +453,4 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check("attn_chunks");
 }
 
-}  // namespace aether::models::gemma4
+}  // namespace basalt::models::gemma4

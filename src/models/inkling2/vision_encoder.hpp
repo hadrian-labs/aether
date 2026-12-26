@@ -1,10 +1,10 @@
 // src/models/inkling2/vision_encoder.hpp - the image encoder on the model's card, as the session drives it.
 #pragma once
 
-#include "aether/core/model_file.hpp"
-#include "aether/model/adapter.hpp"
-#include "aether/vision/encoder_cuda.hpp"
-#include "aether/vision/encoder_region.hpp"
+#include "basalt/core/model_file.hpp"
+#include "basalt/model/adapter.hpp"
+#include "basalt/vision/encoder_cuda.hpp"
+#include "basalt/vision/encoder_region.hpp"
 #include "models/inkling2/vision.hpp"
 
 #include <cstddef>
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace aether::models::inkling2 {
+namespace basalt::models::inkling2 {
 
 /// --vision (dynamic): the projector of the pack's `vision/mmproj` section staged once in page-locked RAM. It holds no VRAM
 /// at rest: a request's pictures get a device region (the weights and the work buffers), its room lent by the model (the
@@ -50,4 +50,4 @@ private:
     vision::EncoderRegion region_;   ///< after enc_: dropped before it
 };
 
-}  // namespace aether::models::inkling2
+}  // namespace basalt::models::inkling2

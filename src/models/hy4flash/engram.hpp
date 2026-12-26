@@ -6,7 +6,7 @@
 #include <cmath>
 #include <cstdint>
 
-namespace aether::models::hy4flash {
+namespace basalt::models::hy4flash {
 
 /// The n_cols table rows of module `e` (the e-th Engram layer) for the token at `pos` whose predecessors are prev1 (pos - 1)
 /// and prev2 (pos - 2). A history that starts before the sequence is padded; `valid` is 0 for a token with no n-gram (an
@@ -64,4 +64,4 @@ inline float e4m3_to_f32(uint8_t b) {
     return (b & 0x80) ? -v : v;
 }
 
-}  // namespace aether::models::hy4flash
+}  // namespace basalt::models::hy4flash
