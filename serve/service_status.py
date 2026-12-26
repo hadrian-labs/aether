@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from serve.engine import suspend
 from serve.engine.console import engine_facts, hardware_view
 from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ, RATE_MIN_SPAN_S, RATE_WINDOW_S,
                                 REQUESTS_SHOWN, spill_of)
@@ -252,7 +253,9 @@ class ServiceStatus:
         cards, l3 = engine_facts(info)
         # a start under way reads 0; the last READY's context stands in until the new one arrives
         engine = {"model": self.model, "max_context": self.engine.max_context or getattr(self.engine, "known_ctx", 0), **info,
-                  "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
+                  "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None,
+                  # what the console offers for this model
+                  "has_vision": self.vision is not None, **suspend.facts()}
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else \
             {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}
         with self.status_lock:
@@ -338,7 +341,7 @@ class ServiceStatus:
         asked = int(info.get("batch_slots_asked") or 0)
         requested = asked if asked > 0 else serving
         return {
-            "service": "basalt", "model": self.model,
+            "service": "aether", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
             "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
             "external_sleep": self.external_sleep,

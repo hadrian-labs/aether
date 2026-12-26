@@ -433,7 +433,7 @@ class ListFlags(unittest.TestCase):
     def test_the_built_engine_lists_the_flags_its_parser_takes(self):
         binary = Path(__file__).resolve().parents[2] / "bin/basalt"
         if not binary.exists():
-            self.skipTest("no built bin/basalt")
+            self.skipTest("no built bin/aether")
         known = config.engine_flags_of(str(binary))
         self.assertIn("--list-flags", known)
         self.assertIn("--gpu-plan", known)

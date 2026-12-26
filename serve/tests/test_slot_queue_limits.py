@@ -147,7 +147,7 @@ class NoLimit(SlotLimits):
         self.assertEqual({k: v[0] for k, v in replies.items()}, {"run0": 200, **{f"w{i}": 200 for i in range(4)}})
         self.assertEqual(self.router.refused, {"full": 0, "timeout": 0})
         self.assertNotIn("queue_limits", self.get("/v1/status")[1])
-        self.assertNotIn("basalt_queue_refused_total", self.prometheus())
+        self.assertNotIn("aether_queue_refused_total", self.prometheus())
 
 
 class SlotQueueFull(SlotLimits):
@@ -169,7 +169,7 @@ class SlotQueueFull(SlotLimits):
         self.finish(running + waiting)
         self.assertEqual({k: v[0] for k, v in replies.items()}, {"run0": 200, "q1": 200, "q2": 200})
         self.assertEqual(self.prompts(), [None, "q1", "q2"])
-        self.assertIn('basalt_queue_refused_total{reason="full"} 2', self.prometheus())
+        self.assertIn('aether_queue_refused_total{reason="full"} 2', self.prometheus())
         self.assertEqual(self.get("/v1/status")[1]["queue_limits"]["waiting"], 0)
 
     def test_a_client_that_leaves_while_waiting_for_a_slot_gives_its_place_up(self):
@@ -223,7 +223,7 @@ class SlotQueueTimeout(SlotLimits):
         self.finish(running)
         self.assertEqual(replies["run0"][0], 200)               # the running request is not touched
         self.assertEqual(len(self.engines["A"].reply.requests), 1)
-        self.assertIn('basalt_queue_refused_total{reason="timeout"} 1', self.prometheus())
+        self.assertIn('aether_queue_refused_total{reason="timeout"} 1', self.prometheus())
 
     def test_a_stream_waiting_for_a_slot_ends_with_an_error_event(self):
         running, _ = self.hold()

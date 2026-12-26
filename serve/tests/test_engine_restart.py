@@ -45,6 +45,53 @@ class UnloadableEngine(MockEngine):
         self.starts += 1
 
 
+class RoomEngine(UnloadableEngine):
+    """An engine whose model cannot give memory back while it runs: it says how the card stands and starts again to fit."""
+
+    answer, drafter_dropped, fits = (-700, 1680), False, 0
+
+    def room(self):
+        return self.answer
+
+    def restart_to_fit(self):
+        self.fits += 1
+        self.drafter_dropped = not self.drafter_dropped
+
+
+class ACrowdedCard(unittest.TestCase):
+    """Another program takes part of the card, then leaves (service_load._fit_card)."""
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = RoomEngine(tok, "</think>\n\nok", max_context=CTX)
+        self.svc = Service(self.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+
+    def ask(self, over, drafter=1680):
+        self.engine.answer = (over, drafter)
+        self.svc.ensure_loaded()
+        return self.engine.fits
+
+    def test_starts_again_only_when_it_helps(self):
+        self.assertEqual(self.ask(-700), 0)                 # room: left as it is
+        self.assertEqual(self.ask(100), 0)                  # part of the spare: still at full speed
+        self.assertEqual(self.ask(400), 1)                  # short: again, without the drafter
+        self.assertTrue(self.engine.drafter_dropped)
+        self.svc.fitted_at -= self.svc.FIT_EVERY_S
+        self.assertEqual(self.ask(400), 1)                  # still short without it: another start cannot help
+        self.assertEqual(self.ask(-1700), 1)                # room for the drafter, not for its spare
+        self.assertEqual(self.ask(-2300), 2)                # room for both: with it again
+        self.assertFalse(self.engine.drafter_dropped)
+
+    def test_not_twice_in_a_minute(self):
+        self.assertEqual(self.ask(400), 1)
+        self.assertEqual(self.ask(-5000), 1)
+
+    def test_a_model_without_an_answer(self):
+        self.engine.answer = None
+        self.svc.ensure_loaded()
+        self.assertEqual(self.engine.fits, 0)
+
+
 class SharingTheGpu(unittest.TestCase):
     """Idle unload, POST /unload and /load, the free-VRAM guard and the before_load hook (all off by default)."""
 
@@ -160,7 +207,7 @@ class SharingTheGpu(unittest.TestCase):
         self.assertTrue(self.svc.vision.alive())
 
     def test_crashed_vision_sidecar_restarts_for_next_image(self):
-        td = Path(tempfile.mkdtemp(prefix="basalt-vision-recover-"))
+        td = Path(tempfile.mkdtemp(prefix="aether-vision-recover-"))
         self.addCleanup(lambda: shutil.rmtree(td, ignore_errors=True))
 
         class CrashingSidecar:

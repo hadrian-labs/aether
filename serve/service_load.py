@@ -37,6 +37,8 @@ class ServiceLoad:
     def stop(self):
         """Shutdown has begun: a request still in flight no longer restarts the engine."""
         self.stopping.set()
+        if getattr(self, "log_ends", None) is not None:
+            self.log_ends.set()
 
     def load_progress(self) -> dict | None:
         """The running load: {"kind": "weights" | "wake", and for weights "percent", "gib"} from the engine's log, else None."""
@@ -75,6 +77,7 @@ class ServiceLoad:
         if self.boot_error is not None:
             raise EngineStartError(str(self.boot_error), self.boot_error.log)
         if self.loaded() and not self._vision_down() and getattr(self.engine, "asleep", False) is not True:
+            self._fit_card()
             return
         self.load_kind = "wake" if getattr(self.engine, "asleep", False) is True else "weights"
         self.loading = True
@@ -88,6 +91,47 @@ class ServiceLoad:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
             raise
+        finally:
+            self.loading = False
+
+    FIT_EVERY_S = 60.0       # between two starts for the card's room: programs that come and go do not cause one each
+    SHORT_MIB = 128          # half of the model's own spare: a card this short pages
+    DRAFTER_SPARE_MIB = 512  # beside the drafter before it comes back
+    fitted_at = -FIT_EVERY_S
+
+    def _fit_card(self):
+        """Before a request, with none running: a model that cannot give memory back starts again without its drafter when
+        another program took part of its card (left as it is, it would write 10 to 20 times slower), and with it once the
+        card has room again."""
+        ask = getattr(self.engine, "room", None)
+        if not callable(ask) or time.monotonic() - self.fitted_at < self.FIT_EVERY_S:
+            return
+        with self.status_lock:
+            if len(self.live_reqs) > 1:              # (this request is one of them)
+                return
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        if ctl is not None and not ctl.acquire(blocking=False):
+            return
+        try:
+            room = ask()
+        finally:
+            if ctl is not None:
+                ctl.release()
+        if room is None:
+            return
+        over, drafter = room
+        dropped = getattr(self.engine, "drafter_dropped", False)
+        if over > self.SHORT_MIB and not dropped:
+            print(f"[server] another program took part of the card ({over} MiB short): starting the model again to fit",
+                  flush=True)
+        elif dropped and -over > drafter + self.DRAFTER_SPARE_MIB:
+            print("[server] the card has room for the drafter again: starting the model with it", flush=True)
+        else:
+            return
+        self.fitted_at = time.monotonic()
+        self.loading = True
+        try:
+            self.engine.restart_to_fit()
         finally:
             self.loading = False
 

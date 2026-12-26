@@ -42,14 +42,14 @@ def pack_model(a) -> bool:
     return bool(a.model) and not (a.mock_engine and a.config)
 
 
-def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
+def check_settings(a, file_engine: list[str], cli_engine: list[str], *, idle_ok: bool = False) -> None:
     """What one configured model's settings alone say, with no engine and no file read; ValueError for what stops the start."""
     check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
     pool = gpu_text(a.gpu_mode) == "pool"
     if pool and a.mock_engine:
         raise ValueError("gpu-mode pool needs the engine, not --mock-engine")
-    if not a.mock_engine and not (a.model and a.engine_bin):
-        raise ValueError("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
+    if not idle_ok and not a.mock_engine and not (a.model and a.engine_bin):
+        raise ValueError("the server needs --model and the engine binary: run it as aether serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         raise ValueError("engine flags need --model")
     if "--gpu-plan" in file_engine:
@@ -87,10 +87,10 @@ def check_router_limits(a) -> None:
         raise ValueError(f"--queue-timeout {a.queue_timeout} must be 0 (no limit) or more seconds")
 
 
-def check_start(settings: list[tuple]) -> None:
+def check_start(settings: list[tuple], *, idle_ok: bool = False) -> None:
     """Every check above over the models of one start, as model_settings() gives them."""
     for m, _, file_engine, cli_engine in settings:
-        check_settings(m, file_engine, cli_engine)
+        check_settings(m, file_engine, cli_engine, idle_ok=idle_ok)
     aliases = [m[0].alias for m in settings if m[0].alias]
     for alias in aliases:
         if aliases.count(alias) > 1:

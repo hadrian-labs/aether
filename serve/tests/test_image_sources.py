@@ -44,7 +44,7 @@ class RecordingVision(Vision):
     """The real read path, with the encoder replaced by a record of the bytes it was given."""
 
     def __init__(self):
-        self.dir = Path(tempfile.mkdtemp(prefix="basalt-vision-test-"))
+        self.dir = Path(tempfile.mkdtemp(prefix="aether-vision-test-"))
         self.got = []
 
     def encode(self, images):

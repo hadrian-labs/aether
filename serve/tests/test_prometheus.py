@@ -106,7 +106,7 @@ class UnitPrometheus(unittest.TestCase):
              "conversation": {"parked": 0, "bytes": 0, "evictions": 0, "refused": 942}}
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_conversation_parking_refused_total{model_name="M"} 942', text)
+        self.assertIn('aether_conversation_parking_refused_total{model_name="M"} 942', text)
         del m["conversation"]
         self.assertNotIn("parking_refused", render_prometheus([(m, p)]))
 
@@ -119,12 +119,12 @@ class UnitPrometheus(unittest.TestCase):
              "conversation": dict(conv)}
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_conversation_cache_locked_bytes{model_name="M"} 4194304', text)
-        self.assertIn('basalt_conversation_cache_lock_skipped_bytes_total{model_name="M"} 3145728', text)
-        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="refused_short"} 2', text)
-        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="not_stored"} 1', text)
-        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="yield_short"} 0', text)
-        self.assertEqual(len(re.findall(r"^basalt_conversation_parking_decisions_total\{", text, re.M)), 5)
+        self.assertIn('aether_conversation_cache_locked_bytes{model_name="M"} 4194304', text)
+        self.assertIn('aether_conversation_cache_lock_skipped_bytes_total{model_name="M"} 3145728', text)
+        self.assertIn('aether_conversation_parking_decisions_total{model_name="M",decision="refused_short"} 2', text)
+        self.assertIn('aether_conversation_parking_decisions_total{model_name="M",decision="not_stored"} 1', text)
+        self.assertIn('aether_conversation_parking_decisions_total{model_name="M",decision="yield_short"} 0', text)
+        self.assertEqual(len(re.findall(r"^aether_conversation_parking_decisions_total\{", text, re.M)), 5)
         # an engine that says nothing about the lock or the gates: none of these lines
         quiet = {k: v for k, v in conv.items() if not k.endswith("_mib")
                  and not k.startswith(("refused_no", "refused_guard", "refused_short", "not_stored", "yield_short"))}
@@ -146,18 +146,18 @@ class UnitPrometheus(unittest.TestCase):
              "conversation": dict(conv)}
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_conversation_disk_conversations{model_name="M"} 7', text)
-        self.assertIn('basalt_conversation_disk_bytes{model_name="M"} 3082856832', text)
-        self.assertIn('basalt_conversation_disk_counted_bytes{model_name="M"} 16647847936', text)
-        self.assertIn('basalt_conversation_disk_budget_bytes{model_name="M"} 68719476736', text)
-        self.assertIn('basalt_conversation_disk_writes_total{model_name="M"} 11', text)
-        self.assertIn('basalt_conversation_disk_written_bytes_total{model_name="M"} 24117248000', text)
-        self.assertIn('basalt_conversation_disk_streamed_writes_total{model_name="M"} 6', text)
-        self.assertIn('basalt_conversation_disk_streamed_written_bytes_total{model_name="M"} 17179869184', text)
-        self.assertIn('basalt_conversation_disk_kv_in_files_reads_total{model_name="M"} 5', text)
-        self.assertIn('basalt_conversation_disk_refusals_total{model_name="M",gate="volume"} 3', text)
-        self.assertIn('basalt_conversation_disk_refusals_total{model_name="M",gate="budget"} 0', text)
-        self.assertEqual(len(re.findall(r"^basalt_conversation_disk_refusals_total\{", text, re.M)), 3)
+        self.assertIn('aether_conversation_disk_conversations{model_name="M"} 7', text)
+        self.assertIn('aether_conversation_disk_bytes{model_name="M"} 3082856832', text)
+        self.assertIn('aether_conversation_disk_counted_bytes{model_name="M"} 16647847936', text)
+        self.assertIn('aether_conversation_disk_budget_bytes{model_name="M"} 68719476736', text)
+        self.assertIn('aether_conversation_disk_writes_total{model_name="M"} 11', text)
+        self.assertIn('aether_conversation_disk_written_bytes_total{model_name="M"} 24117248000', text)
+        self.assertIn('aether_conversation_disk_streamed_writes_total{model_name="M"} 6', text)
+        self.assertIn('aether_conversation_disk_streamed_written_bytes_total{model_name="M"} 17179869184', text)
+        self.assertIn('aether_conversation_disk_kv_in_files_reads_total{model_name="M"} 5', text)
+        self.assertIn('aether_conversation_disk_refusals_total{model_name="M",gate="volume"} 3', text)
+        self.assertIn('aether_conversation_disk_refusals_total{model_name="M",gate="budget"} 0', text)
+        self.assertEqual(len(re.findall(r"^aether_conversation_disk_refusals_total\{", text, re.M)), 3)
         # no disk tier: none of these lines
         m["conversation"] = {k: v for k, v in conv.items() if not k.startswith("disk_")}
         self.assertNotIn("basalt_conversation_disk", render_prometheus([(m, p)]))
@@ -175,14 +175,14 @@ class UnitPrometheus(unittest.TestCase):
                       "engine_start": 996.0}}
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_decode_gaps_over_bar_total{model_name="M",cause="window_gpu"} 3', text)
-        self.assertIn('basalt_decode_gaps_over_bar_total{model_name="M",cause="other"} 0', text)
-        self.assertEqual(len(re.findall(r"^basalt_decode_gaps_over_bar_total\{", text, re.M)), 7)
-        self.assertIn('basalt_decode_gap_last_ms{model_name="M",slot="0"} 12.5', text)
-        self.assertIn('basalt_decode_gap_last_ms{model_name="M",slot="2"} 9', text)
-        self.assertIn('basalt_decode_gap_max_ms{model_name="M"} 12.5', text)
-        self.assertIn('basalt_engine_decode_busy_seconds_total{model_name="M"} 3.25', text)
-        self.assertIn('basalt_engine_decode_tokens_total{model_name="M"} 812', text)
+        self.assertIn('aether_decode_gaps_over_bar_total{model_name="M",cause="window_gpu"} 3', text)
+        self.assertIn('aether_decode_gaps_over_bar_total{model_name="M",cause="other"} 0', text)
+        self.assertEqual(len(re.findall(r"^aether_decode_gaps_over_bar_total\{", text, re.M)), 7)
+        self.assertIn('aether_decode_gap_last_ms{model_name="M",slot="0"} 12.5', text)
+        self.assertIn('aether_decode_gap_last_ms{model_name="M",slot="2"} 9', text)
+        self.assertIn('aether_decode_gap_max_ms{model_name="M"} 12.5', text)
+        self.assertIn('aether_engine_decode_busy_seconds_total{model_name="M"} 3.25', text)
+        self.assertIn('aether_engine_decode_tokens_total{model_name="M"} 812', text)
         del m["gaps"]
         self.assertNotIn("decode_gap", render_prometheus([(m, p)]))
         m["gaps"] = None
@@ -199,9 +199,9 @@ class UnitPrometheus(unittest.TestCase):
         }
         text = render_prometheus([(m, stats.snapshot())])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_prompt_seconds_total{model_name="TestModel"} 1000000.25', text)
-        self.assertIn('basalt_decode_seconds_total{model_name="TestModel"} 1234567.89', text)
-        self.assertIn('basalt_request_duration_seconds_sum{model_name="TestModel"} 100000.125', text)
+        self.assertIn('aether_prompt_seconds_total{model_name="TestModel"} 1000000.25', text)
+        self.assertIn('aether_decode_seconds_total{model_name="TestModel"} 1234567.89', text)
+        self.assertIn('aether_request_duration_seconds_sum{model_name="TestModel"} 100000.125', text)
         self.assertIn('le="1"', text)
         self.assertIn('le="0.01"', text)
 
@@ -246,13 +246,13 @@ class SingleModelMetrics(unittest.TestCase):
         path = "/metrics?format=prometheus"
         status, _, text = self.request("GET", path)
         self.assertEqual(status, 200)
-        self.assertNotIn("basalt_ram_experts_bytes", text)
-        self.assertNotIn("basalt_resident_budget_requested_bytes", text)
+        self.assertNotIn("aether_ram_experts_bytes", text)
+        self.assertNotIn("aether_resident_budget_requested_bytes", text)
         self.engine.info = info_facts("INFO ram_experts_mib=0")
         status, _, text = self.request("GET", path)
         self.assertEqual(status, 200)
-        self.assertIn('basalt_ram_experts_bytes{model_name="TestModel"} 0', text)
-        self.assertNotIn("basalt_resident_budget_requested_bytes", text)
+        self.assertIn('aether_ram_experts_bytes{model_name="TestModel"} 0', text)
+        self.assertNotIn("aether_resident_budget_requested_bytes", text)
 
         self.engine.info.update(info_facts("INFO ram_experts_mib=8192 resident_budget_requested_bytes=25769803776"))
         status, _, raw = self.request("GET", "/metrics")
@@ -263,8 +263,8 @@ class SingleModelMetrics(unittest.TestCase):
         status, _, text = self.request("GET", path)
         self.assertEqual(status, 200)
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_ram_experts_bytes{model_name="TestModel"} 8589934592', text)
-        self.assertIn('basalt_resident_budget_requested_bytes{model_name="TestModel"} 25769803776', text)
+        self.assertIn('aether_ram_experts_bytes{model_name="TestModel"} 8589934592', text)
+        self.assertIn('aether_resident_budget_requested_bytes{model_name="TestModel"} 25769803776', text)
 
     def test_prometheus_via_accept_and_query(self):
         # Run one completion so counters & histograms are populated
@@ -284,17 +284,17 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(ct, CONTENT_TYPE)
                 fams = assert_valid_prometheus(self, text)
-                self.assertIn("basalt_requests_running", fams)
-                self.assertIn("basalt_requests_waiting", fams)
-                self.assertIn("basalt_prompt_tokens_total", fams)
-                self.assertIn("basalt_generation_tokens_total", fams)
-                self.assertIn("basalt_time_to_first_token_seconds", fams)
-                self.assertIn("basalt_request_duration_seconds", fams)
-                self.assertIn("basalt_time_per_output_token_seconds", fams)
-                self.assertIn("basalt_model_state", fams)
-                self.assertIn('basalt_requests_finished_total{model_name="TestModel",finished_reason="stop"} 1', text)
-                self.assertIn('basalt_request_duration_seconds_count{model_name="TestModel"} 1', text)
-                self.assertIn('basalt_max_context_tokens{model_name="TestModel"} 4096', text)
+                self.assertIn("aether_requests_running", fams)
+                self.assertIn("aether_requests_waiting", fams)
+                self.assertIn("aether_prompt_tokens_total", fams)
+                self.assertIn("aether_generation_tokens_total", fams)
+                self.assertIn("aether_time_to_first_token_seconds", fams)
+                self.assertIn("aether_request_duration_seconds", fams)
+                self.assertIn("aether_time_per_output_token_seconds", fams)
+                self.assertIn("aether_model_state", fams)
+                self.assertIn('aether_requests_finished_total{model_name="TestModel",finished_reason="stop"} 1', text)
+                self.assertIn('aether_request_duration_seconds_count{model_name="TestModel"} 1', text)
+                self.assertIn('aether_max_context_tokens{model_name="TestModel"} 4096', text)
 
     def test_raw_completions_record_request_metrics(self):
         generate = self.engine.generate
@@ -323,16 +323,16 @@ class SingleModelMetrics(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(ct, CONTENT_TYPE)
                 fams = assert_valid_prometheus(self, text)
-                self.assertEqual(fams.get("basalt_requests_finished_total"), [
-                    f'basalt_requests_finished_total{{model_name="TestModel",finished_reason="stop"}} {count}'])
-                for family in ("basalt_time_to_first_token_seconds", "basalt_request_duration_seconds",
-                               "basalt_time_per_output_token_seconds"):
+                self.assertEqual(fams.get("aether_requests_finished_total"), [
+                    f'aether_requests_finished_total{{model_name="TestModel",finished_reason="stop"}} {count}'])
+                for family in ("aether_time_to_first_token_seconds", "aether_request_duration_seconds",
+                               "aether_time_per_output_token_seconds"):
                     self.assertIn(f"{family}_count{model} {count}", fams[family])
-                self.assertIn(f"basalt_time_per_output_token_seconds_sum{model} {0.01 * count:g}",
-                              fams["basalt_time_per_output_token_seconds"])
-                self.assertEqual(fams["basalt_draft_tokens_total"], [f"basalt_draft_tokens_total{model} {8 * count}"])
-                self.assertEqual(fams["basalt_draft_tokens_accepted_total"],
-                                 [f"basalt_draft_tokens_accepted_total{model} {5 * count}"])
+                self.assertIn(f"aether_time_per_output_token_seconds_sum{model} {0.01 * count:g}",
+                              fams["aether_time_per_output_token_seconds"])
+                self.assertEqual(fams["aether_draft_tokens_total"], [f"aether_draft_tokens_total{model} {8 * count}"])
+                self.assertEqual(fams["aether_draft_tokens_accepted_total"],
+                                 [f"aether_draft_tokens_accepted_total{model} {5 * count}"])
 
 
 class MultiModelAndAuthMetrics(unittest.TestCase):
@@ -397,8 +397,8 @@ class MultiModelAndAuthMetrics(unittest.TestCase):
             status, _, text = self.get("/metrics?format=prometheus", hdrs)
             self.assertEqual(status, 200)
             assert_valid_prometheus(self, text)
-            self.assertIn('basalt_requests_waiting{model_name="ModelA"} 0', text)
-            self.assertIn('basalt_requests_waiting{model_name="ModelB"} 2', text)
+            self.assertIn('aether_requests_waiting{model_name="ModelA"} 0', text)
+            self.assertIn('aether_requests_waiting{model_name="ModelB"} 2', text)
             # JSON /metrics still reports the router-wide queue on the shown model for the WebUI.
             status, _, raw = self.get("/metrics", hdrs)
             self.assertEqual(status, 200)
@@ -421,12 +421,12 @@ class MultiModelAndAuthMetrics(unittest.TestCase):
             status, _, text = self.get("/metrics?format=prometheus", hdrs)
             self.assertEqual(status, 200)
             assert_valid_prometheus(self, text)
-            waiting = [line for line in text.splitlines() if line.startswith("basalt_requests_waiting{")]
-            self.assertCountEqual(waiting, ['basalt_requests_waiting{model_name="ModelA"} 0',
-                                            'basalt_requests_waiting{model_name="ModelB"} 2'])
+            waiting = [line for line in text.splitlines() if line.startswith("aether_requests_waiting{")]
+            self.assertCountEqual(waiting, ['aether_requests_waiting{model_name="ModelA"} 0',
+                                            'aether_requests_waiting{model_name="ModelB"} 2'])
             status, _, text = self.get("/metrics?format=prometheus&model=ModelB", hdrs)
             self.assertEqual(status, 200)
-            self.assertIn('basalt_requests_waiting{model_name="ModelB"} 2', text)
+            self.assertIn('aether_requests_waiting{model_name="ModelB"} 2', text)
             self.assertNotIn('model_name="ModelA"', text)
             status, _, raw = self.get("/metrics", hdrs)
             self.assertEqual(status, 200)
@@ -451,9 +451,9 @@ class SpillAndTelemetry(unittest.TestCase):
         }
         text = render_prometheus([(metrics, PromStats().snapshot())])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_experts_spilled{model_name="TestModel"} 34', text)
-        self.assertIn('basalt_experts_spilled_bytes{model_name="TestModel"} 193273528', text)
-        self.assertIn('basalt_experts{model_name="TestModel"} 3072', text)
+        self.assertIn('aether_experts_spilled{model_name="TestModel"} 34', text)
+        self.assertIn('aether_experts_spilled_bytes{model_name="TestModel"} 193273528', text)
+        self.assertIn('aether_experts{model_name="TestModel"} 3072', text)
 
     def test_conversation_cache_metrics(self):
         p = PromStats().snapshot()
@@ -466,13 +466,13 @@ class SpillAndTelemetry(unittest.TestCase):
         }
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_conversation_cache_parked{model_name="M"} 6', text)
-        self.assertIn('basalt_conversation_cache_bytes{model_name="M"} 13314398618', text)
-        self.assertIn('basalt_conversation_cache_evictions_total{model_name="M"} 3', text)
-        self.assertIn('basalt_conversation_parking_refused_total{model_name="M"} 942', text)
-        self.assertIn('basalt_conversation_cache_restores_total{model_name="M"} 2', text)
-        self.assertIn('basalt_conversation_cache_restored_tokens_total{model_name="M"} 200000', text)
-        self.assertIn('basalt_conversation_cache_restore_seconds_total{model_name="M"} 1.2505', text)
+        self.assertIn('aether_conversation_cache_parked{model_name="M"} 6', text)
+        self.assertIn('aether_conversation_cache_bytes{model_name="M"} 13314398618', text)
+        self.assertIn('aether_conversation_cache_evictions_total{model_name="M"} 3', text)
+        self.assertIn('aether_conversation_parking_refused_total{model_name="M"} 942', text)
+        self.assertIn('aether_conversation_cache_restores_total{model_name="M"} 2', text)
+        self.assertIn('aether_conversation_cache_restored_tokens_total{model_name="M"} 200000', text)
+        self.assertIn('aether_conversation_cache_restore_seconds_total{model_name="M"} 1.2505', text)
         # Empty conversation and no restore totals emit none of these
         m2 = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}
         t2 = render_prometheus([(m2, PromStats().snapshot())])
@@ -486,18 +486,18 @@ class SpillAndTelemetry(unittest.TestCase):
         m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="vram"} 800', text)
-        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="peer"} 100', text)
-        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="ram"} 80', text)
-        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="ssd"} 20', text)
-        self.assertIn('basalt_draft_position_offered_total{model_name="M",position="1"} 100', text)
-        self.assertIn('basalt_draft_position_accepted_total{model_name="M",position="1"} 90', text)
-        self.assertIn('basalt_draft_position_offered_total{model_name="M",position="3"} 80', text)
-        self.assertIn('basalt_draft_position_accepted_total{model_name="M",position="3"} 20', text)
+        self.assertIn('aether_expert_lookups_total{model_name="M",tier="vram"} 800', text)
+        self.assertIn('aether_expert_lookups_total{model_name="M",tier="peer"} 100', text)
+        self.assertIn('aether_expert_lookups_total{model_name="M",tier="ram"} 80', text)
+        self.assertIn('aether_expert_lookups_total{model_name="M",tier="ssd"} 20', text)
+        self.assertIn('aether_draft_position_offered_total{model_name="M",position="1"} 100', text)
+        self.assertIn('aether_draft_position_accepted_total{model_name="M",position="1"} 90', text)
+        self.assertIn('aether_draft_position_offered_total{model_name="M",position="3"} 80', text)
+        self.assertIn('aether_draft_position_accepted_total{model_name="M",position="3"} 20', text)
         # Dense / no drafting omits both families
         t2 = render_prometheus([(m, PromStats().snapshot())])
-        self.assertNotIn("basalt_expert_lookups_total", t2)
-        self.assertNotIn("basalt_draft_position_", t2)
+        self.assertNotIn("aether_expert_lookups_total", t2)
+        self.assertNotIn("aether_draft_position_", t2)
 
     def test_memory_breakdown_and_multi_model_unloaded_first(self):
         p = PromStats().snapshot()
@@ -529,20 +529,20 @@ class SpillAndTelemetry(unittest.TestCase):
         }
         text = render_prometheus([(unloaded_a, p), (loaded_b, p)])
         assert_valid_prometheus(self, text)
-        self.assertIn('basalt_gpu_expert_slots{model_name="ModelB",gpu="0",name="RTX 5080"} 128', text)
-        self.assertIn('basalt_gpu_expert_slots{model_name="ModelB",gpu="1",name="RTX 5070"} 64', text)
-        self.assertIn('basalt_gpu_memory_part_bytes{model_name="ModelB",gpu="0",name="RTX 5080",part="experts"} 10000', text)
-        self.assertIn('basalt_gpu_memory_part_bytes{model_name="ModelB",gpu="0",name="RTX 5080",part="kv"} 3000', text)
-        self.assertIn('basalt_gpu_memory_part_bytes{model_name="ModelB",gpu="0",name="RTX 5080",part="other"} 1000', text)
+        self.assertIn('aether_gpu_expert_slots{model_name="ModelB",gpu="0",name="RTX 5080"} 128', text)
+        self.assertIn('aether_gpu_expert_slots{model_name="ModelB",gpu="1",name="RTX 5070"} 64', text)
+        self.assertIn('aether_gpu_memory_part_bytes{model_name="ModelB",gpu="0",name="RTX 5080",part="experts"} 10000', text)
+        self.assertIn('aether_gpu_memory_part_bytes{model_name="ModelB",gpu="0",name="RTX 5080",part="kv"} 3000', text)
+        self.assertIn('aether_gpu_memory_part_bytes{model_name="ModelB",gpu="0",name="RTX 5080",part="other"} 1000', text)
         self.assertNotIn('gpu="1",name="RTX 5070",part="kv"', text)
-        self.assertIn('basalt_ram_part_bytes{part="experts"} 4000', text)
-        self.assertIn('basalt_ram_part_bytes{part="page_cache"} 2000', text)
-        self.assertIn('basalt_ram_part_bytes{part="other"} 6000', text)
-        # Missing ram_parts (e.g. Windows) omits basalt_ram_part_bytes cleanly
+        self.assertIn('aether_ram_part_bytes{part="experts"} 4000', text)
+        self.assertIn('aether_ram_part_bytes{part="page_cache"} 2000', text)
+        self.assertIn('aether_ram_part_bytes{part="other"} 6000', text)
+        # Missing ram_parts (e.g. Windows) omits aether_ram_part_bytes cleanly
         loaded_b["hardware"]["ram_parts"] = None
         t_win = render_prometheus([(loaded_b, p)])
         assert_valid_prometheus(self, t_win)
-        self.assertNotIn("basalt_ram_part_bytes", t_win)
+        self.assertNotIn("aether_ram_part_bytes", t_win)
 
     def test_console_lines_accumulates_expert_lookups_and_accept_pos(self):
         from serve.engine.console import ConsoleLines

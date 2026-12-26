@@ -15,7 +15,7 @@ from serve.engine.vision import EngineVision, Vision  # noqa: E402
 class WorkDir(unittest.TestCase):
     def test_encoder_modes(self):
         for gpu in (False, True):
-            v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt", "gpu": gpu}, start=False)
+            v = Vision({"vision_bin": "aether-vision", "model": "m.basalt", "gpu": gpu}, start=False)
             try:
                 self.assertEqual(v.mode, "gpu" if gpu else "cpu")
             finally:
@@ -27,7 +27,7 @@ class WorkDir(unittest.TestCase):
             v.close()
 
     def test_shutdown_removes_the_folder_and_an_unload_keeps_it(self):
-        v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt"}, start=False)
+        v = Vision({"vision_bin": "aether-vision", "model": "m.basalt"}, start=False)
         (v.dir / "k.sve").write_bytes(b"e")
         v.unload()                                   # the cache outlives an unload
         self.assertTrue((v.dir / "k.sve").is_file())
@@ -46,7 +46,7 @@ class WorkDir(unittest.TestCase):
     def test_owned_log_is_closed_on_close_and_start_failure_cleans_up_child(self):
         with tempfile.TemporaryDirectory() as d:
             log_path = Path(d) / "vision.log"
-            v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt"}, log=str(log_path), start=False)
+            v = Vision({"vision_bin": "aether-vision", "model": "m.basalt"}, log=str(log_path), start=False)
             log_fp = v._log
             self.assertFalse(log_fp.closed)
             v.close()
@@ -61,7 +61,7 @@ class WorkDir(unittest.TestCase):
             proc.poll.return_value = None
             with mock.patch("serve.engine.vision.lifeline.popen", return_value=proc):
                 with self.assertRaisesRegex(RuntimeError, "did not start"):
-                    Vision({"vision_bin": "basalt-vision", "model": "m.basalt"}, log=str(log_path), start=True)
+                    Vision({"vision_bin": "aether-vision", "model": "m.basalt"}, log=str(log_path), start=True)
             proc.kill.assert_called_once()
             proc.wait.assert_called_once()
             self.assertTrue(proc.stdin.closed)
@@ -83,7 +83,7 @@ class WorkDir(unittest.TestCase):
 
         for kind in ("image", "video"):
             with self.subTest(kind=kind):
-                v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt"}, start=False)
+                v = Vision({"vision_bin": "aether-vision", "model": "m.basalt"}, start=False)
                 try:
                     proc = mock.Mock()
                     proc.stdin = BrokenStdin()

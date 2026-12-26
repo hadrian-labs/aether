@@ -60,7 +60,7 @@ class UntimedReads(unittest.TestCase):
     def test_vision_encode_read_times_out(self):
         silent = Silent()
         v = Vision.__new__(Vision)
-        v._init_workdir("basalt-vision")
+        v._init_workdir("aether-vision")
         v.lock, v.cache, v.cache_bytes, v.pinned = threading.Lock(), {}, 0, {}
         v.stopped = False
         v.proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill,
@@ -80,8 +80,8 @@ class UntimedReads(unittest.TestCase):
         silent = Silent()
         proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: None)
         v = Vision.__new__(Vision)
-        v.spawn = (["basalt-vision"], None, None)
-        v.dir = Path(tempfile.mkdtemp(prefix="basalt-vision-test-"))
+        v.spawn = (["aether-vision"], None, None)
+        v.dir = Path(tempfile.mkdtemp(prefix="aether-vision-test-"))
         try:
             # past lifeline.popen: the fake never ends, so in lifeline's list it would break the next reap()
             with mock.patch.object(vision.lifeline, "popen", lambda *a, **k: proc), \

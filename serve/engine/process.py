@@ -1,6 +1,7 @@
 """ProcessEngine: one resident `basalt --serve` child process, driven over stdin and stdout.
 
 Protocol (one line each):
+  * between requests, INFO card_room=1: `ROOM` -> `ROOM <MiB other programs need back, negative: free> <drafter MiB>`
   * start: stdout `INFO k=v ...` lines, then `READY <ctx> [stop]` (stop: STOP is honoured mid-request). A session state that
     grows with its conversations says how far in its INFO facts: `kv_room=<target>:<bytes>:<tokens>`, the VRAM the state on
     <target> (`cuda<N>`) can still take beyond what the load's `basalt load: kv` lines backed there, and the tokens its
@@ -138,12 +139,17 @@ def _run_field(name):
                     lambda engine, value: setattr(engine._run, name, value))
 
 
+DRAFTER_ADVICE = "start without the drafter (--spec 0)"   # how the engine ends the error of a start that only fits without it
+DRAFTER_RETRY_S = 1.0    # for the card to take back the failed start's memory
+
+
 class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     """The resident engine process. Per-request sampling goes as `k=v` keys between max_new and the ids;
     an absent or zero temperature is greedy and not forwarded."""
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    drafter_dropped = False              # started with --spec 0 because the card had no room for the drafter
     ran_slots = 0                        # the requests it ran at once at its last READY; kept across restart()
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
@@ -384,6 +390,14 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 reason = "; ".join(dict.fromkeys(errors))
             else:
                 reason = start_last_line(log, log_start) or "the engine exited before it was ready"
+            if DRAFTER_ADVICE in reason and flag_value(args, "--spec") != "0":
+                print("[server] warning: the conversation does not fit on the card beside the drafter: starting without the "
+                      "drafter, so answers are written more slowly. To keep it, close other programs that use the card, or "
+                      "lower --max-context", flush=True)
+                time.sleep(DRAFTER_RETRY_S)
+                self.spawn = (engine_bin, [*args, "--spec", "0"], cwd, log, env)   # the last --spec counts
+                self.drafter_dropped = True
+                return self._start(lazy=lazy)
             raise EngineStartError(reason + start_failure_hint(log, log_start), log)
         try:
             self._activate(args)
@@ -608,7 +622,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     break
             return f"{status}, last error in its log: {' | '.join(block)}"
         lines = [x.strip() for x in raw_lines]
-        last = next((x for x in reversed(lines) if x.startswith("basalt")), "")
+        last = next((x for x in reversed(lines) if x.startswith(("aether", "basalt"))), "")
         return f"{status}, last log line: {last}" if last else f"{status}, nothing in its log"
 
     def alive(self) -> bool:
@@ -661,6 +675,14 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         """Start the engine again after it died; a start that exits before READY is retried."""
         with self.sleep_lock:
             self._restart(tries)
+
+    def restart_to_fit(self):
+        """Start again for the room the card has now: with the drafter if it was dropped, without it if that does not fit."""
+        if self.drafter_dropped:
+            engine_bin, args, cwd, log, env = self.spawn
+            self.spawn = (engine_bin, args[:-2], cwd, log, env)
+            self.drafter_dropped = False
+        self.restart()
 
     def _restart(self, tries):
         # A solo start omits batch_slots and a full grant omits the reason for a reduction.

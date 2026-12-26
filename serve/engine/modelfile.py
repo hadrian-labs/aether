@@ -16,7 +16,7 @@ from model_file import ModelFile  # noqa: E402
 from serve.models import chat_protocol, dialect_for  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 
-VISION_EXE = "basalt-vision"
+VISION_EXE = "aether-vision"
 # llama.cpp's sampling keys in the GGUF metadata -> the request field each one defaults
 GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p": "top_p",
                  "general.sampling.top_k": "top_k", "general.sampling.min_p": "min_p",
@@ -25,7 +25,7 @@ GGUF_SAMPLING = {"general.sampling.temp": "temperature", "general.sampling.top_p
 
 
 def cache_root() -> Path:
-    return Path.home() / ".cache" / "basalt"
+    return Path.home() / ".cache" / "aether"
 
 
 def cache_dir(mf: ModelFile) -> Path:
@@ -117,7 +117,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
         raise type(e)(e.errno, f"{e.strerror}. Cannot create the model cache for engine.log. "
                       "Give the server user write access to the cache parent. In a container, check that /data is writable",
                       str(cdir)) from e
-    cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "basalt",
+    cfg = {"engine_bin": os.path.abspath(engine_bin), "args": args, "model_name": spec.alias or meta.get("name") or "aether",
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"),
            "chat_protocol": chat_protocol(meta.get("gguf_kv") or {}), "log": str(cdir / "engine.log"),

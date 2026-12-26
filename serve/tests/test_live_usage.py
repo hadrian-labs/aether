@@ -398,11 +398,20 @@ class WebApp(unittest.TestCase):
         code, ctype, body = self.get("/")
         self.assertEqual(code, 200)
         self.assertIn("text/html", ctype)
-        self.assertIn(b"\"web/app.js\"", body)   # relative (works behind a path-prefixed proxy)
+        for part in (b'"web/aether-app.js"', b'"web/aether-viz.js"', b'"web/aether.css"', b'"web/aether-mark.svg"',
+                     b'"web/aether-favicon.svg"'):
+            self.assertIn(part, body)            # relative (works behind a path-prefixed proxy)
+        code, ctype, body = self.get("/classic")
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn(b"\"web/app.js\"", body)
         for icon in (b'"web/favicon.svg"', b'"web/favicon-32.png"', b'"web/apple-touch-icon.png"'):
             self.assertIn(icon, body)
         self.assertLess(body.index(b'"web/app.css"'), body.index(b'"web/rtl.css"'))
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+        for path, want in (("/web/aether-app.js", "javascript"), ("/web/aether-viz.js", "javascript"),
+                           ("/web/aether.css", "text/css"), ("/web/aether-mark.svg", "image/svg+xml"),
+                           ("/web/aether-favicon.svg", "image/svg+xml"),
+                           ("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
                            ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
                            ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-card-wave.webp", "image/webp"),
@@ -481,7 +490,7 @@ class WebApp(unittest.TestCase):
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
-            self.assertEqual(props["build_info"], "basalt 0.1.21")
+            self.assertEqual(props["build_info"], "aether 0.1.21")
             for busy in (True, False):
                 with self.svc.status_lock:
                     self.svc.status["busy"] = busy

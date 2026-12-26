@@ -78,22 +78,22 @@ class Units(unittest.TestCase):
                      drafts_accepted=None, queue_s=q, kv_refused=refused)
         text = render_prometheus([entry(p)])
         assert_histograms(self, text)
-        self.assertIn("# TYPE basalt_request_queue_time_seconds histogram", text)
-        self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 3)   # a request never read: none
-        self.assertEqual(sample(text, "basalt_request_queue_time_seconds_sum" + M), 45.3)
-        self.assertEqual(sample(text, 'basalt_request_queue_time_seconds_bucket{model_name="M",le="0.01"}'), 1)
-        self.assertEqual(sample(text, 'basalt_request_queue_time_seconds_bucket{model_name="M",le="60"}'), 3)
+        self.assertIn("# TYPE aether_request_queue_time_seconds histogram", text)
+        self.assertEqual(sample(text, "aether_request_queue_time_seconds_count" + M), 3)   # a request never read: none
+        self.assertEqual(sample(text, "aether_request_queue_time_seconds_sum" + M), 45.3)
+        self.assertEqual(sample(text, 'aether_request_queue_time_seconds_bucket{model_name="M",le="0.01"}'), 1)
+        self.assertEqual(sample(text, 'aether_request_queue_time_seconds_bucket{model_name="M",le="60"}'), 3)
         self.assertEqual(QUEUE_BUCKETS[-1], 600.0)                                          # out to minutes
-        self.assertIn("# TYPE basalt_kv_refused_total counter", text)
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 1)
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="grow"}'), 1)
-        self.assertEqual(len(re.findall(r"^basalt_kv_refused_total\{", text, re.M)), 2)
+        self.assertIn("# TYPE aether_kv_refused_total counter", text)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="admit"}'), 1)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="grow"}'), 1)
+        self.assertEqual(len(re.findall(r"^aether_kv_refused_total\{", text, re.M)), 2)
 
     def test_both_refusal_reasons_read_zero_before_any(self):
         text = render_prometheus([entry()])
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 0)
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="grow"}'), 0)
-        for absent in ("basalt_preemptions_total", "basalt_requests_preempted", "basalt_kv_cache_capacity_tokens",
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="admit"}'), 0)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="grow"}'), 0)
+        for absent in ("aether_preemptions_total", "aether_requests_preempted", "aether_kv_cache_capacity_tokens",
                        "_peak"):
             self.assertNotIn(absent, text)                 # not said by the engine, or no marks: no line
 
@@ -128,17 +128,17 @@ class Units(unittest.TestCase):
         p["preemptions"] = {"count": 3, "seconds": 12.5}
         text = render_prometheus([(m, p)])
         assert_histograms(self, text)
-        for line in ("basalt_request_slots{model_name=\"M\"} 4", "basalt_requests_preempted{model_name=\"M\"} 1",
-                     "basalt_preemptions_total{model_name=\"M\"} 3",
-                     "basalt_preemption_seconds_total{model_name=\"M\"} 12.5",
-                     "basalt_kv_cache_used_tokens{model_name=\"M\"} 70000",
-                     "basalt_kv_cache_capacity_tokens{model_name=\"M\"} 180224",
-                     "basalt_requests_running_peak{model_name=\"M\"} 4",
-                     "basalt_requests_waiting_peak{model_name=\"M\"} 9",
-                     "basalt_kv_cache_used_tokens_peak{model_name=\"M\"} 150000"):
+        for line in ("aether_request_slots{model_name=\"M\"} 4", "aether_requests_preempted{model_name=\"M\"} 1",
+                     "aether_preemptions_total{model_name=\"M\"} 3",
+                     "aether_preemption_seconds_total{model_name=\"M\"} 12.5",
+                     "aether_kv_cache_used_tokens{model_name=\"M\"} 70000",
+                     "aether_kv_cache_capacity_tokens{model_name=\"M\"} 180224",
+                     "aether_requests_running_peak{model_name=\"M\"} 4",
+                     "aether_requests_waiting_peak{model_name=\"M\"} 9",
+                     "aether_kv_cache_used_tokens_peak{model_name=\"M\"} 150000"):
             self.assertIn(line, text)
-        for kind, name in (("counter", "basalt_preemptions_total"), ("counter", "basalt_preemption_seconds_total"),
-                           ("gauge", "basalt_requests_running_peak"), ("gauge", "basalt_kv_cache_used_tokens")):
+        for kind, name in (("counter", "aether_preemptions_total"), ("counter", "aether_preemption_seconds_total"),
+                           ("gauge", "aether_requests_running_peak"), ("gauge", "aether_kv_cache_used_tokens")):
             self.assertIn(f"# TYPE {name} {kind}", text)
             self.assertIn(f"# HELP {name} ", text)
 
@@ -174,8 +174,8 @@ class Units(unittest.TestCase):
         m, p = entry()
         m["hardware"] = {"gpus": [dict(t.snapshot()["now"]["gpus"][0], name="RTX")]}
         text = render_prometheus([(m, p)])
-        self.assertIn('basalt_gpu_memory_used_bytes{gpu="0",name="RTX"} 200', text)
-        self.assertIn('basalt_gpu_memory_used_bytes_peak{gpu="0",name="RTX"} 300', text)
+        self.assertIn('aether_gpu_memory_used_bytes{gpu="0",name="RTX"} 200', text)
+        self.assertIn('aether_gpu_memory_used_bytes_peak{gpu="0",name="RTX"} 300', text)
 
 
 class Server(unittest.TestCase):
@@ -228,16 +228,16 @@ class Server(unittest.TestCase):
             t.join(5)
         self.assertEqual([r[0] for r in results], [200] * 4)
         text = self.scrape()
-        self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 4)
+        self.assertEqual(sample(text, "aether_request_queue_time_seconds_count" + M), 4)
         script_s = 0.03 * 19                                  # the reply's tokens at the mock's pace
-        self.assertGreater(sample(text, "basalt_request_queue_time_seconds_sum" + M), script_s)   # two waited one reply
-        self.assertEqual(sample(text, 'basalt_request_queue_time_seconds_bucket{model_name="M",le="0.1"}'), 2)
-        self.assertEqual(sample(text, "basalt_requests_running_peak" + M), 2)
-        self.assertGreaterEqual(sample(text, "basalt_requests_waiting_peak" + M), 1)
-        self.assertGreater(sample(text, "basalt_kv_cache_used_tokens_peak" + M), 0)
-        self.assertEqual(sample(text, "basalt_request_slots" + M), 2)
-        self.assertEqual(sample(text, "basalt_requests_running" + M), 0)      # all done: the marks stay
-        self.assertEqual(sample(text, "basalt_kv_cache_used_tokens" + M), 0)
+        self.assertGreater(sample(text, "aether_request_queue_time_seconds_sum" + M), script_s)   # two waited one reply
+        self.assertEqual(sample(text, 'aether_request_queue_time_seconds_bucket{model_name="M",le="0.1"}'), 2)
+        self.assertEqual(sample(text, "aether_requests_running_peak" + M), 2)
+        self.assertGreaterEqual(sample(text, "aether_requests_waiting_peak" + M), 1)
+        self.assertGreater(sample(text, "aether_kv_cache_used_tokens_peak" + M), 0)
+        self.assertEqual(sample(text, "aether_request_slots" + M), 2)
+        self.assertEqual(sample(text, "aether_requests_running" + M), 0)      # all done: the marks stay
+        self.assertEqual(sample(text, "aether_kv_cache_used_tokens" + M), 0)
 
     def test_kv_cells_of_a_running_request(self):
         self.start(batch=2, delay=0.05)
@@ -249,10 +249,10 @@ class Server(unittest.TestCase):
             used = 0
             while not used and time.monotonic() < deadline:
                 text = self.scrape()
-                used = sample(text, "basalt_kv_cache_used_tokens" + M)
+                used = sample(text, "aether_kv_cache_used_tokens" + M)
             self.assertGreater(used, 0)
-            self.assertEqual(sample(text, "basalt_kv_cache_capacity_tokens" + M), 180224)
-            self.assertGreaterEqual(sample(text, "basalt_kv_cache_used_tokens_peak" + M), used)   # a scrape notes it
+            self.assertEqual(sample(text, "aether_kv_cache_capacity_tokens" + M), 180224)
+            self.assertGreaterEqual(sample(text, "aether_kv_cache_used_tokens_peak" + M), used)   # a scrape notes it
         finally:
             t.join(10)
 
@@ -262,10 +262,10 @@ class Server(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn(b"KV pool has room for", body)
         text = self.scrape()
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 1)
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="grow"}'), 0)
-        self.assertEqual(sample(text, 'basalt_requests_finished_total{model_name="M",finished_reason="error"}'), 1)
-        self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 0)    # its prompt was never read
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="admit"}'), 1)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="grow"}'), 0)
+        self.assertEqual(sample(text, 'aether_requests_finished_total{model_name="M",finished_reason="error"}'), 1)
+        self.assertEqual(sample(text, "aether_request_queue_time_seconds_count" + M), 0)    # its prompt was never read
 
     def test_a_request_that_could_not_grow_is_a_grow_refusal_on_both_paths(self):
         self.start(kv_room=lambda ids: "grow")
@@ -276,8 +276,8 @@ class Server(unittest.TestCase):
         self.assertGreaterEqual(status, 500)                # was a quiet "length" before
         self.assertIn(b"no room for this conversation to grow", body)
         text = self.scrape()
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="grow"}'), 2)
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 0)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="grow"}'), 2)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="admit"}'), 0)
         self.assertNotIn('finished_reason="length"', text)
 
     def test_max_tokens_is_no_refusal(self):
@@ -285,28 +285,28 @@ class Server(unittest.TestCase):
         self.assertEqual(self.post(body={"model": "M", "messages": [{"role": "user", "content": "hi"}],
                                           "max_tokens": 3})[0], 200)
         text = self.scrape()
-        self.assertEqual(sample(text, 'basalt_requests_finished_total{model_name="M",finished_reason="length"}'), 1)
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 0)
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="grow"}'), 0)
-        self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 1)
+        self.assertEqual(sample(text, 'aether_requests_finished_total{model_name="M",finished_reason="length"}'), 1)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="admit"}'), 0)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="grow"}'), 0)
+        self.assertEqual(sample(text, "aether_request_queue_time_seconds_count" + M), 1)
 
     def test_preemptions_count_and_time(self):
         self.start(batch=2)
-        self.assertNotIn("basalt_preemptions_total", self.scrape())      # the engine said nothing yet
+        self.assertNotIn("aether_preemptions_total", self.scrape())      # the engine said nothing yet
         self.engine.preempt(1)
         time.sleep(0.2)
         text = self.scrape()
-        self.assertEqual(sample(text, "basalt_requests_preempted" + M), 1)
-        self.assertEqual(sample(text, "basalt_preemptions_total" + M), 1)
+        self.assertEqual(sample(text, "aether_requests_preempted" + M), 1)
+        self.assertEqual(sample(text, "aether_preemptions_total" + M), 1)
         self.engine.preempt(2)
         self.engine.preempt(0)
         text = self.scrape()
-        self.assertEqual(sample(text, "basalt_requests_preempted" + M), 0)
-        self.assertEqual(sample(text, "basalt_preemptions_total" + M), 2)
-        took = sample(text, "basalt_preemption_seconds_total" + M)
+        self.assertEqual(sample(text, "aether_requests_preempted" + M), 0)
+        self.assertEqual(sample(text, "aether_preemptions_total" + M), 2)
+        took = sample(text, "aether_preemption_seconds_total" + M)
         self.assertGreaterEqual(took, 0.2)
         self.assertLess(took, 5)
-        self.assertEqual(sample(self.scrape(), "basalt_preemption_seconds_total" + M), took)   # none open: it stays
+        self.assertEqual(sample(self.scrape(), "aether_preemption_seconds_total" + M), took)   # none open: it stays
 
 
 class PoolCounters(unittest.TestCase):
@@ -332,8 +332,8 @@ class PoolCounters(unittest.TestCase):
         svcs[0].accounting.prom.record(finish="stop", ttft_s=None, duration_s=1.0, decode_ms=None, output_tokens=0,
                                        drafts_offered=None, drafts_accepted=None, queue_s=0.5, kv_refused="admit")
         text = render_prometheus([(m, router.prom_snapshot(svcs[0]))])
-        self.assertEqual(sample(text, 'basalt_kv_refused_total{model_name="M",reason="admit"}'), 1)   # shared books
-        self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 1)
+        self.assertEqual(sample(text, 'aether_kv_refused_total{model_name="M",reason="admit"}'), 1)   # shared books
+        self.assertEqual(sample(text, "aether_request_queue_time_seconds_count" + M), 1)
 
 
     def test_pool_sums_reported_expert_ram_gauges_for_prometheus(self):
@@ -362,8 +362,8 @@ class PoolCounters(unittest.TestCase):
                 return response.read().decode()
 
         endpoint = "/metrics?format=prometheus"
-        ram = "basalt_ram_experts_bytes" + M
-        requested = "basalt_resident_budget_requested_bytes" + M
+        ram = "aether_ram_experts_bytes" + M
+        requested = "aether_resident_budget_requested_bytes" + M
         text = get(endpoint)
         self.assertNotIn(ram, text)
         self.assertNotIn(requested, text)

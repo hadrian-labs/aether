@@ -1,9 +1,10 @@
 """The level of a log line, read from the marker its writer put on it. No message text is searched for words.
 
 Markers, one per kind of writer:
-  engine   basalt <area>: <text>            info
-           basalt <area>: warning: <text>   warning
-           basalt <area>: error: <text>     error      (older engines: "basalt warning: <text>", "basalt error: <text>")
+  engine   aether <area>: <text>            info
+           aether <area>: warning: <text>   warning
+           aether <area>: error: <text>     error      (older engines: "aether warning: <text>", "aether error: <text>";
+                                                        a line may say "basalt" for "aether", the name in the code)
   server   [server] <text>                  info
            [server] warning: <text>         warning    (a startup block line reads `warning  <text>`)
            [server] error: <text>           error
@@ -38,9 +39,15 @@ class EngineLine(NamedTuple):
     text: str       # the message, without the tag and the marker
 
 
+def code_line(line: str) -> str:
+    """An engine line with the tag the code gives it, "basalt load: ..." for the "aether load: ..." the engine writes
+    (include/basalt/product.hpp): what the parsers here and in serve/engine/progress.py read."""
+    return "basalt" + line[6:] if line.startswith("aether") else line
+
+
 def engine_line(line: str) -> EngineLine | None:
-    """The parts of an engine log line, or None when the line is not one."""
-    line = unstamp(line)
+    """The parts of an engine log line (its tag as the code gives it), or None when the line is not one."""
+    line = code_line(unstamp(line))
     m = LEGACY.fullmatch(line)
     if m:
         return EngineLine("basalt", _NAMES[m["lvl"]], m["text"])

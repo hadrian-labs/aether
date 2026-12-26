@@ -55,7 +55,7 @@ class RecordingEng(Eng):
 
 def sidecar():
     v = Vision.__new__(Vision)
-    v._init_workdir("basalt-vision")
+    v._init_workdir("aether-vision")
     v.lock, v.cache, v.cache_bytes, v.pinned, v.videos, v.seen = threading.Lock(), {}, 0, {}, {}, ReadMedia()
 
     def enc(img, out):

@@ -335,6 +335,16 @@ def may_save(client_address, headers, api_key: str, names=()) -> bool:
     return own_page(headers) and may_edit(client_address, headers, api_key, names)
 
 
+def local_client(client_address, headers) -> bool:
+    """Whether a request comes from this machine and from no other site's page: a program, or the server's own page. A page's
+    plain read carries no Origin; there the browser's Sec-Fetch-Site tells it apart from a foreign page's."""
+    if _elsewhere(client_address, headers):
+        return False
+    if any(v.strip().lower() not in ("same-origin", "none") for v in headers.get_all("Sec-Fetch-Site") or []):
+        return False
+    return not headers.get_all("Origin") or own_page(headers)
+
+
 def on_this_machine(client_address, headers) -> bool:
     """Whether a request is from the server's own page in a browser on this machine, key or not."""
     return own_page(headers) and not _elsewhere(client_address, headers)

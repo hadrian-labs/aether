@@ -313,5 +313,18 @@ class Color(unittest.TestCase):
         self.assertTrue(t.isatty())
 
 
+class TailEnds(unittest.TestCase):
+    def test_a_follower_ends_with_its_service(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, stop = Path(d) / "engine.log", threading.Event()
+            path.write_text("")
+            follower = threading.Thread(target=tail_file, args=(LogBuffer(), str(path)),
+                                        kwargs={"poll_s": 0.01, "stop": stop}, daemon=True)
+            follower.start()
+            stop.set()
+            follower.join(5)
+            self.assertFalse(follower.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()

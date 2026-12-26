@@ -218,11 +218,11 @@ def read_config(path: str, text: str | None = None) -> dict:
     if isinstance(version, bool) or not isinstance(version, int):
         raise ValueError('"version" must be a whole number')
     if version > CONFIG_VERSION:
-        raise ValueError(f"this is a v{version} config; this Basalt reads v{CONFIG_VERSION}")
+        raise ValueError(f"this is a v{version} config; this Aether reads v{CONFIG_VERSION}")
     if version < CONFIG_VERSION or "models" not in raw or "v" in raw:
         old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
-        raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
+        raise ValueError(f"Aether requires v{CONFIG_VERSION} config, please upgrade: "
                          f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
     extra = set(raw) - {"version", "server", "engine", "models"}
     if extra:
@@ -309,7 +309,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         try:
             name = config_name(key)
             if name == "engine-bin":
-                raise ValueError("server.engine-bin: engine-bin is set by basalt serve")
+                raise ValueError("server.engine-bin: engine-bin is set by aether serve")
             if name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
                 raise ValueError(f'server.{key}: a model setting, set it under "engine" or in a model entry')
             if name not in known:
@@ -429,6 +429,11 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     return a, file_argv + cli, file_words, cli_words
 
 
+# A flag Aether 1.0 took and this version does not, with what to give in its place (a value that is gone, --kv q4_0, needs no
+# entry: the engine's refusal lists the values it takes).
+OLD_FLAGS = {"--no-kv-pool": "--kv-pool full holds every slot's whole context from the start, as it did"}
+
+
 def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> None:
     """ValueError naming the first flag (a word starting with `--`) the engine rejects; value words are not names
     (unchecked when the binary is unreadable)."""
@@ -439,7 +444,8 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
             models = flag_table.facts(ENGINE_FLAGS[word[2:]]).get("models") if word[2:] in ENGINE_FLAGS else None
             if models:      # a flag of the table whose models this build left out (BASALT_MODELS)
                 raise ValueError(f"{where}: {word} is for {', '.join(models)}, which this engine build left out")
-            raise ValueError(f"{where}: {word} is not an engine flag")
+            instead = f" any more: {OLD_FLAGS[word]}" if word in OLD_FLAGS else ""
+            raise ValueError(f"{where}: {word} is not an engine flag{instead}")
 
 
 INTEGER_RANGES = {"int": (-(1 << 31), (1 << 31) - 1), "i64": (-(1 << 63), (1 << 63) - 1)}
@@ -851,7 +857,7 @@ def bench_args(path: str, engine_bin: str) -> list[str]:
     """Engine arguments for a benchmark. Server options and request settings stay with the server."""
     settings = model_settings(build_parser(), ["--config", path])
     if len(settings) != 1:
-        raise ValueError("basalt-bench needs exactly one model in the config file")
+        raise ValueError("aether-bench needs exactly one model in the config file")
     args, _, words, _ = settings[0]
     known = engine_flags_of(engine_bin)
     if known is None:

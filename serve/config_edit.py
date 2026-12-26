@@ -321,7 +321,7 @@ def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> st
 
 def _put(path: str, data: bytes, like: os.stat_result) -> None:
     """Write `path` atomically, readable by whoever could read the file `like` describes and by nobody else."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".basalt-config-", suffix=".tmp")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".aether-config-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -396,8 +396,8 @@ class ConfigEditor:
                 names = sorted(os.listdir(folder))
             except OSError:
                 continue
-            out += [os.path.join(folder, n) for n in names if n.endswith(".basalt") and os.path.join(folder, n) not in used
-                    and not re.search(r"-(?!01)\d\d\.basalt$", n)]
+            out += [os.path.join(folder, n) for n in names if n.endswith((".aether", ".basalt")) and os.path.join(folder, n) not in used
+                    and not re.search(r"-(?!01)\d\d\.(aether|basalt)$", n)]
         return out[:MAX_PACKS]
 
     def writable(self) -> bool:
@@ -435,8 +435,9 @@ class ConfigEditor:
         """The bytes of a model's file, or of all its parts when it names the first of several."""
         path = config_dir(self.path) / os.path.expanduser(given)
         try:
-            parts = [path] if not path.name.endswith("-01.basalt") else [
-                p for p in path.parent.iterdir() if re.fullmatch(re.escape(path.name[:-len("01.basalt")]) + r"\d\d\.basalt", p.name)]
+            first = re.fullmatch(r"(.*-)01(\.(?:aether|basalt))", path.name)
+            parts = [path] if first is None else [
+                p for p in path.parent.iterdir() if re.fullmatch(re.escape(first[1]) + r"\d\d" + re.escape(first[2]), p.name)]
             return sum(p.stat().st_size for p in parts) or None
         except OSError:
             return None
@@ -476,7 +477,7 @@ class ConfigEditor:
         else:
             want = checked_changes(block, changes)
             if at == NEW and not want.get("model"):
-                raise ValueError('a new entry needs "model", the path of its .basalt file (live_state lists the packs on disk)')
+                raise ValueError('a new entry needs "model", the path of its .aether file (live_state lists the packs on disk)')
             if files and isinstance(want.get("model"), str):
                 want["model"] = self._model_path(want["model"], models)
             want = {k: v for k, v in want.items() if (k in have if v is None else k not in have

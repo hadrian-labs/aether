@@ -41,6 +41,8 @@ class Lock(unittest.TestCase):
         pins = dict(d.split("==") for d in (d.split()[0] for d in project["dependencies"]))
         wanted = doctor.locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
         self.assertEqual(pins, wanted)
+        lines = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(dict(d.split("==") for d in lines if d and not d.startswith("#")), pins)   # the pip way in
 
     def test_a_lock_without_the_project(self):
         with self.assertRaises(ValueError):
@@ -124,14 +126,14 @@ class Settings(unittest.TestCase):
         self.engine.write_bytes(b"")
 
     def args(self, *more: str) -> list[str]:
-        return ["--tag", "basalt doctor", "--engine-bin", str(self.engine), *more]
+        return ["--tag", "aether doctor", "--engine-bin", str(self.engine), *more]
 
     def test_healthy(self):
         port = free_port()
         code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
         self.assertEqual(code, 0, lines)
-        self.assertIn(f"basalt doctor: model: {self.model}", lines)
-        self.assertIn(f"basalt doctor: port {port} on 127.0.0.1 is free", lines)
+        self.assertIn(f"aether doctor: model: {self.model}", lines)
+        self.assertIn(f"aether doctor: port {port} on 127.0.0.1 is free", lines)
 
     def test_quiet_says_nothing_when_healthy(self):
         code, lines = run(self.args("--quiet", "--model", str(self.model), "--port", str(free_port())))
@@ -145,7 +147,7 @@ class Settings(unittest.TestCase):
             code, lines = run(self.args("--quiet", "--model", str(self.model), "--port", str(port)))
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertEqual(len(lines), 1, lines)
-        self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
+        self.assertRegex(lines[0], rf"^aether doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
 
     def test_port_held_by_this_server_is_ok(self):
         self.check_basalt_port()
@@ -163,7 +165,7 @@ class Settings(unittest.TestCase):
 
         class Health(BaseHTTPRequestHandler):
             def do_GET(self):
-                body = json.dumps({"status": "ok", "service": "basalt"}).encode()
+                body = json.dumps({"status": "ok", "service": "aether"}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -181,7 +183,7 @@ class Settings(unittest.TestCase):
             finally:
                 srv.shutdown()
         self.assertEqual(code, 0, lines)
-        self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
+        self.assertIn(f"aether doctor: port {port} on 127.0.0.1: this server", lines)
 
     def test_port_held_by_another_http_server_is_a_problem(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -213,7 +215,7 @@ class Settings(unittest.TestCase):
                     args = ["--port", "0"] if flag == "--web-port" else []
                     code, lines = run(self.args("--quiet", *args, flag, value))
                     self.assertEqual(code, doctor.PROBLEMS)
-                    self.assertEqual(lines, [f"basalt doctor: error: {flag} {value} must be between 0 and 65535"])
+                    self.assertEqual(lines, [f"aether doctor: error: {flag} {value} must be between 0 and 65535"])
 
     def test_zero_port(self):
         self.assertEqual(run(self.args("--quiet", "--port", "0")), (0, []))
@@ -235,7 +237,7 @@ class Settings(unittest.TestCase):
                                    ("--web-host", "127.0.0.1", "--web-host needs --web-port N")):
             with self.subTest(option=option):
                 code, lines = run(self.args("--quiet", "--port", port, option, value))
-                self.assertEqual((code, lines), (doctor.PROBLEMS, [f"basalt doctor: error: {why}"]))
+                self.assertEqual((code, lines), (doctor.PROBLEMS, [f"aether doctor: error: {why}"]))
 
     def test_busy_web_port(self):
         with socket.socket() as s:
@@ -244,7 +246,7 @@ class Settings(unittest.TestCase):
             web = s.getsockname()[1]
             code, lines = run(self.args("--quiet", "--port", str(free_port()), "--web-port", str(web)))
         self.assertEqual(code, doctor.PROBLEMS)
-        self.assertEqual(lines, [f"basalt doctor: error: port {web} is in use (--web-port N)"])
+        self.assertEqual(lines, [f"aether doctor: error: port {web} is in use (--web-port N)"])
 
     def test_split_ports_from_config_are_released(self):
         with socket.socket() as s:
@@ -257,8 +259,8 @@ class Settings(unittest.TestCase):
         args = self.args("--config", str(cfg))
         code, lines = run(args)
         self.assertEqual(code, 0, lines)
-        self.assertIn(f"basalt doctor: port {port} on localhost is free", lines)
-        self.assertIn(f"basalt doctor: port {web} on 127.0.0.1 is free", lines)
+        self.assertIn(f"aether doctor: port {port} on localhost is free", lines)
+        self.assertIn(f"aether doctor: port {web} on 127.0.0.1 is free", lines)
         self.assertEqual(run(["--quiet", *args]), (0, []))
         for number in (port, web):
             with socket.socket() as s:
@@ -271,27 +273,27 @@ class Settings(unittest.TestCase):
         code, lines = run(self.args("--quiet", "--config", str(cfg)))
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertEqual(len(lines), 1, lines)
-        self.assertIn("basalt doctor: error: model 'q': file not found: ", lines[0])
+        self.assertIn("aether doctor: error: model 'q': file not found: ", lines[0])
         self.assertIn(os.path.join(self.dir.name, "gone.basalt"), lines[0])
 
     def test_a_missing_model_names_the_fix(self):
         code, lines = run(self.args("--quiet", "--model", str(self.here / "gone.basalt"), "--port", str(free_port())))
         self.assertEqual(code, doctor.PROBLEMS)
-        self.assertEqual(lines, [f"basalt doctor: error: model: file not found: {self.here / 'gone.basalt'} (--model): "
-                                 "give the path of an existing .basalt model file"])
+        self.assertEqual(lines, [f"aether doctor: error: model: file not found: {self.here / 'gone.basalt'} (--model): "
+                                 "give the path of an existing .aether model file"])
 
     def test_a_missing_config(self):
         code, lines = run(self.args("--quiet", "--config", str(self.here / "none.json")))
         self.assertEqual(code, doctor.PROBLEMS)
-        self.assertEqual(lines, [f"basalt doctor: error: config file not found: {self.here / 'none.json'} (--config): "
-                                 "give the path of your basalt_config.json"])
+        self.assertEqual(lines, [f"aether doctor: error: config file not found: {self.here / 'none.json'} (--config): "
+                                 "give the path of your aether_config.json"])
 
     def test_a_config_that_does_not_parse(self):
         cfg = self.here / "basalt_config.json"
         cfg.write_text("{")
         code, lines = run(self.args("--quiet", "--config", str(cfg)))
         self.assertEqual(code, doctor.PROBLEMS)
-        self.assertTrue(lines[0].startswith("basalt doctor: error: --config: not valid JSON"), lines)
+        self.assertTrue(lines[0].startswith("aether doctor: error: --config: not valid JSON"), lines)
 
 
 class JsonReport(Settings):
@@ -366,7 +368,7 @@ class JsonReport(Settings):
         self.assertEqual({c["id"]: c["status"] for c in doc["checks"]}["disk"], "warn")
 
     def test_text_and_json_say_the_same(self):
-        prefixes = {"ok": "basalt doctor: ", "warn": "basalt doctor: warning: "}
+        prefixes = {"ok": "aether doctor: ", "warn": "aether doctor: warning: "}
         cases = ((self.HEALTHY_DISK_BYTES, "ok"), (self.LOW_DISK_BYTES, "warn"))
         for free_bytes, status in cases:
             with self.subTest(disk=status), self.disk_usage(free_bytes):
@@ -382,7 +384,7 @@ class JsonReport(Settings):
         with self.disk_usage(self.LOW_DISK_BYTES):
             code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
         self.assertEqual(code, 0)
-        self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)
+        self.assertTrue(lines[-1].startswith("aether doctor: warning: disk: "), lines)
 
 
 if __name__ == "__main__":

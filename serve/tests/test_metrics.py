@@ -205,7 +205,7 @@ class Http(unittest.TestCase):
             time.sleep(0.01)
         q = self.call("/metrics")[1]["live"]["queue"]
         self.assertEqual(len(q), 1)
-        self.assertEqual((q[0]["api"], q[0]["model"]), ("anthropic", "basalt"))
+        self.assertEqual((q[0]["api"], q[0]["model"]), ("anthropic", "aether"))
         self.assertGreater(q[0]["prompt_tokens"], 0)
         for t in ts:
             t.join(20)
@@ -225,13 +225,17 @@ class Http(unittest.TestCase):
                 pages[path] = r.read()
         self.assertEqual(len(set(pages.values())), 1)        # one document, whichever URL
         body = pages["/"]
+        for part in (b"web/aether-app.js", b"web/aether-viz.js", b'id="view-console"', b'id="view-models"', b'id="view-requests"'):
+            self.assertIn(part, body)
+        with urllib.request.urlopen(self.base + "/classic", timeout=10) as r:      # the page of the engine it is built on
+            body = r.read()
         for part in (b"web/app.js", b"web/monitor.js", b"web/shell.js", b'id="view-console"', b'id="view-requests"'):
             self.assertIn(part, body)
 
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
             self.assertEqual(r.status, 200)
-            self.assertIn(b"monitor.js", r.read())          # the page is inert without the API, hence no auth
+            self.assertIn(b"aether-app.js", r.read())       # the page is inert without the API, hence no auth
         status, body = self.call("/api/monitor")
         self.assertEqual(status, 200)
         self.assertIsInstance(body["requests"], list)       # always on: no switch and no off state

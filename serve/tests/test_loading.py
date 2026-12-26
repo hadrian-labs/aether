@@ -380,7 +380,7 @@ class HealthWhileLoading(unittest.TestCase):
         self.assertEqual(body["percent"], 42)
         self.assertTrue(body["loading"])
         self.assertFalse(body["loaded"])
-        self.assertEqual(body["service"], "basalt")
+        self.assertEqual(body["service"], "aether")
         self.assertTrue(headers.get(self.HEADER))
         self.assertIn("api_key", body)                        # the page's first fetch reads this field; the body keeps it
         self.engine.go.set()

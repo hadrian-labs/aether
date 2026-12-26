@@ -264,7 +264,7 @@ for (const empty of [null, undefined, {}, { engine: {} }, { build: { version: nu
 assert.ok(!chatSnapshotInput(state, "{not json", "t").bench && !chatSnapshotInput(state, null, "t").bench);
 assert.equal(chatSnapshot({}), "Live server state");
 // one model loaded: today's lines plus the other configured models' status, and the model the chat talks to
-const one = { ...state, models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, basalt: { gpus: 1, gpu_ids: [0] } },
+const one = { ...state, models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, aether: { gpus: 1, gpu_ids: [0] } },
   { id: "gemma", status: { value: "unloaded" } }, { id: "big", status: { value: "unloaded" }, parked_mib: 12288 }, { id: "bad", status: { value: "failed", error: "KV does not fit" } }] };
 const single = chatSnapshot(chatSnapshotInput(one, null, "12:00", "qwen4"));
 for (const want of ["The chat talks to: qwen4", "Other configured models:\n- gemma: unloaded\n- big: parked in RAM (12.0 GiB)\n- bad: failed (KV does not fit)\nLoaded model: qwen4 (NVFP4)",
@@ -274,8 +274,8 @@ assert.ok(!/- qwen4|Combined|Recent requests/.test(single) && !BAD.test(single),
 // two loaded: every model listed with its own status, cards, slots and rate; the sum on its own line; the shown model's details
 const two = { ...state, live: { state: "generating", tok_s: 120.5, slots: { total: 2, active: 1 },
     models: [{ model: "qwen4", state: "generating", tok_s: 80.2, generated: 50, elapsed_s: 1 }, { model: "gemma", state: "generating", tok_s: 40.3 }] },
-  models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, running: 1, queued: 0, basalt: { gpus: 1, gpu_ids: [0], slots: 2 } },
-    { id: "gemma", status: { value: "loaded" }, context_length: 4096, running: 1, queued: 2, basalt: { gpus: 2, gpu_ids: [1, 0] } },
+  models: [{ id: "qwen4", status: { value: "loaded" }, context_length: 8192, running: 1, queued: 0, aether: { gpus: 1, gpu_ids: [0], slots: 2 } },
+    { id: "gemma", status: { value: "loaded" }, context_length: 4096, running: 1, queued: 2, aether: { gpus: 2, gpu_ids: [1, 0] } },
     { id: "nap", status: { value: "loaded" }, asleep: true, running: 0, queued: 0 }, { id: "off", status: { value: "unloaded" } }, { id: "up", status: { value: "loading" } }],
   loaded_requests: [{ model: "gemma", output_tokens: 300, decode_tok_s: 41.04, prompt_tokens: 1000, reused: 250 }, { model: "qwen4", output_tokens: 20 },
     { model: "gemma", output_tokens: 5 }, { model: "gemma", output_tokens: 6 }] };

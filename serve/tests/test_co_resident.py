@@ -445,7 +445,7 @@ class Combined(CoResident):
             text = c.getresponse().read().decode()
             c.close()
         for name in ("A", "B"):                                   # Prometheus keeps one series per model
-            self.assertIn(f'basalt_decode_tokens_per_second{{model_name="{name}"}} 0\n', text)
+            self.assertIn(f'aether_decode_tokens_per_second{{model_name="{name}"}} 0\n', text)
 
 
     def test_each_loaded_model_s_run_and_requests_name_it(self):
@@ -553,7 +553,7 @@ class QueueFullTests(QueueLimits):
         c.request("GET", "/metrics?format=prometheus")
         text = c.getresponse().read().decode()
         c.close()
-        self.assertIn('basalt_queue_refused_total{reason="full"} 3', text)
+        self.assertIn('aether_queue_refused_total{reason="full"} 3', text)
 
 
 class QueueTimeoutTests(QueueLimits):

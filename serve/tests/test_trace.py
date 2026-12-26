@@ -52,8 +52,8 @@ class TraceRoute(unittest.TestCase):
         self.assertIn("cannot dump a trace", body["error"]["message"])
 
     def test_the_dump_path_answers_200(self):
-        self.engine.trace = lambda: {"path": "/tmp/basalt-traces/basalt-trace-1-2-3-command.json"}
-        self.assertEqual(self.post(), (200, {"path": "/tmp/basalt-traces/basalt-trace-1-2-3-command.json"}))
+        self.engine.trace = lambda: {"path": "/tmp/aether-traces/basalt-trace-1-2-3-command.json"}
+        self.assertEqual(self.post(), (200, {"path": "/tmp/aether-traces/basalt-trace-1-2-3-command.json"}))
 
     def test_a_refusal_is_409_no_answer_504_and_a_dead_engine_503(self):
         for exc, code in ((ValueError("a dump is being written"), 409),
@@ -93,8 +93,8 @@ class ProcessTrace(unittest.TestCase):
 
     def test_a_path_reply_ends_the_call(self):
         e = self.fake()
-        self.answer_after_the_send(e, "TRACE path=/tmp/basalt-traces/basalt-trace-1-2-3-command.json\n")
-        self.assertEqual(e.trace(timeout=5), {"path": "/tmp/basalt-traces/basalt-trace-1-2-3-command.json"})
+        self.answer_after_the_send(e, "TRACE path=/tmp/aether-traces/basalt-trace-1-2-3-command.json\n")
+        self.assertEqual(e.trace(timeout=5), {"path": "/tmp/aether-traces/basalt-trace-1-2-3-command.json"})
         self.assertEqual(self.writes, ["TRACE\n"])
 
     def test_an_err_reply_raises_the_engines_why(self):

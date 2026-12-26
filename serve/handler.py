@@ -30,6 +30,7 @@ from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
+from serve.handler_library import LIBRARY_ROUTES, library_routes
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
@@ -85,6 +86,7 @@ OWN_PAGE_ROUTES = {
     "/api/config/check": "a config can be checked",
     "/api/config/merge": "a config edit can be merged",
     "/api/config/save": "the config can be changed",
+    **LIBRARY_ROUTES,
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -106,7 +108,7 @@ V1_V1_ALIASES = {"/v1/v1/messages": "/v1/messages", "/v1/v1/messages/count_token
 # page: they stay on the web listener, and the page reaches the client APIs on the API origin it is given. The health
 # checks answer on both: a proxy in front of the API reads them as much as a watcher of the page does.
 WEB_PATHS = frozenset({
-    "", "/api-monitor", "/status",
+    "", "/api-monitor", "/classic", "/status", "/api/library", *LIBRARY_ROUTES,
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
     "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
@@ -157,7 +159,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), library_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -447,8 +449,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
-            if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
-                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
+            if path in ("", "/api-monitor", "/classic"):    # the console, and the page of the engine it is built on; inert without the data, so no key
+                body = (ROOT / "serve" / "web" / ("index.html" if path == "/classic" else "aether.html")).read_bytes()
                 if api_script:                              # split ports: before any script, where the client APIs are
                     body = body.replace(b"<script", api_script + b"<script", 1)
                 return self._html(body)
@@ -489,6 +491,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._json(404, {"error": {"message": "model not found"}})
                     else:
                         self._json(200, router.metrics(shown, combined=name is None))
+            elif path == "/api/library":
+                if self._authorized() and self._library_mut_allowed():
+                    self._json(200, self._library_snapshot())
             elif path in ("/api/docs/search", "/api/docs/read", "/api/salty/config"):
                 if self._authorized():
                     self._salty(path)
@@ -504,13 +509,17 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                                  may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
-                    return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),
+                    return self._json(503, {"status": "starting", "service": "aether", "api_key": bool(shared.api_key),
                                             "startup": router.registry.status()}, {"Retry-After": str(RETRY_AFTER_S)})
+                if router.idle:                              # up and well, with no model until one is picked
+                    return self._json(200, {"status": "idle", "max_context": 0, "model": None, "images": False,
+                                            "api_key": bool(shared.api_key), "loaded": False, "loading": False,
+                                            "service": "aether", "percent": None, "swap": None})
                 shown = router.shown()
                 load = shown.load_progress()
                 body = {"status": "ok", "max_context": shown.engine.max_context, "model": shown.model,
                         "images": shown.vision is not None, "api_key": bool(shared.api_key),
-                        "loaded": shown.loaded(), "loading": shown.loading, "service": "basalt",
+                        "loaded": shown.loaded(), "loading": shown.loading, "service": "aether",
                         "percent": load.get("percent") if load else None, "swap": router.swap_status(),
                         **router.extra_fields()}
                 if shown.loading and getattr(shared, "health_loading_503", False):
@@ -550,7 +559,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     s.pop(k, None)
                 self._json(200, s)
             elif path == "/api/extra/version":
-                self._json(200, {"result": "KoboldCpp", "version": "1.122.1-basalt-raw"})
+                self._json(200, {"result": "KoboldCpp", "version": "1.122.1-aether-raw"})
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
                     models = router.models()
@@ -567,7 +576,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, router.slot_rows(router.shown()))
             elif path == "/v1/status":
                 if self._authorized():
-                    status = router.shown().v1_status() if router.services else {"service": "basalt"}
+                    status = router.shown().v1_status() if router.services else {"service": "aether"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
                     build = router.build()
                     self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
@@ -633,6 +642,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     raise ValueError("send a JSON object")
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
+                if path in LIBRARY_ROUTES:
+                    return self._library_post(path, req)
                 if path.startswith("/api/config/"):
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):

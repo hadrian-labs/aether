@@ -46,6 +46,13 @@ def available() -> bool:
     return _driver() is not None
 
 
+def facts() -> dict:
+    """Whether the console may offer Sleep, and why not."""
+    ok = available()
+    return {"sleep_supported": ok,
+            "sleep_unavailable_reason": None if ok else ("driver" if sys.platform.startswith("linux") else "windows")}
+
+
 def suspend(pid: int) -> str | None:
     """Lock `pid` and move its GPU state to host memory; None on success, else why not (the process runs on)."""
     cu = _driver()

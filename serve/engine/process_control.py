@@ -259,6 +259,16 @@ class EngineControl:
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
 
+    def room(self, timeout: float = 20.0) -> tuple[int, int] | None:
+        """ROOM: (MiB of the card the model holds that other programs need by now, negative: free beside it; MiB its drafter
+        takes or would take). None: a model that gives memory back itself (its engine says INFO card_room=1 otherwise). Caller holds the service FIFO, no request runs."""
+        if not self.info.get("card_room"):
+            return None
+        try:
+            return self._vram_command("ROOM", timeout)["room"]
+        except ValueError:                       # slots decode just now
+            return None
+
     def can_sleep(self) -> bool:
         return suspend.available()
 
@@ -310,7 +320,7 @@ class EngineControl:
         return {int(i) for i in str(self.info.get("eos_ids") or "").split(",") if i}
 
     def _vram_command(self, command: str, timeout: float) -> dict:
-        """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
+        """Send a VRAM, SLEEP, WAKE or ROOM command and read its line."""
         if not self.alive():
             raise EngineDied("the engine is not running")
         what = command.split()[0]
@@ -333,6 +343,9 @@ class EngineControl:
             line = line.strip()
             if line.startswith("ERR"):
                 raise ValueError(line[4:].strip() or f"the engine refused the {what} command")
+            if line.startswith("ROOM "):
+                over, drafter = line.split()[1:3]
+                return {"room": (int(over), int(drafter))}
             if line.startswith("VRAM "):
                 out = {}
                 for kv in line.split()[1:]:

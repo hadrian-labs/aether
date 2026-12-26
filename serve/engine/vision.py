@@ -105,7 +105,7 @@ def _labeled_dir() -> Path | None:
             return None
         try:
             for _ in range(10):
-                directory = Path(tempfile.gettempdir()) / f"basalt-vision-{uuid.uuid4().hex[:8]}"
+                directory = Path(tempfile.gettempdir()) / f"aether-vision-{uuid.uuid4().hex[:8]}"
                 if kernel32.CreateDirectoryW(str(directory),
                                              ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), psd,
                                                                             False))):
@@ -165,7 +165,7 @@ def _vision_dir(exe=None) -> Path:
         directory = _labeled_dir()
         if directory is not None:
             return directory
-    return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
+    return Path(tempfile.mkdtemp(prefix="aether-vision-"))
 
 
 class Vision:
@@ -390,7 +390,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Aether folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds

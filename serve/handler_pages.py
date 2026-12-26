@@ -13,7 +13,7 @@ from serve.security import may_save, on_this_machine, own_page
 
 
 CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes (/load, /unload, /api/pricing, ...)
-# What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
+# What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "aether"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
 
 
@@ -53,9 +53,9 @@ def page_routes(router, shared):
             build = router.build()
             version = build["version"] if build else None
             if version:
-                props["build_info"] = "basalt " + str(version)
+                props["build_info"] = "aether " + str(version)
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found
-            props["basalt"] = {"version": str(version) if version else None,
+            props["aether"] = {"version": str(version) if version else None,
                                "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
             self._json(200, props)
 

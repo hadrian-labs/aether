@@ -196,7 +196,7 @@ class SlotRows(Slots):
         rows = self.get("/slots")
         busy = [r for r in rows if r["is_processing"]]
         self.assertEqual(sorted(r["id"] for r in busy), sorted(set(r["id"] for r in busy)))
-        self.assertEqual(sorted((r["api"], r["model"]) for r in busy), [("anthropic", "basalt"), ("openai", "basalt")])
+        self.assertEqual(sorted((r["api"], r["model"]) for r in busy), [("anthropic", "aether"), ("openai", "aether")])
         for r in busy:
             self.assertEqual(r["state"], "decoding")
             self.assertEqual(r["max_tokens"], 200)
@@ -262,7 +262,7 @@ class SlotRows(Slots):
         live = self.get("/metrics")["live"]
         self.assertEqual(live["queued"], 2)
         q = live["queue"]
-        self.assertEqual([(w["api"], w["model"]) for w in q], [("openai", "basalt"), ("anthropic", "basalt")])
+        self.assertEqual([(w["api"], w["model"]) for w in q], [("openai", "aether"), ("anthropic", "aether")])
         for w in q:
             self.assertEqual(set(w), {"api", "model", "prompt_tokens", "waited_s"})
             self.assertGreater(w["prompt_tokens"], 0)

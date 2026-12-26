@@ -379,8 +379,9 @@ for (const f of ["index.html"]) {
   assert.equal(sess["basalt.key"], "secret-2");
 }
 
-// No module reloads the page to change language, and every module that draws strings subscribes.
-for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "marked.js")) {
+// No module reloads the page to change language, and every module that draws strings subscribes. The classic page's modules:
+// Aether's console has one language, and reloads once after its key is entered.
+for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "marked.js" && !f.startsWith("aether-"))) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   assert.ok(!/location\.reload/.test(src), `${f} reloads the page`);
 }

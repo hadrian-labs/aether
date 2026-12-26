@@ -120,7 +120,7 @@ function chatSnapshotInput(M, benchRaw, time, chat) {
   // every configured model: its status, cards, context, slots and its own rate
   const recent = runs && Array.isArray(M.loaded_requests) ? M.loaded_requests : [];
   v.models = (Array.isArray(M.models) ? M.models : []).filter(m => m && chatTxt(m.id)).map(m => {
-    const c = m.basalt || {}, run = runs && runs.find(x => x.model === m.id);
+    const c = m.aether || {}, run = runs && runs.find(x => x.model === m.id);
     return { id: m.id, status: chatStatus(m), state: run && (run.state === "reading" || run.state === "generating") ? run.state : "",
       gpuIds: Array.isArray(c.gpu_ids) ? c.gpu_ids.filter(chatOk) : [], ctx: chatPos(m.context_length) ? m.context_length : null,
       slots: chatPos(c.slots) ? c.slots : null, running: chatOk(m.running) ? m.running : null, queued: chatOk(m.queued) ? m.queued : null,
@@ -207,7 +207,7 @@ const SALTY_PROMPT = [
   "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card; Apply there opens it in the config editor, and only Save in the editor writes it. You cannot, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
   "Access settings are set by hand. An API key: only on the command line, with --api-key or --api-key-file, never in the config file. host, allowed-host, cors-origin and the others: in the config file under \"server\", or on the command line.",
   "If the tools do not show it, say you do not know.",
-  "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
+  "For questions about yourself, the chat, the Benchmark or the Requests page, read classic-console.md.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [

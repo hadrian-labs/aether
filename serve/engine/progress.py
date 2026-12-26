@@ -9,7 +9,7 @@ import threading
 import time
 
 from serve.util.console import tagged
-from serve.util.loglevel import ERR, WARN, engine_line, unstamp
+from serve.util.loglevel import ERR, WARN, code_line, engine_line, unstamp
 
 
 DRAFT_HEAD_FAIL = "the draft head does not fit"
@@ -450,7 +450,7 @@ def server_line(text: str) -> None:
 
 def load_progress(line: str):
     """(target, done, total) from an engine `basalt load: weights <done> <total>` line, else None."""
-    parts = line.split()
+    parts = code_line(line.lstrip()).split()
     if parts[:2] != ["basalt", "load:"] or len(parts) != 5 or parts[2] != LoadBars.WEIGHTS:
         return None
     try:
@@ -462,7 +462,7 @@ def load_progress(line: str):
 def load_kv(line: str):
     """(target, bytes, tokens, kind) from an engine `basalt load: kv [slot|draft ]<target> <bytes> <tokens>` line (kind ""
     for the solo session), else None."""
-    parts = line.split()
+    parts = code_line(line.lstrip()).split()
     if parts[:3] != ["basalt", "load:", "kv"]:
         return None
     rest = parts[3:]
@@ -474,7 +474,7 @@ def load_kv(line: str):
 
 def load_planning(line: str) -> bool:
     """Whether an engine line is `basalt load: planning`: the start is deciding where everything goes."""
-    return line.split() == ["basalt", "load:", "planning"]
+    return code_line(line.lstrip()).split() == ["basalt", "load:", "planning"]
 
 
 # a part of the start's total, as the engine names it: a destination (`cuda0`, `ram`) or words (`n-gram table`)
@@ -486,25 +486,25 @@ _INTO = re.compile(rf"basalt load: into ({_PART})")
 
 def load_stages(line: str):
     """The targets of an engine `basalt load: stages <target>, ...` line, in order, else None."""
-    m = _STAGES.fullmatch(" ".join(line.split()))
+    m = _STAGES.fullmatch(" ".join(code_line(line.lstrip()).split()))
     return m.group(1).split(", ") if m else None
 
 
 def load_share(line: str):
     """(target, done, total) from an engine `basalt load: share <target> <done> <total>` line, else None."""
-    m = _SHARE.fullmatch(" ".join(line.split()))
+    m = _SHARE.fullmatch(" ".join(code_line(line.lstrip()).split()))
     return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
 
 
 def load_into(line: str):
     """Where the engine places now from a `basalt load: into <target>` line (one of the stages), else None."""
-    m = _INTO.fullmatch(" ".join(line.split()))
+    m = _INTO.fullmatch(" ".join(code_line(line.lstrip()).split()))
     return m.group(1) if m else None
 
 
 def load_total(line: str):
     """The bytes of the whole start from an engine `basalt load: total <bytes>` line, else None."""
-    parts = line.split()
+    parts = code_line(line.lstrip()).split()
     if len(parts) == 4 and parts[:3] == ["basalt", "load:", "total"] and parts[3].isdigit():
         return int(parts[3])
     return None

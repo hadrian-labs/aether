@@ -34,7 +34,7 @@ PROBLEMS = 3                                # the exit code that says the proble
 
 
 def serves_basalt(host: str, port: int) -> bool:
-    """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
+    """Whether what listens on host:port is an Aether server: its /health says `"service": "aether"` (also while it starts, 503)."""
     target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -46,13 +46,13 @@ def serves_basalt(host: str, port: int) -> bool:
     except (OSError, ValueError):
         return False
     try:
-        return json.loads(body).get("service") == "basalt"
+        return json.loads(body).get("service") == "aether"
     except (ValueError, AttributeError):
         return False
 
 
 def sync_fix(root: Path = ROOT) -> str:
-    return f"run `uv sync` in {root} (uv: {UV_URL})"
+    return f"run `uv sync` in {root} (uv: {UV_URL}), or install requirements.txt into its .venv with pip"
 
 
 def locked_versions(lock_text: str) -> dict[str, str]:
@@ -118,7 +118,7 @@ def environment_problems() -> list[str]:
     try:
         wanted = locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
-        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Basalt again"]
+        return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Aether again"]
     line = package_problem(wanted, installed_version, managed=externally_managed())
     return [line] if line else []
 
@@ -134,12 +134,12 @@ def settings_checks(argv: list[str]) -> list[Check]:
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
     if config and not os.path.isfile(config):
-        return [("config", False, f"config file not found: {config} (--config): give the path of your basalt_config.json")]
+        return [("config", False, f"config file not found: {config} (--config): give the path of your aether_config.json")]
     try:
         settings = model_settings(ap, argv)
     except ValueError as e:
         return [("config", False, f"--config: {e}")]
-    checks: list[Check] = [("model", False, f"{line}: give the path of an existing .basalt model file")
+    checks: list[Check] = [("model", False, f"{line}: give the path of an existing .aether model file")
                            for line in model_file_problems(settings)]
     if not checks:
         checks = [("model", True, f"model: {m.model}") for m, *_rest in settings if m.model]
@@ -215,7 +215,7 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)
         except SystemExit:                          # argparse has printed what is wrong with the arguments
-            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/basalt serve --help` lists them")
+            add("arguments", False, "the server arguments are not valid (the line above says why): `bin/aether serve --help` lists them")
         folders = [Path(models_dir)] if models_dir else model_dirs(argv)
         if folders:
             disk, (id_, ok, text) = disk_report(folders[0])
@@ -234,7 +234,7 @@ def json_report(machine: dict, argv: list[str], models_dir: str | None) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    tag, quiet, as_json, machine, models_dir = "basalt doctor", False, False, None, None
+    tag, quiet, as_json, machine, models_dir = "aether doctor", False, False, None, None
     rest = []
     i = 0
     while i < len(argv):
