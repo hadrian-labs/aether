@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash
 
-Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
+Runs with the same command as any model: `aether serve PACK`. What it supports next to the others: [models](index.md). Rounding and
 quality: [precision](../precision/deepseek41.md).
 
 ## Pack
@@ -68,9 +68,9 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis co
 Run on one GPU, two GPUs in `split` mode (matched pairs), or two or more GPUs in `peer` mode (asymmetric pairs or 3+ cards):
 
 ```sh
-bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --ple-io direct
-bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode split --ple-io direct
-bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
+bin/aether serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --ple-io direct
+bin/aether serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode split --ple-io direct
+bin/aether serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
 ## Memory

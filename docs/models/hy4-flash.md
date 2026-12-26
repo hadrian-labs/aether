@@ -1,6 +1,6 @@
 # Hy4-flash
 
-Tencent's Hy4-flash (`tencent/Hy4-flash`). Runs with the same command as any model: `basalt serve PACK`. What it supports next
+Tencent's Hy4-flash (`tencent/Hy4-flash`). Runs with the same command as any model: `aether serve PACK`. What it supports next
 to the others: [models](index.md). Rounding and quality: [precision](../precision/hy4-flash.md).
 
 ## Pack

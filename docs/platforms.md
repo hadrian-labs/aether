@@ -1,8 +1,8 @@
 # Platforms
 
 Linux x64 and Windows x64 with NVIDIA Blackwell (sm_120), and Arm64 with an integrated Blackwell GPU (sm_121): Linux on the DGX
-Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Linux x64 is where the engine is tested and
-benchmarked. CI builds all four and runs the CPU tests on each. The GPU tests and the quality suite need a card.
+Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Basalt tests and benchmarks its
+engine on Linux x64; Aether's own work is tested and measured on Windows x64. The build job compiles both x64 systems and runs no tests.
 
 The main card is this build's Blackwell (sm_120 on x86-64, sm_121 on Arm64), with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON`, a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) can be a Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer that holds and
 computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
@@ -20,88 +20,47 @@ environment and installs a Python 3.12-3.14 where there is none.
 
 ## Release archives
 
-Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (the DGX Spark's, built for 12.1),
-`basalt-vX.Y.Z-windows-x64.zip` and `basalt-vX.Y.Z-windows-arm64.zip` (the RTX Spark's, likewise built for 12.1):
-`bin/` (`basalt`, `basalt-bench`, `basalt-device`, `basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`,
-`docs/`, `pyproject.toml` and `uv.lock`, and the licences.
+Each release carries `aether-vX.Y.Z-linux-x86_64-cuda13.tar.gz` and `aether-vX.Y.Z-win64-cuda13.zip`. Arm64 is built from source
+([Arm64](arm64.md)). An archive holds
+`bin/` (`aether`, `aether-bench`, `aether-device`, `aether-vision`), `serve/`, `tools/` (what the server imports), `data/`,
+`docs/`, `requirements.txt`, `pyproject.toml` and `uv.lock`, and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
-- An NVIDIA driver of the R580 branch or newer. The x64 and Linux Arm64 archives are built with CUDA 13.0.2, whose Linux minimum is
-  580.95.05; NVIDIA publishes no Windows minimum since 13.0, so use a current driver there. The `windows-arm64` archive is built
-  with CUDA 13.5.0 and needs a Windows-on-Arm driver of the R616 branch or newer (616.41 is what CUDA 13.4 names), the first with
-  CUDA support for RTX Spark devices.
+- An NVIDIA driver of the R580 branch or newer. The archives are built with CUDA 13.3. NVIDIA publishes no Windows minimum
+  since 13.0, so use a current driver there. Windows on Arm needs a driver of the R616 branch or newer (616.41 is what CUDA 13.4
+  names), the first with CUDA support for RTX Spark devices.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
 - cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), where the
   system finds it: on Linux, the loader's path (`ldconfig` or `LD_LIBRARY_PATH`; a source build also looks in the folder
   of the toolkit it was built with); on Windows, download a CUDA 13 `libcublas` zip from
   `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/` (`windows-arm64/` on Arm64) and
-  copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
+  copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `aether.exe` (or put
   that folder on `PATH`), or install the CUDA 13 toolkit. The CUDA runtime is linked into the programs. Without cuBLAS
-  the programs still start; `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
+  the programs still start; `bin/aether doctor` and `bin/aether serve` say that it is missing and how to install it.
   On a Windows-on-Arm machine the x64 archive cannot load the Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
-  and refuses the sm_121 GPU: use `windows-arm64` there.
+  and refuses the sm_121 GPU: build from source there.
 - For v0.9.0 Windows archives and builds using the dynamic MSVC runtime, install the
   [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
   for the archive's architecture. Those executables need it before `doctor` can run. Current source builds
   link the MSVC runtime statically by default.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
-  `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
-  container image; there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
+  `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host;
+  there is no older-baseline archive. A source build on Ubuntu 22.04 needs GCC 13+ and CMake 3.24+,
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
-- The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
+- The server's Python environment in a `.venv` at the archive's top directory, which `bin/aether serve` uses when it is
   there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
   installs a Python 3.12-3.14 when the machine has none:
 
 ```sh
-cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
+cd aether-vX.Y.Z-linux-x86_64-cuda13                   # tar xzf the archive first; on Windows unzip it
 uv sync
-bin/basalt doctor                            # the driver, the GPU, cuBLAS, FFmpeg and the Python packages, one line per problem
+bin/aether doctor                            # the driver, the GPU, cuBLAS, FFmpeg and the Python packages, one line per problem
 ```
 
-Then follow the README's quick start from the model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
+Then load a model as the [installation guide](install.md) describes. `bin/aether-bench` starts the `aether` beside it and
 reads the archive's `data/bench`.
-
-## Container image
-
-`Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
-with the venv and FFmpeg runtime libraries already installed. Building it needs no GPU.
-
-```sh
-docker build -t basalt .
-docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
-    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models" -p 8080:8080 basalt
-```
-
-`/data` holds `basalt_config.json` (v2; `tools/migrations/config_v1_to_v2.py` converts an older file) and takes the server's
-folder per model under `~/.cache/basalt`, where `HOME` points: its engine log and, when the conversation disk tier is on, that
-tier. A pack is read where it lies, so the packs go on `/models` and the config names them by their mount path
-(`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
-`basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
-The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
-
-The server runs as `basalt` (uid and gid 1000), which owns `/data` and nothing else, and writes only to `/data` and `/tmp`, so the
-image runs with a read-only root. `/data` has to be writable by uid 1000 in the container, a folder Docker created or an older
-image wrote included: `sudo chown -R 1000:1000 appdata/basalt` once. A daemon with `userns-remap` runs uid 1000 as the remap
-range's start plus 1000 on the host (`grep dockremap /etc/subuid`), so chown to that uid instead. With rootless Docker or Podman,
-run the chown in the container:
-`docker run --rm --user 0 --entrypoint chown -v "$PWD/appdata/basalt:/data" basalt -R 1000:1000 /data`. With Podman,
-`--userns=keep-id:uid=1000,gid=1000` instead keeps a folder its user owns writable.
-A hardened run adds a read-only root, no capabilities, a process limit, one card, read-only models and the key from a file:
-
-```sh
-docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
-    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048 \
-    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -v "$PWD/secrets:/run/secrets:ro" \
-    -p 127.0.0.1:8080:8080 basalt --api-key-file /run/secrets/api_key
-```
-
-The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
-create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
-core: raise it on a machine with very many cores.
-
-Benchmark and quality numbers describe native runs, not the container.
 
 ## Platform code
 
@@ -112,8 +71,8 @@ OS code lives only behind the platform layer: [platform code](architecture/platf
 Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec, libavutil and libswscale of release 6, 7, 8 or 9;
 the release archives do not include them). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
 on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
-`basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
-`basalt doctor` prints `video input: <release> from <path>` when they load, or a warning with the reason when they do not.
+`aether.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
+`aether doctor` prints `video input: <release> from <path>` when they load, or a warning with the reason when they do not.
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
 frames decode on the CPU.
 
@@ -132,7 +91,7 @@ under `/usr/lib/wsl/drivers/`).
 export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_*/libnvidia-ptxjitcompiler.so.1 | head -1)"):$LD_LIBRARY_PATH"
 ```
 
-- If startup spends most of its time on `placed   ram`, check where the `.basalt` file lives. A pack under `/mnt/c`
+- If startup spends most of its time on `placed   ram`, check where the `.aether` file lives. A pack under `/mnt/c`
   is read through the Windows mount even when the executable is on Linux. Try the same pack on the
   [distribution's Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems), for example under
   `~/models`. Check free space both inside the distribution and on the Windows drive holding its virtual disk before
@@ -141,7 +100,7 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   table is on a rotational disk appears there whatever the drive is.
 - WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)
   (`cudaHostAlloc` and `cudaHostRegister` refusals, with `hv_vmbus: Failed to establish GPADL` in the kernel log), far below
-  the guest's RAM. Basalt falls back to pageable host memory for resident experts and the image encoder's weights; if the GPU
+  the guest's RAM. Aether falls back to pageable host memory for resident experts and the image encoder's weights; if the GPU
   sidecar or the default pools hit mapped or pinned allocation errors (such as `verify: mapped staging allocation failed`
   after a failed `cudaHostRegister`), lower `--conversation-cache-mib` / `--checkpoint-pool-mib` (keeping room for at least
   two checkpoints) or try `--vision cpu` (slower, no weight pinning). Under systemd, make sure `/usr/lib/wsl/lib` is on
@@ -166,12 +125,12 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   refills stay cached and concurrent: leave room for the file cache when choosing the budget.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
-- `basalt serve` runs the Python server as a child.
+- `aether serve` runs the Python server as a child.
 - A display-attached GPU can hit the driver's timeout (TDR). Raise `TdrDelay` under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
 - A card that drives the desktop has VRAM that moves between starts, so greedy output can differ run to run. Pin `expert-cache` and raise
   `vram-reserve-mib` for reproducible output.
-- Quality is not measured on Windows, and there are no headline benchmark numbers for it. Report Windows problems as issues labelled `windows`.
-- CI has no card, so it never runs a `gpu`-labelled test and sees none of the ones that fail everywhere. On the Windows-on-Arm machine
+- The quality and speed figures in these pages are Basalt's, measured on Linux; those in the README and Aether's release notes were measured on Windows. Report Windows problems as issues labelled `windows`.
+- On the Windows-on-Arm machine
   the archive is built for, the CPU suite passes in full, and the GPU suite's failures are these: three tests weigh output against
   hashes recorded on another machine from inputs drawn with `std::normal_distribution`, whose numbers belong to the standard
   library, and `prefill_mmq_mxfp4_test`'s gate/up check on IQ2_XS and IQ2_S sits at 1.5e-5 against its 1e-5 tolerance; neither is
@@ -192,7 +151,7 @@ installed after it:
 cmake --workflow --preset release
 ```
 
-The preset uses the newest installed Visual Studio and needs no Developer prompt. Basalt checks the CUDA toolkit
+The preset uses the newest installed Visual Studio and needs no Developer prompt. Aether checks the CUDA toolkit
 named by `CUDA_PATH` for Visual Studio integration. To select a specific toolkit, start with a fresh build directory
 and run the configure and build steps separately. Replace `<path>` with the toolkit directory.
 
@@ -248,4 +207,4 @@ after each header change.
 The CPU expert kernels are compiled by MSVC on Windows and GCC on Linux, AVX2 and AVX-512 on x86-64 and NEON on Arm64. On one
 commit, `expert_parity` and `pool_test` give 0 failures on both, and the pool output matches the serial run bit for bit.
 
-Greedy tokens can differ across the builds. One build matches itself run to run, so the difference is the host compiler's CPU expert code. Quality of the Windows build has not been run ([quality](precision/quality-suite.md)).
+Greedy tokens can differ across the builds. One build matches itself run to run, so the difference is the host compiler's CPU expert code.

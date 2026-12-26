@@ -1,7 +1,7 @@
 # ERNIE-5.5-Flash
 
 Baidu's **ERNIE-5.5-Flash-Preview** ([Hugging Face](https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview), Apache-2.0 preview
-weights). Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:
+weights). Runs with the same command as any model: `aether serve PACK`. What it supports next to the others:
 [models](index.md). Rounding and quality: [precision](../precision/ernie55.md).
 
 The preview release is text-only (no vision encoder).
@@ -87,7 +87,7 @@ residuals, and hybrid attention:
   replaces a small main-card LRU with deep dynamic LRU tiers on both cards; on strongly asymmetric pairs, `peer` remains faster.
 - **`tensor`:** refused.
 
-Example `basalt_config.json` for two 16 GB Blackwell cards and 192 GB RAM:
+Example `aether_config.json` for two 16 GB Blackwell cards and 192 GB RAM:
 
 ```json
 {
@@ -133,7 +133,7 @@ The model runs one slot and takes no slot flag (`--max-running`).
 - **Hardware:** 2× NVIDIA RTX 5070 Ti (16 GB each, SM 12.0), Intel Core Ultra 7 270K Plus (AVX2 + AVX-VNNI), 192 GB DDR5-6200
 - **Footprint:** `152.6 GiB` loaded in `37.9–46 s` (`GPU 0: 9.1 GiB`, `GPU 1: 14.6 GiB`, `RAM: 128.9 GiB`, `--gpu 0,1 --gpu-mode peer --kv fp8`)
 
-### `basalt-bench` (`--kv fp8`, `power limit 300 W`, `--gpu 0,1 --gpu-mode peer`)
+### `aether-bench` (`--kv fp8`, `power limit 300 W`, `--gpu 0,1 --gpu-mode peer`)
 
 | Test | Throughput | Accept % | Draft Len |
 |---|---:|---:|---:|
@@ -148,8 +148,8 @@ The model runs one slot and takes no slot flag (`--max-running`).
 | Workload | Throughput | Details |
 |---|---:|---|
 | **Prefill `0–8K` (`R=8192`)** | **836–844 t/s** | `pp=7,554` in `9.0 s`, `pp=8,192` in `10 s` |
-| **Prefill `16K` (16,608 tok)** | **751 t/s** | `basalt-bench pp16384` (`749 t/s` wall) |
-| **Prefill `64K` (66,363 tok)** | **621 t/s** | `basalt-bench pp65536` (BF16 Tensor-Core Lightning Indexer) |
+| **Prefill `16K` (16,608 tok)** | **751 t/s** | `aether-bench pp16384` (`749 t/s` wall) |
+| **Prefill `64K` (66,363 tok)** | **621 t/s** | `aether-bench pp65536` (BF16 Tensor-Core Lightning Indexer) |
 | **Prefill `131K` (131,072 tok)** | **489 t/s** | `278 s` (`ctx=262144`) |
 | **Prefill `170K` (170,328 tok)** | **433 t/s** | `393.3 s`, `tg=27.7 t/s`, `acc=82%`, `dl=2.1` (`ctx=262144`) |
 | **Sustained Decode (`7.5K` ctx, 1,305 tok)** | **46.4 t/s** | `acc=74%`, `dl=2.7`, `hit=28.8%`, `pcie=44.8%` |

@@ -1,6 +1,6 @@
 # Inkling 2 Mini
 
-Thinking Machines Lab's Inkling 2 Mini (Apache-2.0). Runs with the same command as any model: `basalt serve PACK`. What it
+Thinking Machines Lab's Inkling 2 Mini (Apache-2.0). Runs with the same command as any model: `aether serve PACK`. What it
 supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/inkling2.md).
 
 ## Pack
@@ -186,7 +186,7 @@ small or held back (a desktop, another process).
 - `--diag-gpu-cut L` (diagnostic) forces the cut at layer L.
 - **Pictures and sleep:** a picture borrows its room from the first card's experts; a sleep moves both cards' state.
 
-Decode and a 16K prompt (`basalt-bench`, seeded, the RTX 5090 held to 16 GB by another process, 400 W + 180 W):
+Decode and a 16K prompt (`aether-bench`, seeded, the RTX 5090 held to 16 GB by another process, 400 W + 180 W):
 
 | | RTX 5060 Ti alone, ~1,100 experts in RAM | RTX 5090 at 16 GB + RTX 5060 Ti, split | split at 12 (`--diag-gpu-cut 12`) |
 | --- | --- | --- | --- |
@@ -287,7 +287,7 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
 
 ## Speed
 
-`basalt-bench` (seeded, `-r 2`), RTX 5090 alone at 400 W, the pack above, drafting on:
+`aether-bench` (seeded, `-r 2`), RTX 5090 alone at 400 W, the pack above, drafting on:
 
 | | Inkling 2 Mini | llama.cpp, IQ4_NL GGUF | Qwen3.8-27B (Basalt) |
 | --- | ---: | ---: | ---: |

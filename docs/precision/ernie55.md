@@ -5,7 +5,7 @@ Method: the [quality suite](quality-suite.md).
 
 ## Summary
 
-- **Pack source & BF16 reference:** The `.basalt` pack converts Baidu's official `baidu/ERNIE-5.5-Flash-Preview` release
+- **Pack source & BF16 reference:** The `.aether` pack converts Baidu's official `baidu/ERNIE-5.5-Flash-Preview` release
   (native `MXFP4` routed experts + 128×128 blockwise `FP8` dense projections). Baidu also publishes
   `baidu/ERNIE-5.5-Flash-Preview-BF16` (~560 GB), so a true BF16 quality-suite reference is possible on a machine that fits the ~560 GB BF16 checkpoint.
 - **Routed experts are bit for bit the release's bits.** All 42 MoE layers × 512 experts (top-10 routed + 1 shared) keep the
@@ -98,7 +98,7 @@ prompts and DSpark drafting:
 - `--route-prior [LAMBDA]`: biases GPU-resident experts by `+LAMBDA` during top-10 selection while preserving the router's own
   weights (bare flag = `0.05`).
 
-Measured with `basalt-bench -t conv,struct,prose` on 2× RTX 5070 Ti (`300 W`, `--gpu 0,1 --gpu-mode peer --kv fp8 --ram-reserve-mib 24576 --pool-workers 20 --peer-reserve-mib 350`):
+Measured with `aether-bench -t conv,struct,prose` on 2× RTX 5070 Ti (`300 W`, `--gpu 0,1 --gpu-mode peer --kv fp8 --ram-reserve-mib 24576 --pool-workers 20 --peer-reserve-mib 350`):
 
 | Setting | `tg conv` | `tg struct` | `tg prose` | CPU lookups | Dropped routed entries |
 | --- | ---: | ---: | ---: | ---: | --- |

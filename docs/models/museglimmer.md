@@ -1,7 +1,7 @@
 # Muse Glimmer 1.5
 
 Meta's Muse Glimmer 1.5 30B (Apache-2.0): text, images and video, with Meta's DFlash 2 drafter. Runs with the same command
-as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality:
+as any model: `aether serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality:
 [precision](../precision/museglimmer.md).
 
 ## Pack
@@ -28,15 +28,15 @@ including `--spec 16`, `--max-running` continuous batching, and `--vision dynami
 | `Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt` | 2.59 *(2.50 / 3.00)* | 9.00 GiB | 12.39 GiB | 12 GB *(text + 128K KV)* / 16 GB *(all-in + 256K+ KV)* |
 | `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 *(2.00 / 2.50)* | 7.54 GiB | 10.93 GiB | 12 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
 
-Each `.basalt` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
+Each `.aether` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
 vision tower (staged in pinned host RAM with `--vision dynamic`, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
 at 32K, `~0.95 GiB` at 128K) over `--kv nvfp4` to preserve STQ fidelity:
 
 ```sh
-bin/basalt serve Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --gpu 0,1 --gpu-mode split --kv int8 --max-context 524288 --spec 16 --vision dynamic
-bin/basalt serve Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
-bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt --gpu 0 --kv int8 --max-context 131072 --spec 0
-bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
+bin/aether serve Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --gpu 0,1 --gpu-mode split --kv int8 --max-context 524288 --spec 16 --vision dynamic
+bin/aether serve Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
+bin/aether serve Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt --gpu 0 --kv int8 --max-context 131072 --spec 0
+bin/aether serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
 ```
 
 ### 8-bit packs
@@ -184,7 +184,7 @@ top-1 agreement 97.19%.
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, one RTX 5090 at 400 W, each row a cold engine (the mean of two runs). Decode, one
+`aether-bench`, `--kv int8`, `--seed 1`, one RTX 5090 at 400 W, each row a cold engine (the mean of two runs). Decode, one
 request at a time, tok/s (the fixtures are `conv`, `struct` and `prose`):
 
 | Drafter | Conversation | Structured output | Prose |
@@ -214,7 +214,7 @@ five, prose about one in eight. From 8 requests on the drafter adds little: the 
 
 ### 8-bit and NVFP4 packs
 
-The 8-bit pack beside the NVFP4 pack: `basalt-bench`, `--kv int8`, `--seed 1`, one RTX PRO 6000 at 600 W, each row a cold
+The 8-bit pack beside the NVFP4 pack: `aether-bench`, `--kv int8`, `--seed 1`, one RTX PRO 6000 at 600 W, each row a cold
 engine. Decode, one request at a time, tok/s (the mean of two runs):
 
 | Pack | Drafter | Conversation | Structured output | Prose |

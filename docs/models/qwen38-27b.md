@@ -1,6 +1,6 @@
 # Qwen3.8-27B
 
-A dense model. Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-27b.md).
+A dense model. Runs with the same command as any model: `aether serve PACK`. What it supports next to the others: [models](index.md). Rounding and quality: [precision](../precision/qwen38-27b.md).
 
 ## Pack
 
@@ -194,7 +194,7 @@ for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
 
 ## Speed
 
-`basalt-bench` on an RTX 5090 at 400 W, `--kv fp16` unless stated, the pack with the block drafter, cold first runs (one card except the last three rows):
+`aether-bench` on an RTX 5090 at 400 W, `--kv fp16` unless stated, the pack with the block drafter, cold first runs (one card except the last three rows):
 
 | | Result |
 | --- | --- |

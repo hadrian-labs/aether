@@ -1,7 +1,7 @@
 # Building and testing
 
 `cmake --workflow --preset release` configures `build/` and builds every model into `bin/` and the server's Python
-environment into `.venv` (the [README](../README.md)'s quick start). The rest of this page is for builds of your own:
+environment into `.venv`; the [README](../README.md#build-from-source) has the short way. The rest of this page is for builds of your own:
 some models, the tests, another generator. Windows: [platforms](platforms.md).
 
 ## What a build needs
@@ -9,11 +9,10 @@ some models, the tests, another generator. Windows: [platforms](platforms.md).
 The configure checks these before anything compiles, and stops with one line naming what is missing, what it found and
 where to get it:
 
-- nvcc of the CUDA version the release archives are built with (`CUDA_VERSION` in `.github/workflows/release.yml`, as
-  major.minor) or newer. It is the one in `-DCMAKE_CUDA_COMPILER`, `CUDACXX`, `PATH`, `CUDA_PATH` or `/usr/local/cuda/bin`,
+- nvcc of CUDA 13.0 or newer (the release archives are built with 13.3). It is the one in `-DCMAKE_CUDA_COMPILER`, `CUDACXX`, `PATH`, `CUDA_PATH` or `/usr/local/cuda/bin`,
   in that order; with a Visual Studio generator, the toolkit of the toolset's `cuda=` or of `CUDA_PATH`, which needs its
   Visual Studio integration.
-- A generator Basalt builds with: Ninja (with `ninja` on `PATH`; on Windows, inside the Visual Studio environment), Unix
+- A generator Aether builds with: Ninja (with `ninja` on `PATH`; on Windows, inside the Visual Studio environment), Unix
   Makefiles, or Visual Studio 2022 or newer.
 - GCC 13 or newer on Linux, MSVC 19.44 or newer on Windows. Clang is accepted as it is, untested.
 
@@ -24,7 +23,7 @@ needs 3.24.
 
 The `python_env` target, part of every build, runs `uv sync --locked --inexact` in the source tree: `.venv` there gets the
 packages `pyproject.toml` names at the versions `uv.lock` pins, and uv installs a Python 3.12-3.14 when the machine has none.
-`basalt serve` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
+`aether serve` runs the server with that interpreter. Packages added to `.venv` by hand are left in place. The build runs it
 again after `pyproject.toml` or `uv.lock` changes, or when `.venv` is deleted.
 
 uv is the one on `PATH`, or `-DBASALT_UV=/path/to/uv`. Without one, the configure downloads the uv release
@@ -34,25 +33,25 @@ environment to you (`uv sync` by hand, as for a release archive). `uv sync --gro
 ## The CUDA libraries
 
 The CUDA runtime is linked into every program. cuBLAS and cuBLASLt are loaded on first use, through one table of the
-functions Basalt calls (`cmake/cublas.cmake`, `src/platform/cublas_library.cpp`): Linux asks the system loader for
+functions Aether calls (`cmake/cublas.cmake`, `src/platform/cublas_library.cpp`): Linux asks the system loader for
 `libcublas.so.13` (`LD_LIBRARY_PATH`, then the toolkit's library folder, which a source build writes into each program
-as its RUNPATH, then the loader's cache), Windows looks beside `basalt.exe` and in each `PATH` directory for
-`cublas64_13.dll`. `-DBASALT_CUDA_RUNPATH=OFF` leaves the RUNPATH out, as the release archives do. A program therefore starts without them; `basalt doctor` reports whether they load, and a run that
+as its RUNPATH, then the loader's cache), Windows looks beside `aether.exe` and in each `PATH` directory for
+`cublas64_13.dll`. `-DBASALT_CUDA_RUNPATH=OFF` leaves the RUNPATH out, as the release archives do. A program therefore starts without them; `aether doctor` reports whether they load, and a run that
 needs them without them stops with one line saying how to install them. A call to a cuBLAS function the table does not
 hold fails to link: add it to the list in `src/platform/cublas_library.cpp`.
 
 ## What is in the repository
 
-- `src/`, `include/`: the engine (`basalt`, `basalt-bench`, `basalt-vision`).
+- `src/`, `include/`: the engine (`aether`, `aether-bench`, `aether-vision`).
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
-- `tools/`: the converter (`tools/convert/convert.py`), the `.basalt` reader (`model_file.py`), the quality suite (`quality_suite/`), the wikitext KLD gate (`ppl_gate.py`), the
+- `tools/`: the converter (`tools/convert/convert.py`), the `.aether` reader (`model_file.py`), the quality suite (`quality_suite/`), the wikitext KLD gate (`ppl_gate.py`), the
   greedy-identity check and the tokenizer.
 - `tests/`: parity and unit tests. `data/`: expert profiles (`data/profiles`) and benchmark fixtures (`data/bench`).
 
-The build fetches nothing. The ggml and llama.cpp parts Basalt uses (quantization formats, CPU dot products, MMQ) are in `src/` and
+The build fetches nothing. The ggml and llama.cpp parts Aether uses (quantization formats, CPU dot products, MMQ) are in `src/` and
 `include/basalt/ggml/`, under the MIT licence in `THIRD_PARTY_LICENSES`.
 
-`-DWERROR=ON` makes project warnings errors (CI sets it on Linux).
+`-DWERROR=ON` makes project warnings errors.
 
 ## The generator
 
@@ -96,22 +95,22 @@ Use a separate worktree for each build that needs its own `bin/`. Replace `PACK`
 
 ```sh
 cmake -S . -B build-pgo -G Ninja -DBASALT_MODELS=mistral5 -DBASALT_PGO=GENERATE
-cmake --build build-pgo --target basalt-bench
-bin/basalt-bench --model PACK -t conv,struct,prose
+cmake --build build-pgo --target aether-bench
+bin/aether-bench --model PACK -t conv,struct,prose
 cmake -S . -B build-pgo -DBASALT_PGO=USE
-cmake --build build-pgo --target basalt-bench
+cmake --build build-pgo --target aether-bench
 ```
 
-- `-DBASALT_BOLT=ON` keeps relocations in `basalt` and adds two targets. Install `llvm-bolt` and its instrumentation
+- `-DBASALT_BOLT=ON` keeps relocations in `aether` and adds two targets. Install `llvm-bolt` and its instrumentation
   runtime. The instrumented engine writes `basalt.fdata` in the build folder at exit. Train it in one session and
-  optimize the same binary before rebuilding. The optimized copy leaves `bin/basalt` in place.
+  optimize the same binary before rebuilding. The optimized copy leaves `bin/aether` in place.
 
 ```sh
 cmake -S . -B build-bolt -G Ninja -DBASALT_MODELS=mistral5 -DBASALT_BOLT=ON
-cmake --build build-bolt --target basalt-bench bolt-instrument
-bin/basalt-bench --engine bin/basalt-instrument --model PACK -t conv,struct,prose
+cmake --build build-bolt --target aether-bench bolt-instrument
+bin/aether-bench --engine bin/aether-instrument --model PACK -t conv,struct,prose
 cmake --build build-bolt --target bolt-optimize
-bin/basalt-bench --engine bin/basalt-bolt --model PACK -t conv,struct,prose
+bin/aether-bench --engine bin/aether-bolt --model PACK -t conv,struct,prose
 ```
 
 To combine all three, add `-DBASALT_HOST_TUNE=znver5 -DBASALT_BOLT=ON` to the first PGO configure. After the `USE` build,
@@ -144,10 +143,10 @@ cmake -S . -B build -DBASALT_MODELS=ernie55                   # ERNIE-5.5-Flash 
 cmake -S . -B build "-DBASALT_MODELS=qwen4exp;deepseek41"     # a list; quote the semicolon
 ```
 
-For single-configuration generators, Basalt defaults to `Release` when no build type is set. Pass `-DCMAKE_BUILD_TYPE=Debug` to build with debug settings.
+For single-configuration generators, Aether defaults to `Release` when no build type is set. Pass `-DCMAKE_BUILD_TYPE=Debug` to build with debug settings.
 
 An unknown id or an empty value stops the configure and names the valid ids. A pack of a model the build left out fails at load with
-`architecture is 'deepseek41', a Basalt model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
+`architecture is 'deepseek41', an Aether model this build left out (built with BASALT_MODELS=qwen4exp); rebuild with cmake
 -DBASALT_MODELS="qwen4exp;deepseek41;qwen35" to load it`. The value is kept in the build folder's cache: to change it, pass the option again (`-DBASALT_MODELS=all` goes back to every
 model).
 
@@ -166,4 +165,4 @@ runs two controls that plant an over-read and must fault: without them a green r
 the target's own exit status, so the gate reads the error count the sanitizer prints as well: a target that trips an
 over-read and still exits 0 is not a pass.
 
-`basalt-bench` reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).
+`aether-bench` reads its prompts from `data/bench` (run from the repository root, or pass `--fixtures DIR`).

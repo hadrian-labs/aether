@@ -56,7 +56,7 @@ Prompt chunks round differently from decoded rows; a read of up to 16 tokens run
 
 ## Against the reference
 
-`basalt-bench --quality` against each model's vLLM BF16 reference ([quality suite](quality-suite.md)): the full set, assistant
+`aether-bench --quality` against each model's vLLM BF16 reference ([quality suite](quality-suite.md)): the full set, assistant
 rows, conversation-bootstrap error bars, one RTX 5090 at 400 W, drafting off, the prompt before a conversation's first scored
 row read as prompt chunks and the rest in verify windows of 16. Conversations longer than 5,120 tokens (7 of 417) are skipped
 at the default `--quality-max-context`.

@@ -1,7 +1,7 @@
 # Gemma 4
 
 Google's Gemma 4 (Apache-2.0) instruction models: the 26B A4B (routed experts), the 31B and the 12B (dense). One adapter
-runs every size; each runs with the same command as any model: `basalt serve PACK`. What it supports next to the others:
+runs every size; each runs with the same command as any model: `aether serve PACK`. What it supports next to the others:
 [models](index.md).
 
 ## Pack
@@ -131,11 +131,11 @@ prompt:
 | 31B | 229,376 | 165 tok/s | 263 | 125 | 5,526 tok/s |
 | 12B | 262,144 | 259 tok/s | 485 | 223 | 10,922 tok/s |
 
-An RTX 5060 Ti alone at 180 W with a Ryzen 9 9950X (`basalt-bench`, fp16 caches, a context sized to its fixtures): the
+An RTX 5060 Ti alone at 180 W with a Ryzen 9 9950X (`aether-bench`, fp16 caches, a context sized to its fixtures): the
 26B A4B with 24 of each layer's 128 experts in RAM decodes the three fixtures at 144, 218 and 128 tok/s and reads a 16K
 prompt at 6,061 tok/s; the 12B at 76, 143 and 62 tok/s and 3,376 tok/s.
 
 ## Quality
 
-`basalt-bench --model PACK --quality REF.safetensors` runs the [quality suite](../precision/quality-suite.md) against a
+`aether-bench --model PACK --quality REF.safetensors` runs the [quality suite](../precision/quality-suite.md) against a
 model's BF16 reference; the results: [precision](../precision/gemma4.md#against-the-reference).

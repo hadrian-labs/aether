@@ -3,7 +3,7 @@
 Mistral's **Mistral 5 Nano Preview** ([Hugging Face](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
 under the Mistral 5 Ecosystem Open-Weight License, a modified MIT: see the checkpoint's `LICENSE.md` for its commercial
 terms): 95B parameters, about 7B active a token, text and images. Runs with the same command as any model:
-`basalt serve PACK`. What it supports next to the others: [models](index.md).
+`aether serve PACK`. What it supports next to the others: [models](index.md).
 
 ## Pack
 
@@ -63,13 +63,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 112 rows with off-card experts (320 with a second card) or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
   again at that width.
-  A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A final tail of up to 112 rows with off-card experts (320 with a second card) or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
@@ -91,8 +91,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode:** the card computes its resident experts from a table of their weights. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
-- **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
+- **Prompt:** on one card, a read of at most 3,072 rows copies in only the experts its rows pick. The CPU computes the half
+  of them that the fewest rows pick, and the layer's mixer and shared expert run meanwhile. The CPU rounds as it does in
+  decode, so such a read's scores differ slightly from a longer chunk's. In a longer read, and with a second card, a chunk
+  reads every expert on the card: each layer's off-card experts are copied to staging on the card two layers ahead of the
+  products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
@@ -212,7 +215,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
+`aether-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
 two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
 Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
 

@@ -21,7 +21,7 @@ A code change: delete "Community benchmark row" and fill the rest.
 - GPU power limit in watts, per card, as the row records it:
 - This setup already has a run in the folder, so this file replaces it: yes / no
 
-The `community` workflow validates the folder and `community review` merges a row that passes it. No parity, microbench or quality section applies to a row.
+No parity, microbench or quality section applies to a row.
 
 ## What this changes
 

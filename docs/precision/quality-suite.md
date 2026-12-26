@@ -105,10 +105,10 @@ run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` (CUDA is already initialized when it
 
 ## Score a Basalt pack
 
-Run the quality suite directly through `basalt-bench`:
+Run the quality suite directly through `aether-bench`:
 
 ```sh
-basalt-bench --model PACK.basalt --quality ref.safetensors [--smoke] [--quality-top 256] [--quality-role assistant] [--quality-max-context 5120] [--quality-boot 2000]
+aether-bench --model PACK.aether --quality ref.safetensors [--smoke] [--quality-top 256] [--quality-role assistant] [--quality-max-context 5120] [--quality-boot 2000]
 ```
 
 Alone, `--quality` runs only the quality suite; with `-p` or `-t` it runs after them. `--quality-max-context` (default 5,120) sets
@@ -121,7 +121,7 @@ on `--serve` teacher-forces the whole stream (ids 0 to N are the prompt and ever
 same protocol and save per-conversation row files:
 
 ```sh
-python3 tools/quality_suite/basalt_score.py --pack PACK.basalt --ref ref.safetensors --out DIR [--smoke]
+python3 tools/quality_suite/basalt_score.py --pack PACK.aether --ref ref.safetensors --out DIR [--smoke]
 python3 tools/quality_suite/score.py ref.safetensors --basalt DIR/conv_*.txt [--smoke]
 ```
 
@@ -165,7 +165,7 @@ python3 tools/quality_suite/score.py ref.safetensors a.bin --test2 b.bin
 python3 tools/quality_suite/score.py ref.safetensors --basalt A/conv_*.txt --basalt2 B/conv_*.txt [--smoke]
 ```
 
-`--basalt2` takes the second build's `basalt_score.py` row files as `--basalt` takes the first's; either form of A pairs with
+`--basalt2` takes the second build's `basalt_score.py` row files as `--aether` takes the first's; either form of A pairs with
 either form of B. Reports A, B and A minus B on the same positions, with the paired and the unpaired error bar. A difference
 smaller than the paired error bar is noise.
 
@@ -178,7 +178,7 @@ measures the error bars at smaller subsamples.
 
 ## Smoke slice
 
-`--smoke` (in `basalt-bench --quality`, `score.py`, `make_req.py` and `basalt_score.py`) selects every 20th conversation shorter than 5,000 tokens: 21
+`--smoke` (in `aether-bench --quality`, `score.py`, `make_req.py` and `basalt_score.py`) selects every 20th conversation shorter than 5,000 tokens: 21
 conversations, 14,226 tokens, 11,864 assistant rows, a mix of chat, code, reasoning, multilingual and tool conversations. The test inputs
 must cover exactly those conversations. It is a quick check of a change, not the gate. `gen.py --smoke` writes a corpus of two
 conversations per kind (no long ones) to try the settings and the speed.

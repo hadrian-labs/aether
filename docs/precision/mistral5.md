@@ -130,7 +130,7 @@ changes the GPU decode and prompt kernels, so these scores cover the complete la
 ## Reproduce
 
 ```sh
-basalt-bench --model Mistral-5-Nano-Preview-MXFP4.basalt --quality ref_mistral5_nano_assistant.safetensors --quality-max-context 34000
+aether-bench --model Mistral-5-Nano-Preview-MXFP4.basalt --quality ref_mistral5_nano_assistant.safetensors --quality-max-context 34000
 ```
 
 The reference file and corpus are the `mistral5-nano-preview/` folder of

@@ -158,7 +158,7 @@ Paired differences, with 95% intervals from 10,000 whole-chunk bootstrap samples
 [-0.000336, +0.000013], top-1 -0.027 percentage points [-0.102, +0.047], PPL ratio 0.999919
 [0.999686, 1.000151]. No significant quality change was detected on these rows. The reference is
 `qwen38-27b-bf16-base.kld`, SHA-256 `9ffb3bd9ca44bd10b7fbf1f52b6691aad929778704299f084e65fdd19e482f30`.
-The diagnostic run adds `--diag-tree-verify` to `basalt-bench --kld 100 --kld-t 3 --kld-base BASE -- --kv int8 --spec 5`.
+The diagnostic run adds `--diag-tree-verify` to `aether-bench --kld 100 --kld-t 3 --kld-base BASE -- --kv int8 --spec 5`.
 
 These teacher-forced windows are chains; branching recurrence is also checked against a double-precision CPU reference
 at 16 and 32 nodes, with maximum relative error 2.52e-6 at the 27B geometry. This is a wikitext check, not the full chat
@@ -168,7 +168,7 @@ quality suite.
 
 Four short prompts (5, 15, 21 and 60 tokens; the last a chat-templated question), every position's logits through the decode
 path against Hugging Face transformers' own Qwen3.5 modules run in fp32 on the CPU, with NVIDIA's pack's NVFP4 and FP8 weights
-dequantized (`basalt --diag-serial-prompt --diag-logits`):
+dequantized (`aether --diag-serial-prompt --diag-logits`):
 
 | Prompt | Positions | Top-1 agreement | Mean KL | Max KL |
 | --- | --- | --- | --- | --- |

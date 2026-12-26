@@ -16,14 +16,14 @@ python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --out BASE.basalt \
     --expert-stats stats.npz --expert-device cuda --ple-q iq4_nl
 
 # 3. the dense projections as int8 rows, the only copy of them
-python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --dense-i8 only --splice BASE.basalt --out I8.basalt
+python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --dense-i8 only --splice BASE.aether --out I8.basalt
 
 # 4. the output head's int8 rows, the hyper-connections' FP8 rows and the DFlash 2 drafter; every other section is copied
-python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --splice I8.basalt --head-i8 --hc-fp8 \
+python3 tools/convert/convert.py --checkpoint Qwen4-35B-A3B --splice I8.aether --head-i8 --hc-fp8 \
     --drafter Qwen4-35B-A3B-Dflash2 --out HEAD.basalt
 
 # 5. every tensor in one form: the copies the int8 and FP8 sections replace leave the other sections
-python3 tools/convert/convert.py --one-copy --splice HEAD.basalt --out Qwen4-35B-A3B-NVFP4.basalt
+python3 tools/convert/convert.py --one-copy --splice HEAD.aether --out Qwen4-35B-A3B-NVFP4.basalt
 ```
 
 To omit the checkpoint’s embedded MTP drafter, add `--no-checkpoint-mtp` to the standalone conversion in step 2.
@@ -35,19 +35,19 @@ Without `--expert-stats` the experts are rounded without calibration data (per 1
 rule in `meta.checkpoint.experts.repack`.
 `--expert-device cuda` needs PyTorch with CUDA in the converter's environment; `uv.lock` covers only the CPU path.
 
-`--splice PACK --ple-q iq4_nl --checkpoint Qwen4-35B-A3B --out NEW.basalt` rounds the n-gram table of a pack built from the same
+`--splice PACK --ple-q iq4_nl --checkpoint Qwen4-35B-A3B --out NEW.aether` rounds the n-gram table of a pack built from the same
 checkpoint again with the converter's current rule: the table keeps its place in `gguf`, `meta` records the new rule, and every
 other section is copied byte for byte. `--ple-q q8_0` the same way builds the pack with its table as Q8_0 rows (about 10 GB larger,
 20.3 GiB of RAM with `--ple-io ram`); the other tensors of `gguf` keep their bytes and move with the larger table.
 
-`--splice PACK --experts-mxfp8 0-39 --checkpoint Qwen4-35B-A3B --out NEW.basalt` rounds the routed experts of the listed layers
+`--splice PACK --experts-mxfp8 0-39 --checkpoint Qwen4-35B-A3B --out NEW.aether` rounds the routed experts of the listed layers
 once from the checkpoint's BF16 weights to MXFP8 (type 46: per 32 values the UE8M0 scale that brings the largest magnitude within
 448, E4M3 codes to nearest; gate, up and down alike, no tail; 3,244,032 bytes an expert, 33.2 GB for all 40 layers). The other
 layers keep PACK's experts and every other section is copied byte for byte; a Q8_0 n-gram table is a separate `--ple-q q8_0`
 splice. Decode runs MXFP8 layers on the tensor-core tiles (W8A16, bf16 activations) in every window, the prompt path on the FP8
 block-scaled tensor cores; such a pack runs on one GPU (a peer card or a layer split is refused at start).
 
-`--splice PACK --mtp --checkpoint DIR --out NEW.basalt` converts the draft layer of a `--one-copy` pack again from DIR's `mtp.*`
+`--splice PACK --mtp --checkpoint DIR --out NEW.aether` converts the draft layer of a `--one-copy` pack again from DIR's `mtp.*`
 tensors, for a checkpoint revision that changes only its MTP weights: `mtp/dense`, `mtp/experts` and the draft layer's matrices in
 `hc_fp8` are written as the five steps write them, `meta.sources` follows DIR's shards, and every other section is copied byte for
 byte. DIR needs only `config.json` and the shards that hold `mtp.*` tensors; their shapes must be the pack's.

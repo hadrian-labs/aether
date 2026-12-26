@@ -15,7 +15,7 @@ Numerics changes: report these next to the previous build's, with the paired err
 ## Lossy routing flags
 
 Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
-the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
+the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `aether-bench` marks the run LOSSY and `--community`
 refuses it.
 
 - `--route-tail-skip [R]`: in a decode window, an expert no GPU holds is neither copied nor computed when every entry of the window
@@ -43,7 +43,7 @@ before the next decode window.
 Forced-window identity (the same window width must give the same rows):
 
 ```sh
-python3 tools/ppl_gate.py --model PACK.basalt --architecture qwen4exp --engine-bin bin/basalt --base flashnext-bf16-base.kld \
+python3 tools/ppl_gate.py --model PACK.aether --architecture qwen4exp --engine-bin bin/aether --base flashnext-bf16-base.kld \
     --chunks 20 --t {1|3|7} --out DIR --expert-cache N --kv int8 --resident-experts --peer-exclusive --prefill auto
 python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR7/rows.tsv
 ```
@@ -51,7 +51,7 @@ python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR7/rows.tsv
 MTP on and off, token by token: one engine session per configuration over `--serve`:
 
 ```sh
-bin/basalt --serve --model MODEL.basalt {--spec 0 | --spec 7} --expert-cache N --prefill auto --kv int8 \
+bin/aether --serve --model MODEL.aether {--spec 0 | --spec 7} --expert-cache N --prefill auto --kv int8 \
     --vram-reserve-mib 700 --resident-experts --peer-exclusive --gpu 0,1 --gpu-mode peer --max-context 8192 \
     --adapt-swaps 0 --peer-adapt-swaps 0 --exp concur9_logit_hash=1
 ```
@@ -62,7 +62,7 @@ Batch slots against solo requests, one build: each fixture prompt solo, alone in
 with the prompt-to-slot order rotated, token by token against the solo run (drafting off):
 
 ```sh
-python3 tools/greedy_identity.py --slots bin/basalt --model PACK.basalt -- --expert-cache N --kv int8
+python3 tools/greedy_identity.py --slots bin/aether --model PACK.aether -- --expert-cache N --kv int8
 ```
 
 A row's bits do not depend on its slot, its place in the window or the window's width, solo or batched. What can differ
@@ -82,7 +82,7 @@ for quick checks and reproducing those numbers.
 
 ### The gate
 
-`basalt-bench --kld --kld-base FILE` runs the gate. `tools/ppl_gate.py` runs it offline against a built engine ([commands](#reproduce-the-reference)).
+`aether-bench --kld --kld-base FILE` runs the gate. `tools/ppl_gate.py` runs it offline against a built engine ([commands](#reproduce-the-reference)).
 
 - **Text:** wikitext-2 in 512-token chunks. The first 256 tokens of each chunk are prefilled.
 - **Scored rows:** 256 to 510, through the decode path in verify windows of `--kld-t` tokens (default 3). The window tokens are the
@@ -116,7 +116,7 @@ The official Flash-Next packs are scored against the Flash-Next base on their
 experts and tiers pinned, on an RTX 5090 at 400 W with an RTX 5060 Ti at 180 W.
 
 The bases are published as the [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases) dataset on Hugging Face,
-with checksums: pass one to `basalt-bench --kld --kld-base FILE` to score a build or a self-converted pack.
+with checksums: pass one to `aether-bench --kld --kld-base FILE` to score a build or a self-converted pack.
 
 A quantized base is not a reference. llama.cpp's Q8_0 GGUF adds its own rounding, so every pack reads 0.003 to 0.010 KLD higher against a
 Q8_0 base than against BF16 (see [Flash-Next](qwen38-flash-next.md#summary)).

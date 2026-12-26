@@ -74,8 +74,8 @@ def schema(table: dict) -> dict:
     refs = [{"$ref": f"#/$defs/{name}"} for name in parts]
     return {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "basalt_config.json",
-        "description": "The config file of basalt serve. Written from data/flags.toml by tools/flags/gen.py: edit the table.",
+        "title": "aether_config.json",
+        "description": "The config file of aether serve. Written from data/flags.toml by tools/flags/gen.py: edit the table.",
         "type": "object",
         "required": ["models"],
         "additionalProperties": False,

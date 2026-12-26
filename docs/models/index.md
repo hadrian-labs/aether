@@ -1,6 +1,6 @@
 # Models
 
-A model is one `.basalt` file, mixture-of-experts or dense. The server reads the architecture from the
+A model is one `.aether` file, mixture-of-experts or dense. The server reads the architecture from the
 file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)).
 [models.json](models.json) lists the same models for programs to read. Each entry with a pack lists in `packs` the file names
 of the packs published at `pack` (one per quantization, smallest first), and has `recommend`, suggested
@@ -26,7 +26,7 @@ setups use (never above `maxContext`; a card that holds less takes less). An ent
 | Lossy flags | `--relaxed-drafting`, `--route-prior`, `--route-tail-skip` (off) | none | none | as Flash-Next (off) | none | none | none | `--route-prior`, `--route-tail-skip` (off) | none | `--route-prior`, `--route-tail-skip` (off) | none | none |
 | Prompt skip | no | yes (`--no-prompt-skip` turns it off) | no | no | no | no | no | no | no | no | no | no |
 | Idle sleep, wake | yes (Linux) | yes (Linux); a second-card sleep may be refused | no | yes (Linux) | no | yes (Linux) | yes (Linux) | yes (Linux); a second-card sleep may be refused | yes (Linux) | not measured | not measured | not measured |
-| `basalt-bench --quality` | yes | yes, one row per window | yes | yes | yes | yes | yes | yes | yes | no, and why ([parity](glm-5-3-flash.md#parity)) | not measured | yes |
+| `aether-bench --quality` | yes | yes, one row per window | yes | yes | yes | yes | yes | yes | yes | no, and why ([parity](glm-5-3-flash.md#parity)) | not measured | yes |
 | Guide | [guide](qwen38-flash-next.md) | [guide](deepseek41.md) | [guide](qwen38-27b.md) | [guide](qwen4-35b-a3b.md) | [guide](qwen36-35b-a3b.md) | [guide](hy4-flash.md) | [guide](inkling2.md) | [guide](ernie55.md) | [guide](gemma4.md) | [guide](glm-5-3-flash.md) | [guide](mistral5.md) | [guide](museglimmer.md) |
 | Precision | [precision](../precision/qwen38-flash-next.md) | [precision](../precision/deepseek41.md) | [precision](../precision/qwen38-27b.md) | [precision](../precision/qwen4-35b-a3b.md) | [precision](../precision/qwen36-35b-a3b.md) | [precision](../precision/hy4-flash.md) | [precision](../precision/inkling2.md) | [precision](../precision/ernie55.md) | [precision](../precision/gemma4.md) | [parity](../models/glm-5-3-flash.md#parity) | not measured | [precision](../precision/museglimmer.md) |
 

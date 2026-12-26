@@ -1,13 +1,13 @@
 # Example configurations
 
-Start with `bin/basalt serve --config basalt_config.json`. Model paths are relative to the file. Settings: [configuration](index.md).
+Start with `bin/aether serve --config aether_config.json`. Model paths are relative to the file. Settings: [configuration](index.md).
 
 ## One GPU (32 GB) and RAM
 
 ```json
 {
   "version": 2,
-  "models": [{ "model": "model.basalt", "gpu": "0", "max-context": 262144, "kv": "int8" }],
+  "models": [{ "model": "model.aether", "gpu": "0", "max-context": 262144, "kv": "int8" }],
   "engine": { "resident-experts": true, "vram-reserve-mib": 700 },
   "server": { "host": "127.0.0.1", "port": 8080 }
 }

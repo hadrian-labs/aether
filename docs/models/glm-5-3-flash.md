@@ -1,6 +1,6 @@
 # GLM-5.3-Flash
 
-Architecture id `glm5next`, file architecture `glm5-next`. One `.basalt` file: 45 model blocks and the pack's
+Architecture id `glm5next`, file architecture `glm5-next`. One `.aether` file: 45 model blocks and the pack's
 next-n drafter as the last one, KDA (linear attention) blocks with sparse-MLA blocks between them, 288 routed
 experts a layer with one shared expert, and mHC hyper-connections over four streams. What it supports next to
 the others: [models](index.md).
@@ -22,7 +22,7 @@ routed experts IQ2_XXS over IQ3_XXS down:
 python3 tools/convert/glm5next_tiny_pack.py
 ```
 
-A pack keeps the source GGUF's `general.architecture`, `glm5-next`, and that is the name `basalt-bench` looks a
+A pack keeps the source GGUF's `general.architecture`, `glm5-next`, and that is the name `aether-bench` looks a
 model's own fixtures up by: they live in `data/bench/glm5-next`, not under the build id.
 
 Geometry: hidden 4,096; vocab 154,880; 288 experts a layer, 8 routed plus one shared 2,048 wide; indexer 32
@@ -138,8 +138,8 @@ Pin the tier when a number has to read across runs; the arms never agree pick fo
 the main card or RAM would otherwise have had:
 
 ```
-bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0              --diag-tier-frozen ...
-bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0,1 --gpu-mode peer --diag-tier-frozen ...
+bin/aether --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0              --diag-tier-frozen ...
+bin/aether --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0,1 --gpu-mode peer --diag-tier-frozen ...
 ```
 
 Both arms name the main card first. Where the Blackwell card is not ordinal 0, its ordinal goes first: `--gpu 1`
@@ -156,7 +156,7 @@ the 256-token prompts 8,325 against 5,259 ms a chunk, the scored decode 20,999 a
 move (Parity), which is what makes the offload worth having; whether the cap flatters the peer is measured below.
 
 **Nothing pinned, which is what a user runs, the peer is worth about the gate's 28% and far more than the frozen
-run's 12.5%.** `bin/basalt-bench -t conv,prose --seed 7` over two 1,200-token fixtures, one process per measurement,
+run's 12.5%.** `bin/aether-bench -t conv,prose --seed 7` over two 1,200-token fixtures, one process per measurement,
 arms alternated one card, peer, peer, one card, both at the engine's defaults (`--max-context 8192`, no tier flag):
 
 | fixture | one card | peer | | ms a window |
@@ -241,7 +241,7 @@ An NVFP4 pack (170.1 GiB, 159.5 GiB routed experts) can be built from `nvidia/GL
 `glm5next` base pack with:
 
 ```sh
-python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_DIR --out GLM-5.3-Flash-NVFP4.basalt
+python3 tools/convert/convert.py --sections-from BASE.aether --checkpoint NVFP4_DIR --out GLM-5.3-Flash-NVFP4.basalt
 ```
 
 T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
@@ -267,7 +267,7 @@ not depend on which base it is read against, so the two runs reproduce to the la
 
 ## Speed
 
-`basalt-bench` on `GLM5.3-Flash-UD-IQ3_XXS.basalt`, RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as `--gpu-mode peer`,
+`aether-bench` on `GLM5.3-Flash-UD-IQ3_XXS.basalt`, RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as `--gpu-mode peer`,
 `--max-context 32768 -p 16384 -t conv,prose --seed 7`, one run, the routed experts 52.6% main card, 24.6% second card,
 8.5% bus copy and 14.3% CPU over the decode fixtures:
 

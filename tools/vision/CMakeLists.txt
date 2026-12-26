@@ -93,6 +93,7 @@ if(PEER_ADA)
 endif()
 
 add_executable(basalt-vision vision.cpp)
+set_target_properties(basalt-vision PROPERTIES OUTPUT_NAME aether-vision)   # the name people see (include/basalt/product.hpp)
 target_compile_definitions(basalt-vision PRIVATE BASALT_VISION_CUDA)
 target_link_libraries(basalt-vision PRIVATE vision_cuda)
 basalt_ship_to_bin(basalt-vision)

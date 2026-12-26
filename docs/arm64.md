@@ -1,13 +1,12 @@
 # Arm64 and the integrated Blackwell GPU
 
-Basalt builds for Arm64 with an integrated Blackwell GPU of compute capability 12.1: on Linux, the GB10 of the DGX Spark and the
+Aether builds for Arm64 with an integrated Blackwell GPU of compute capability 12.1: on Linux, the GB10 of the DGX Spark and the
 machines built on it; on Windows on Arm, the N1X of the RTX Spark laptops. A build is for one CPU architecture and one compute
 capability. x86-64 with 12.0 is the default and is described in [platforms](platforms.md).
 
 ## Building
 
-Each release carries a `linux-arm64` and a `windows-arm64` archive, both built for 12.1
-([release archives](platforms.md#release-archives)); to build from source:
+The releases carry no Arm64 archive, so it is built from source for 12.1:
 
 Linux needs CUDA 13, GCC 13+, CMake 3.24+ and Ninja, as on x86.
 
@@ -46,7 +45,7 @@ itself. Serve it with an Arm64 Python.
 ## What an Arm64 build changes
 
 - **CPU kernels are NEON.** The dot products and activation quantizers of every format a pack uses are generated from llama.cpp's
-  Arm code (`tools/port/extract_ggml_neon.py`), NVFP4, MXFP4, MXFP8 and Q2_0 rows are Basalt's own, and the vision encoder's CPU product folds its
+  Arm code (`tools/port/extract_ggml_neon.py`), NVFP4, MXFP4, MXFP8 and Q2_0 rows are the engine's own, and the vision encoder's CPU product folds its
   lanes in the AVX2 file's order. They need the Armv8.2 dot product: GCC and Clang are passed `-march=armv8.2-a+dotprod`, MSVC has
   no such switch, so its gate is the run-time probe (`cpu_has_arm_dotprod`) the dispatch already consults.
 - **No fused multiply-add the source did not ask for.** The build sets `-ffp-contract=off`, so a scalar reference rounds as it does
@@ -65,10 +64,10 @@ system has available. Its allocations take the page cache back on demand, so whe
 integrated GPU's free memory as the host's available RAM (`core/gpu_mem_info.hpp`), at most the pool's total: `MemAvailable` on
 Linux, and on Windows `GlobalMemoryStatusEx`, which holds the file cache out of what it calls available and so gives the room the OS
 counts rather than the room an allocation could win back by eviction. Where NVML also reports a carve-out size, see
-below. At start Basalt logs one line per integrated card with the driver's own figure beside the host's:
+below. At start Aether logs one line per integrated card with the driver's own figure beside the host's:
 
 ```
-basalt: gpu 0 is integrated: cudaMemGetInfo <free> MiB free of <total> MiB; host RAM <avail> MiB available of <total> MiB; --vram-reserve-mib <n>
+aether: gpu 0 is integrated: cudaMemGetInfo <free> MiB free of <total> MiB; host RAM <avail> MiB available of <total> MiB; --vram-reserve-mib <n>
 ```
 
 The planner sizes the weights and caches from what is available and keeps the reserve clear of it. Anything the RAM tiers hold
@@ -87,15 +86,15 @@ When an integrated GPU holds every routed expert in device memory and no explici
 planner skips duplicating lendable expert slots and adaptive swap spares in host RAM (charging only the locked
 checkpoint pool ahead of cache sizing rather than probing `cudaHostAlloc` against unified memory). Evicted or lent slots
 refill directly from the mapped expert file instead of copying back into host RAM homes. When `--ple-io` is omitted on
-an integrated GPU, Basalt selects `--ple-io ram` automatically only when the n-gram table, routed experts (net of any
+an integrated GPU, Aether selects `--ple-io ram` automatically only when the n-gram table, routed experts (net of any
 dedicated carve-out for physical RAM), `--ram-reserve-mib`, and a 6 GiB safety margin fit within both available physical
 RAM and remaining OS commit charge; passing `--ple-io direct` or `--ple-io ram` always takes precedence.
 
 ## Benchmarks
 
 NVML reads little of an integrated GPU: no power limit or real PCIe link, and on Linux no memory size (on Windows it reports the
-carve-out alone). `basalt-bench` detects an integrated GPU from CUDA's `cudaDevAttrIntegrated` via `basalt-device`, falling back
-to the missing NVML memory size when `basalt-device` is absent. `basalt-bench --hardware` shows such a card as `integrated`, and
+carve-out alone). `aether-bench` detects an integrated GPU from CUDA's `cudaDevAttrIntegrated` via `aether-device`, falling back
+to the missing NVML memory size when `aether-device` is absent. `aether-bench --hardware` shows such a card as `integrated`, and
 an Arm CPU is named by its core types from `/proc/cpuinfo` (`10x Cortex-A725 + 10x Cortex-X925`); Windows names it from the
 registry instead (`NVIDIA RTX Spark N1X, 20 cores`). A `--community` row records the machine's unified memory (host RAM plus any
 carve-out the OS excludes) as both `ram_gib` and the GPU's `vram_gib`, and takes its power from `--power-label W`, which it
@@ -111,7 +110,7 @@ experts are not bit-identical to an x86 build. EXL3's NEON path follows the scal
 
 - Windows on Arm's quality is not measured.
 - Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
-  running engine stalls. While serving on an integrated GPU under Windows, Basalt holds a system and display wake request to
+  running engine stalls. While serving on an integrated GPU under Windows, Aether holds a system and display wake request to
   prevent idle display sleep; closing the lid or sleeping the machine manually still interrupts serving.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack

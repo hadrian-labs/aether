@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next
 
-Runs with the same command as any model: `basalt serve PACK`. What it supports next to the others: [models](index.md). Rounding and
+Runs with the same command as any model: `aether serve PACK`. What it supports next to the others: [models](index.md). Rounding and
 quality: [precision](../precision/qwen38-flash-next.md).
 
 ## Pack

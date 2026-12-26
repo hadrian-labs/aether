@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Packs a built tree into the release archive: basalt-<tag>-<platform>.tar.gz (linux-*) or .zip (windows-*).
+"""Packs a built tree into the release archive: aether-<tag>-linux-x86_64-cuda13.tar.gz or aether-<tag>-win64-cuda13.zip.
 
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
 executables, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
-pyproject.toml and uv.lock (`uv sync` in the unpacked folder makes the server's environment), the licences and the docs.
+requirements.txt, pyproject.toml and uv.lock (the server's environment, by pip or `uv sync`), the licences and the docs.
 No CUDA libraries and no Python environment are packed.
 
     python tools/package_release.py --tag v0.3.1 --platform linux-x64 [--root DIR] [--out DIR]
@@ -19,9 +19,11 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-EXECUTABLES = ("basalt", "basalt-bench", "basalt-device", "basalt-vision")
+EXECUTABLES = ("aether", "aether-bench", "aether-device", "aether-vision")
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
-FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
+NAMES = {"linux-x64": "linux-x86_64-cuda13", "windows-x64": "win64-cuda13", "linux-arm64": "linux-arm64-cuda13",
+         "windows-arm64": "win-arm64-cuda13"}   # as the archives have been called since v1.0.0
+FILES = ("requirements.txt", "pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc",)
@@ -62,14 +64,15 @@ def main() -> int:
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="the built tree")
     ap.add_argument("--out", type=Path, default=Path("dist"))
     a = ap.parse_args()
-    if not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
+    dev = a.tag.startswith("dev-")   # a build of a branch
+    if not dev and not re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", a.tag):
         sys.exit(f"package_release: tag {a.tag!r} is not of the form v0.3.1")
     cmake_text = (a.root / "CMakeLists.txt").read_text(encoding="utf-8")
     version = re.search(r"project\(basalt VERSION (\S+)", cmake_text)
-    if not version or a.tag[1:].split("-")[0] != version.group(1):
+    if not dev and (not version or a.tag[1:].split("-")[0] != version.group(1)):
         sys.exit(f"package_release: tag {a.tag} does not match the CMakeLists version {version and version.group(1)}")
     windows = a.platform.startswith("windows")
-    top = f"basalt-{a.tag}-{a.platform}"
+    top = f"aether-{a.tag}-{NAMES[a.platform]}"
     a.out.mkdir(parents=True, exist_ok=True)
     path = a.out / (top + (".zip" if windows else ".tar.gz"))
     files = members(a.root.resolve(), windows)

@@ -154,7 +154,7 @@ alone moves more: the same 50 chunks with the BF16 head score 0.21549 at 133 cop
 What the flags do: [quality](quality.md#lossy-routing-flags). Here k is 16, so `--route-tail-skip` takes R 1 to 15 (bare 15), and
 `--route-prior` adds LAMBDA to the sigmoid score plus its bias, which the top 16 is taken from (bare 0.01).
 
-Two cards (400 W + 180 W), the default placement, the BF16 head. Speed: `basalt-bench -t conv,struct,prose
+Two cards (400 W + 180 W), the default placement, the BF16 head. Speed: `aether-bench -t conv,struct,prose
 --seed 1`, one cold run each (off twice, before and after the rest); ms a window is the step time. CPU and bus picks: the run's `TIER final` line. Quality: the gate at 50
 chunks against the bf16-epsilon BF16 base (12,750 rows).
 

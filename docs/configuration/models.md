@@ -136,7 +136,7 @@ waits are in one queue, first come first served:
 - The error is OpenAI's shape (`"code": "rate_limit_exceeded"` or `"queue_timeout"`), and Anthropic's on `/v1/messages`
   (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
-  Prometheus output `basalt_queue_refused_total{reason="full"|"timeout"}`.
+  Prometheus output `aether_queue_refused_total{reason="full"|"timeout"}`.
 
 When a request forces a tool call, thinking and making the call count as one turn even with both limits off.
 Later requests can use other free slots, but cannot take that turn's place between the two passes.

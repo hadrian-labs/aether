@@ -167,7 +167,7 @@ FP8 was 1.6% faster in this short-context decode ABBA.
 
 ## Pinned-placement decode windows
 
-Three `basalt-bench -t conv -r 3` repetitions per format, same q8 pack, seed 20261122, 32K context, speculative depth 5, and 3,070 expert slots on the RTX 5090 at 475 W. Every run reported 99.9998% VRAM expert hits. These are end-to-end verify-window measurements; draft acceptance differed across formats, so they do not isolate KV kernel cost.
+Three `aether-bench -t conv -r 3` repetitions per format, same q8 pack, seed 20261122, 32K context, speculative depth 5, and 3,070 expert slots on the RTX 5090 at 475 W. Every run reported 99.9998% VRAM expert hits. These are end-to-end verify-window measurements; draft acceptance differed across formats, so they do not isolate KV kernel cost.
 
 | KV format | Mean tok/s | Mean ms/window | Mean passes/s | Mean acceptance |
 | --- | ---: | ---: | ---: | ---: |
@@ -179,7 +179,7 @@ A kernel-only timing from `inkling2_kernels_parity`, one row and 2,998 keys on t
 
 ## 16K prefill memory check
 
-RTX 5090 at 475 W. The standard prefill fixture requested with `-p 16384` contains 15,810 tokens. Each run used `--max-context 32768`, `--max-new 1`, and `--spec 0`. These are single-run tok/s figures, so a small FP8 difference is not resolved without repeated pinned-placement `basalt-bench` window latency and passes/s.
+RTX 5090 at 475 W. The standard prefill fixture requested with `-p 16384` contains 15,810 tokens. Each run used `--max-context 32768`, `--max-new 1`, and `--spec 0`. These are single-run tok/s figures, so a small FP8 difference is not resolved without repeated pinned-placement `aether-bench` window latency and passes/s.
 
 | KV format | Prefill tok/s | Result |
 | --- | ---: | --- |
@@ -221,7 +221,7 @@ RTX 5070 at 250 W, MX8 pack. Kernel decode attention (`inkling2_kv_nvfp4_parity 
 | 131,072 | 896.0 | 635.1 | 510.0 | 529.3 | +3.8% (window 508.1 vs 553.4, −8.2%) |
 | 262,144 | 1,814.0 | 1,180.8 | 984.0 | 999.9 | +1.6% (window 971.6 vs 1,040.8, −6.6%) |
 
-Pinned-placement ABBA (`basalt-bench -t conv -p 16384 -r 1 --seed 20261122 --spec 5 --max-context 32768 --expert-cache 900`, RTX 5070 at 250 W): `--kv nvfp4` averaged 46.38 tok/s (41.31 ms/window, 24.21 passes/s, 75.5% accept, 1.22 draft len, 5,254 tok/s 16K prefill) against `--kv fp8`'s 46.24 tok/s (39.66 ms/window, 25.22 passes/s, 73.7% accept, 1.13 draft len, 5,184 tok/s 16K prefill). At `--max-context 131072` without `--expert-cache`, `--kv nvfp4` placed 4.5 GiB of weights on the card against `--kv fp8`'s 3.7 GiB (+0.8 GiB), passed needle retrieval at 50% depth for 50K, 75K and 112K prompts, and read prompts at 4,361, 4,032 and 3,468 tok/s against FP8's 3,729, 3,387 and 3,158 tok/s.
+Pinned-placement ABBA (`aether-bench -t conv -p 16384 -r 1 --seed 20261122 --spec 5 --max-context 32768 --expert-cache 900`, RTX 5070 at 250 W): `--kv nvfp4` averaged 46.38 tok/s (41.31 ms/window, 24.21 passes/s, 75.5% accept, 1.22 draft len, 5,254 tok/s 16K prefill) against `--kv fp8`'s 46.24 tok/s (39.66 ms/window, 25.22 passes/s, 73.7% accept, 1.13 draft len, 5,184 tok/s 16K prefill). At `--max-context 131072` without `--expert-cache`, `--kv nvfp4` placed 4.5 GiB of weights on the card against `--kv fp8`'s 3.7 GiB (+0.8 GiB), passed needle retrieval at 50% depth for 50K, 75K and 112K prompts, and read prompts at 4,361, 4,032 and 3,468 tok/s against FP8's 3,729, 3,387 and 3,158 tok/s.
 
 ## Drafting
 

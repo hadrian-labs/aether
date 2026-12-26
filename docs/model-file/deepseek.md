@@ -5,14 +5,14 @@
 - `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.
 - `engram`: the Engram table alone (IQ4_NL rows of 144 bytes, Q5_K rows of 176, Q6_K rows of 210, MXFP4 rows of 136
   in the NVFP4 pack, or MXFP8 rows of 264: type 43, one E8M0 scale then 32 E4M3 codes per 32 values), 2 MiB aligned.
-- `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
+- `vision/mmproj`: present only when built with `--mmproj`; the engine and `aether-vision --model FILE.aether` read it in place.
 - `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
 
 ```sh
-python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo-dir DIR
+python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.aether --undo-dir DIR
 ```
 
-`--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
+`--roll-back --into PACK.aether --undo-dir DIR` reverts it.
 
 ## DeepSeek native pack
 

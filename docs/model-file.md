@@ -1,4 +1,4 @@
-# `.basalt` model file
+# `.aether` model file
 
 One file holds everything the engine, the server and the vision sidecar load: weights, tokenizer and chat template, MTP or DSpark
 drafter, 8-bit hyper-connection copies, vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
@@ -12,24 +12,24 @@ not in it.
 
 ## Packs in parts
 
-Hugging Face takes files of up to 500 GB, so a larger pack comes in parts: `NAME-01.basalt`, `NAME-02.basalt`, and so on. A pack
-that fits in one file stays a plain `NAME.basalt`; the engine reads it as a pack of one part.
+Hugging Face takes files of up to 500 GB, so a larger pack comes in parts: `NAME-01.aether`, `NAME-02.aether`, and so on. A pack
+that fits in one file stays a plain `NAME.aether`; the engine reads it as a pack of one part.
 
-- **Run part 1.** `--model NAME-01.basalt` is the only part `--model` takes; the engine finds the others beside it by
+- **Run part 1.** `--model NAME-01.aether` is the only part `--model` takes; the engine finds the others beside it by
   replacing the trailing `-01` with `-02`, `-03`, ... in the same folder, and nothing else. Another part passed to
-  `--model` fails with `NAME-02.basalt: not part 1`. Keep the parts together and under those names when you download or move them.
+  `--model` fails with `NAME-02.aether: not part 1`. Keep the parts together and under those names when you download or move them.
 - **What a part holds.** A section is never split, so each part holds whole sections. Part 1 holds the header and the index:
   each section's part and offset in that part's file, and every later part's size and the pack's id. Every other part has a short
   header of its own (its number, the pack's id and its own sections), so the engine tells a file of another pack from a part
-  of this one. A missing part fails with `NAME-02.basalt: missing`, a part of another pack with `NAME-02.basalt: not this pack`,
-  a short one with `NAME-02.basalt: truncated`. The layout is in [model_format.hpp](../include/basalt/core/model_format.hpp).
+  of this one. A missing part fails with `NAME-02.aether: missing`, a part of another pack with `NAME-02.aether: not this pack`,
+  a short one with `NAME-02.aether: truncated`. The layout is in [model_format.hpp](../include/basalt/core/model_format.hpp).
 - **Convert.** `tools/convert/convert.py --max-part-gb N` (default 480, in GB of 10^9 bytes) cuts a pack larger than N at section
   boundaries into parts, filling each part in section order. One section larger than N is an error naming it.
 - **Re-split an existing pack** without reconverting; every section arrives byte for byte and is checked against its hash:
 
 ```sh
 python3 tools/resplit.py PACK-01.basalt --out DIR --max-part-gb 480     # new files in DIR; a large limit joins the parts
-python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut one file where it lies, no second copy
+python3 tools/resplit.py PACK.aether --in-place --max-part-gb 480       # cut one file where it lies, no second copy
 ```
 
   `--in-place` moves the later parts out of the file's tail chunk by chunk, reading each chunk back from the disk before it
@@ -38,7 +38,7 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
   size the parts together. Tools that add a section to a pack (`--into`) or take a pack as input (`--sections-from`, `--splice`)
   read one file: join the parts first with `resplit.py`.
 - **Verification memory.** The standard verifier checks tensor bytes in bounded reads. It takes an optional memory
-  budget with `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`. The budget limits
+  budget with `python3 tools/convert/verify_pack.py PACK.aether --gguf SOURCE.gguf --max-ram 4G`. The budget limits
   worker buffers (at least `64M`), with interpreter and metadata overhead additional. On Windows the option also
   caps the process working set. Packs converted from the special BF16 source format use a separate verifier and
   require omitting `--max-ram`.
@@ -46,7 +46,7 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
 ## Build a pack from a GGUF
 
 ```sh
-python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \
+python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.aether \
     [--mtp-source DIR [--mtp-dense FILE]] [--draft-vocab FILE] [--compat-bf16] [--name NAME]
 ```
 

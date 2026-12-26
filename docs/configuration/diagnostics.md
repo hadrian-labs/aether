@@ -1,7 +1,7 @@
 # Diagnostics and measurement flags
 
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
-Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
+Binary: **CLI** = `bin/aether` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `aether-bench`.
 
 ## A native crash in the Python server
 
@@ -16,7 +16,7 @@ engine and configuration as the failing run. Start the server with CPython's
 debug allocator and allocation traces enabled.
 
 ```sh
-PYTHONMALLOC=debug PYTHONTRACEMALLOC=5 python -m serve.server --engine-bin bin/basalt --config basalt_config.json
+PYTHONMALLOC=debug PYTHONTRACEMALLOC=5 python -m serve.server --engine-bin bin/aether --config aether_config.json
 ```
 
 Replay a synthetic request with the same image count, approximate token count and
@@ -38,7 +38,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--stop-eos` | CLI | off | Stop at an end-of-turn token. |
 | `--eos-ids` | engine | the pack's | The end-of-turn tokens. |
 | `--image FILE`, `--image-at N`, `--image-pad-id ID` | CLI, serve | | A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's). |
-| `--vision-external` | serve | off | The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it). |
+| `--vision-external` | serve | off | The server takes images whose embeddings come from `aether-vision --model FILE` (the server's `vision` with a GPU number starts it). |
 | `--list-flags` | engine | | Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config. |
 | `--gpu-plan` | engine | | Print the `--gpu`, `--gpu-mode` and `--gpu-share` choice as JSON, with what the start would place on each card and in RAM ([the memory section](gpus.md#what-fits-the-plans-memory-section)), and exit. |
 | `--plan-reclaim-mib CARD:MIB,..` | engine | none | With `--gpu-plan`: memory per card, in MiB and by `--gpu` number, to count as free on top of what the driver reports, for a start that replaces processes running now (a server it restarts). [GPUs](gpus.md#a-start-that-replaces-a-running-server) |
@@ -59,7 +59,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--wait-stats` | serve | Host wait times in the decode loop. |
 | `--gap-warnings [N\|all]` (or `=N\|all`) | serve | A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on. |
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
-| `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
+| `--trace-dir DIR` | serve | Where the trace dumps go (default `aether-traces`). |
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
 | `--decode-timing` | serve | Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window). |
@@ -82,7 +82,7 @@ promotions from peers) and evictions back to RAM, not refills of the peer cache.
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
 
-Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
+Each request pass also prints `aether serve: to the first token`, ahead of its `prompt` line: the time from the
 engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
 The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
 guard), `disk` (a stored conversation's read), `park` (the current and idle conversations parked for room), `restore` (a slot's,
@@ -164,7 +164,7 @@ threads and stays the same when the comparison parks some of them.
 | `ppl_score`, `ppl_force` | request keys | `1`, `0` | Timing modes on a `ppl=` request. `ppl_score=0` forces the same tokens through the same windows without scoring or writing rows, so a run's cost can be read apart from its scoring. `ppl_force=1` drafts and sizes windows as decoding does and judges the drafts against the chunk's tokens, so every drafting rule writes the same text and the runs are comparable by speed alone; the rows are not scored, and relaxed drafting and grammar enforcement are off for the replay. |
 | `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
 
-To inspect the engine command before a run, use `bin/basalt-bench --config basalt_config.json --print-command`.
+To inspect the engine command before a run, use `bin/aether-bench --config aether_config.json --print-command`.
 
 <!-- flag rows: bench -->
 | Bench flag | Default | What it does |
@@ -175,14 +175,14 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--seed N` | | Seed decode requests and the random part of prefill prompts. `-o json` records the explicit seed as a decimal string for these runs. It does not control quality or KLD checks. |
 | `--config FILE` | | Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`. |
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
-| `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
+| `--engine PATH`, `--fixtures DIR` | `aether` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |
 | `--power-label W` | read from the GPU | The power limit to print. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
 | `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
-`basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
+`aether-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 
 ## Experiment keys (`--exp`)
 
@@ -194,7 +194,7 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 
 ## `basalt-plan`
 
-`bin/basalt-plan` (built with the `qwen4exp` model) prints how the expert tier is sized: the slots the VRAM holds after the fixed costs. It starts no engine.
+`bin/aether-plan` (built with the `qwen4exp` model) prints how the expert tier is sized: the slots the VRAM holds after the fixed costs. It starts no engine.
 
 | Option | Default | What it does |
 | --- | --- | --- |

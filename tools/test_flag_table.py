@@ -19,7 +19,7 @@ class FlagTable(unittest.TestCase):
         self.assertEqual(gen.stale(table, ROOT), [])
 
     def test_the_launchers_words_are_the_tables(self):
-        # `basalt serve` reads three words itself before the server gets the rest (cli/serve.cpp)
+        # `basalt serve` reads four words itself before the server gets the rest (cli/serve.cpp)
         launcher = load()["launcher"]
         source = (ROOT / "src/program/cli/serve.cpp").read_text(encoding="utf-8").split("int serve_subcommand(")[0]
         self.assertEqual(set(re.findall(r'a == "--([a-z-]+)"', source)), set(launcher))
