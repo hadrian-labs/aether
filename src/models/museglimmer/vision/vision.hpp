@@ -30,6 +30,7 @@ struct Geometry {
     int max_image_tokens = 4096, max_frame_tokens = 256, video_max_frames = 600;
     int video_pool = 1;              ///< sqrt(video_compression_ratio): a video group's patches averaged pool x pool
     double video_fps = 2.0;
+    bool video = true;               ///< the pack names the video settings; false: pictures only
     int head_dim() const { return heads ? width / heads : 0; }
     int cell() const { return patch * merge; }
     int video_cell() const { return cell() * video_pool; }

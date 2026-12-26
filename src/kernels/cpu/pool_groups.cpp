@@ -46,6 +46,7 @@ void ExpertPool::warm_clear() {
 }
 
 void ExpertPool::warm_expert(const NativeFmt& f, const uint8_t* blob) {
+    if (f.packed) return;   // (its rows lie elsewhere, and it is shorter)
     constexpr uint64_t kChunk = 64u << 10;   // a worker's claim
     const auto add = [&](int g, const uint8_t* p, uint64_t n) {
         for (uint64_t o = 0; o < n; o += kChunk) warm_[g].push_back({p + o, (uint32_t) (std::min)(kChunk, n - o)});

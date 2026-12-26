@@ -9,6 +9,7 @@
 // MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
 #pragma once
 
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -107,6 +108,7 @@ private:
     cudaStream_t main_st_ = nullptr;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
+    basalt::kernels::wgemm::Workspace win_;   // product's when the chunk is narrow: the decode window's products, 16 rows a call
     float* zero_ = nullptr;                                     // the products' beta
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)

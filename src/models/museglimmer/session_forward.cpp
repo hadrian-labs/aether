@@ -165,6 +165,15 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        if (w.k8.w) {   // an Aether pack's k and v: FP8, behind q's and the gate's rows
+            wg::Call c;
+            c.fmt = wg::Format::F8;
+            c.K = E;
+            c.m[0] = {w.k8.w, kd, w.k8.scale, x.qg + 2 * qd, QG};
+            c.m[1] = {w.v8.w, kd, w.v8.scale, x.qg + 2 * qd + kd, QG};
+            c.n = 2;
+            wg::gemm(c, x.act, rows, x.ws, st);
+        }
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;

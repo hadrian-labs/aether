@@ -67,7 +67,7 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp)
+  ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp ${BASALT_CMAKE_ROOT}/src/platform/gpu_budget.cpp)
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
@@ -92,11 +92,14 @@ if(NOT DEFINED BASALT_BIN_DIR)
 endif()
 function(basalt_ship_to_bin target)
   set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${BASALT_BIN_DIR}>")
+  # the name people see: basalt-bench is built as aether-bench (include/basalt/product.hpp)
+  string(REGEX REPLACE "^basalt" "aether" _shown "${target}")
+  set_target_properties(${target} PROPERTIES OUTPUT_NAME "${_shown}")
   basalt_version_resource(${target})
 endfunction()
 
-# On Windows a shipped program carries a version block and the Basalt icon (src/platform/basalt.rc.in), so the system
-# names its process "Basalt" (Task Manager, the battery usage per app) rather than by a bare file name. The version is
+# On Windows a shipped program carries a version block and the Aether icon (src/platform/basalt.rc.in), so the system
+# names its process "Aether" (Task Manager, the battery usage per app) rather than by a bare file name. The version is
 # the root project's; the standalone tools/vision configuration has none of its own and reads it from there.
 function(basalt_version_resource target)
   if(NOT WIN32 OR NOT CMAKE_RC_COMPILER)
@@ -113,14 +116,14 @@ function(basalt_version_resource target)
   endif()
   string(REPLACE "." "," BASALT_RC_VERSION_COMMAS "${_version},0")
   set(BASALT_RC_VERSION "${_version}")
-  set(BASALT_RC_NAME "${target}")
+  string(REGEX REPLACE "^basalt" "aether" BASALT_RC_NAME "${target}")
   string(REGEX REPLACE "^basalt-?" "" _part "${target}")
   if(_part STREQUAL "")
-    set(BASALT_RC_DESCRIPTION "Basalt")
+    set(BASALT_RC_DESCRIPTION "Aether")
   else()
-    set(BASALT_RC_DESCRIPTION "Basalt ${_part}")
+    set(BASALT_RC_DESCRIPTION "Aether ${_part}")
   endif()
-  set(BASALT_RC_ICON "${BASALT_CMAKE_ROOT}/src/platform/basalt.ico")
+  set(BASALT_RC_ICON "${BASALT_CMAKE_ROOT}/src/platform/aether.ico")
   set(_rc "${CMAKE_CURRENT_BINARY_DIR}/generated/${target}.rc")
   configure_file("${BASALT_CMAKE_ROOT}/src/platform/basalt.rc.in" "${_rc}" @ONLY)
   target_sources(${target} PRIVATE "${_rc}")

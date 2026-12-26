@@ -13,6 +13,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
+#include "basalt/kernels/packed_expert.hpp"
 #include "basalt/log.hpp"
 
 #include <cstdlib>
@@ -157,3 +158,12 @@ void act_quant_q8_1(const float*, int, ActQ&) { absent("act_quant_q8_1"); }
 void act_quant_q8_1_avx2(const float*, int, ActQ&) { absent("act_quant_q8_1_avx2"); }
 
 }  // namespace basalt::kernels::cpu
+
+namespace basalt::kernels::packed {
+
+void up_rows_gfni(const uint8_t*, const void* const*, int, float* const*, int, int) { cpu::absent("packed::up_rows_gfni"); }
+void up_rows_avx2(const uint8_t*, const void* const*, int, float* const*, int, int) { cpu::absent("packed::up_rows_avx2"); }
+void down_rows_gfni(const uint8_t*, const float* const*, int, float* const*, int, int) { cpu::absent("packed::down_rows_gfni"); }
+void down_rows_avx2(const uint8_t*, const float* const*, int, float* const*, int, int) { cpu::absent("packed::down_rows_avx2"); }
+
+}  // namespace basalt::kernels::packed

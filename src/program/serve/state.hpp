@@ -112,7 +112,7 @@ struct StayAwakeSyncSteps {
     bool held() const { return static_cast<bool>(guard); }
     void release() { guard.release(); }
     bool acquire() {
-        guard = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
+        guard = basalt::platform::StayAwake::acquire("Aether serving on integrated GPU");
         return static_cast<bool>(guard);
     }
     void granted() { basalt::log::info("basalt serve", "keeping the system and display awake while serving"); }
@@ -150,6 +150,8 @@ public:
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
     virtual bool next_batch_window() = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
+    /// ROOM: ModelSession::card_room, in MiB. False: the model does not answer it.
+    virtual bool room_command(int64_t& over_mib, int64_t& drafter_mib) { (void) over_mib; (void) drafter_mib; return false; }
     /// SLEEP (`down`) or WAKE: the model gives its VRAM back, or takes it again. `reply` gets the VRAM line that
     /// answers the command; it is not written here, so the caller can send it as the last thing a SLEEP does.
     virtual void sleep_command(bool down, std::string& e, std::string& reply) = 0;

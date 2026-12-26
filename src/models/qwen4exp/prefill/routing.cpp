@@ -100,8 +100,9 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
         ++m.cnt[(size_t) e];
     }
-    // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)
-    if (ppc && pre_mmq) {
+    // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K).
+    // A layer of NVFP4 and MXFP8 experts stays on the main card.
+    if (ppc && pre_mmq && !mixed_v8_l) {
         on_peer.assign((size_t) m.g->n_expert, 0);
         for (int32_t e = 0; e < m.g->n_expert; ++e) {
             const int32_t c = m.cnt[(size_t) e];
@@ -117,11 +118,27 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     cpu_select();
     {
         int32_t r = 0;
-        for (int32_t e = 0; e < m.g->n_expert; ++e)
-            if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
-                m.off[(size_t) e] = r;
-                r += m.cnt[(size_t) e];
-            }
+        if (mixed_v8_l && !fp4_l) {
+            // both formats' products take contiguous rows: the NVFP4 experts first, then the MXFP8 ones
+            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
+                    lay.gu_type(l, e) != GGML_TYPE_MXFP8) {
+                    m.off[(size_t) e] = r;
+                    r += m.cnt[(size_t) e];
+                }
+            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
+                    lay.gu_type(l, e) == GGML_TYPE_MXFP8) {
+                    m.off[(size_t) e] = r;
+                    r += m.cnt[(size_t) e];
+                }
+        } else {
+            for (int32_t e = 0; e < m.g->n_expert; ++e)
+                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
+                    m.off[(size_t) e] = r;
+                    r += m.cnt[(size_t) e];
+                }
+        }
         // the peer's rows in order_peer's order: its groups need them contiguous
         for (int32_t e = 0; e < m.g->n_expert && !on_peer.empty(); ++e)
             if (on_peer[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
@@ -147,10 +164,17 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
             return false;
         }
     }
-    // the experts, in id order: resident ones from VRAM, the others through the staging ring
-    for (int32_t e = 0; e < m.g->n_expert; ++e)
-        if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
-            (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
+    // the experts, in id order: resident ones from VRAM, the others through the staging ring. A layer of NVFP4 and MXFP8
+    // experts on MMQ: the NVFP4 ones first, as their rows are.
+    const bool parts = mixed_v8_l && !fp4_l;
+    for (int part = 0; part < (parts ? 2 : 1); ++part) {
+        for (int32_t e = 0; e < m.g->n_expert; ++e) {
+            if (parts && (lay.gu_type(l, e) == GGML_TYPE_MXFP8) != (part == 1)) continue;
+            if (m.cnt[(size_t) e] > 0 && (on_cpu.empty() || !on_cpu[(size_t) e]))
+                (!on_peer.empty() && on_peer[(size_t) e] ? order_peer : order).push_back(e);
+        }
+        if (part == 0) mixed_fp4_end = order.size();
+    }
     return true;
 }
 

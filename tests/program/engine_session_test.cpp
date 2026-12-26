@@ -193,12 +193,12 @@ int main(int argc, char** argv) {
         const fs::path top = fs::path(dir) / "engine_session_test_install";
         fs::remove_all(top);
         fs::create_directories(top / "bin");
-        const std::string bench = (top / "bin" / "basalt-bench.exe").string(), built = "/build/bin/basalt";
+        const std::string bench = (top / "bin" / "basalt-bench.exe").string(), built = "/build/bin/aether";
         check(basalt::program::default_engine(bench, built) == built, "no engine beside the program: the build's");
-        std::ofstream((top / "bin" / "basalt.exe").string()) << "x";
-        fs::permissions(top / "bin" / "basalt.exe", fs::perms::owner_all);
+        std::ofstream((top / "bin" / "aether.exe").string()) << "x";
+        fs::permissions(top / "bin" / "aether.exe", fs::perms::owner_all);
         const std::string got = basalt::program::default_engine(bench, built);
-        check(got == (top / "bin" / "basalt.exe").string(), "the engine beside the program, with its suffix", got);
+        check(got == (top / "bin" / "aether.exe").string(), "the engine beside the program, with its suffix", got);
         check(basalt::program::default_engine("", built) == built, "a program that cannot name itself: the build's");
         // the same rule for another program beside it: basalt-bench finds basalt-device for its hardware measurements
         const std::string dev_built = "/build/bin/basalt-device";

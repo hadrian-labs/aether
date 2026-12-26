@@ -9,8 +9,22 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace basalt::program::cli {
+
+namespace {
+
+bool is_folder(const std::string& path) {
+    std::error_code ec;
+#if defined(_WIN32)
+    return std::filesystem::is_directory(std::filesystem::path(basalt::platform::to_wide_path(path)), ec);
+#else
+    return std::filesystem::is_directory(std::filesystem::path(path), ec);
+#endif
+}
+
+}  // namespace
 
 bool read_server_args(int argc, char** argv, ServerArgs& out) {
     bool have_model = false;
@@ -24,7 +38,7 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
         }
         const bool model = std::strcmp(flag, "--model") == 0;
         out.problems.push_back("the path '" + path + "' (" + flag + ") cannot be made absolute: give the path of " +
-                               (model ? "a .basalt model file" : "a basalt_config.json"));
+                               (model ? "an .aether model file" : "an aether_config.json"));
     };
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -34,18 +48,23 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
             const size_t n = std::strlen(flag);
             return a.size() > n && a.compare(0, n, flag) == 0 && a[n] == '=' ? a.c_str() + n + 1 : nullptr;
         };
-        const bool takes_value = a == "--python" || a == "--model" || a == "--config";
+        const bool takes_value = a == "--python" || a == "--model" || a == "--config" || a == "--models-dir";
         if (takes_value && i + 1 >= argc) {
             basalt::log::error(tag.c_str(), "%s needs a value", a.c_str());
             return false;
         }
         if (const char* v = joined("--model")) { path_arg("--model", v); have_model = true; }
         else if (const char* v = joined("--config")) path_arg("--config", v);
+        else if (const char* v = joined("--models-dir")) path_arg("--models-dir", v);
         else if (a == "--python") out.python = value();
         else if (a == "--model") { path_arg("--model", value()); have_model = true; }
         else if (a == "--config") path_arg("--config", value());
-        // only the first argument can be MODEL.basalt; a later bare word is the value of the option before it
-        else if (i == 2 && !have_model && !a.empty() && a[0] != '-') { path_arg("--model", a); have_model = true; }
+        else if (a == "--models-dir") path_arg("--models-dir", value());
+        // only the first argument can be MODEL.basalt or a folder of them; a later bare word is the value of the option before it
+        else if (i == 2 && !have_model && !a.empty() && a[0] != '-') {
+            have_model = !is_folder(a);
+            path_arg(have_model ? "--model" : "--models-dir", a);
+        }
         else out.args.push_back(a);
     }
     return true;
@@ -54,12 +73,9 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
 /// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
 /// over this binary.  The server gets `--engine-bin` and the arguments with their model and config paths made absolute;
 /// a MODEL.basalt argument stands for `--model MODEL.basalt`. The checks of `basalt doctor` run first, and a problem
-/// stops it with their lines. Only returns on failure.
+/// stops it with their lines. A folder stands for `--models-dir FOLDER`; with no model the server starts without one, and
+/// the console's Models page loads what is picked there. Only returns on failure.
 int serve_subcommand(int argc, char** argv) {
-    if (argc <= 2) {
-        basalt::log::error("basalt", "usage: basalt serve --config FILE | MODEL.basalt [--python PY] [server args...]");
-        return 2;
-    }
     ServerArgs sa;
     if (!read_server_args(argc, argv, sa)) return 2;
     const std::string exe = basalt::platform::module_path();

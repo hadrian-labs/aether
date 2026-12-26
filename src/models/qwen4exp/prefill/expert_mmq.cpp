@@ -15,12 +15,13 @@ namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
-    if (use_mmq || mx8_l) {
+    if (use_mmq || mx8_l || mixed_v8_l) {
         // the layer's activations as q8_1 rows in expert order, straight from `mixed`
-        if (mx8_l) {   // the activations as MXFP8, once per token: the gate/up product reads a row's token
-            const Mx8Ptrs xp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
+        if (mx8_l || mixed_v8_l) {   // the activations as MXFP8, once per token: the gate/up product reads a row's token
+            const Mx8Ptrs xp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T, mx8_xq_off());
             mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, xp.xa, m.cs);
-        } else if (!fp4_l) {
+        }
+        if (!mx8_l && !fp4_l) {
             mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
         }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
@@ -44,8 +45,7 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
         }
         if (fp4_l) {   // the activations as FP4, once per token: the gate/up product reads a row's token
             const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
-            if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
-            else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
+            m.fp4_tokens(T, fp.a4x, fp.gsx, m.cs);
         }
     } else {
         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
@@ -54,10 +54,10 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::flush() {
-    if (mx8_l) return mx8_flush();
+    if (mx8_l || (mixed_v8_l && mixed_active == 1)) return mx8_flush();
     if (fp4_l) return fp4_flush();
     if (gg.n <= gg.first) return true;
-    const auto& f = lay.fmt[(size_t) l];
+    const auto& f = format_of(false);
     // Copies land in order, so the last one covers the group.
     if (gg_nslots > 0 && !experts.chunk.wait_copy(gg_slots[gg_nslots - 1])) return false;
     float* sc = f.tail ? grp_scales(m.grp_d) : nullptr;
@@ -82,13 +82,14 @@ bool Prefill::Run::Chunk::Experts::Group::flush() {
 
 bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* blob_dev, int slot) {
     const size_t q = j % MMQ_GROUP;
-    const auto& f = lay.fmt[(size_t) l];
+    const size_t end_j = (mixed_v8_l && !fp4_l) ? mixed_fp4_end : order.size();
+    const auto& f = format_of(false);
     const void** ptrs = (const void**) m.grp_gu;   // in place: the group's matrix pointers, where a gathered group's gate/up sit
     if (in_place) {
         gg.blob[q] = blob_dev;
         gg.n = (int) q + 1;
         if (slot >= 0) gg_slots[gg_nslots++] = slot;
-        if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
+        if (q + 1 < MMQ_GROUP && j + 1 < end_j) return true;
         mmq::point_group(gg, f.up_off, f.down_off, ptrs, m.cs, f.tail ? f.bytes - f.tail : 0,
                          f.tail ? grp_scales(m.grp_d) : nullptr);
         gg = mmq::GatherGroup{};
@@ -96,7 +97,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         gg.blob[q] = blob_dev;
         gg.n = (int) q + 1;
         if (slot >= 0) gg_slots[gg_nslots++] = slot;
-        if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
+        if (q + 1 < MMQ_GROUP && j + 1 < end_j) return true;
         if (!flush()) return false;
         gg = mmq::GatherGroup{};
     } else if (lay.native) {
@@ -111,7 +112,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         if (!experts.chunk.record_used(slot, m.cs)) return false;
         m.used_of[slot] = slot;
     }
-    if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
+    if (q + 1 < MMQ_GROUP && j + 1 < end_j) return true;
     // the group's products: gate/up, swiglu, the group's H to q8_1, down
     const size_t j0 = j - q, g = j0 / MMQ_GROUP, n = order.size();
     const int ngx = (int) (q + 1);
@@ -135,7 +136,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         if (in_place) gu.w_ptrs = ptrs + mmq::kGatherGroupMax;
     }
     m.mmq_ctx->run(gu, m.cs);
-    const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
+    const bool scaled = lay.native && f.tail != 0;
     mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
                 scaled ? grp_scales(m.grp_d) : nullptr,
                 m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx, experts.scale_form());

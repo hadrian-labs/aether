@@ -67,6 +67,10 @@ TierFit plan_tier(const TierAsk& a) {
         f.one_each += (b + 255) / 256 * 256;
         f.one_each_ram += b;
     }
+    if (!a.ram.empty()) {
+        f.one_each_ram = 0;
+        for (uint64_t b : a.ram) f.one_each_ram += b;
+    }
     if (f.one_each == 0) return f;
     // ExpertTier::open: the copies and the homes the card holds beside each arrangement's reserve, a held KV floor counted
     // free up to the caches' room
@@ -88,7 +92,8 @@ TierFit plan_tier(const TierAsk& a) {
     const uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
     uint64_t tier_extra = 0;
     const auto ram_slots = [&] {
-        const uint64_t places = core::ram_tier_room(usable, plan_extra + tier_extra, true) / f.one_each_ram;
+        const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true), places = room / f.one_each_ram;
+        if (!a.ram.empty()) return (int) std::min<uint64_t>(places, (uint64_t) a.n_expert);   // packed: no spare, each at its size
         return (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
     };
     platform::HostMemory total_hm;
@@ -98,7 +103,7 @@ TierFit plan_tier(const TierAsk& a) {
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
-    const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    const int ram_cap = !a.ram.empty() ? -1 : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);   // (packed: ExpertTier::open)
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
@@ -142,6 +147,8 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     }
     TierFit f = plan_tier(t);
     if (p.why.empty() && f.main == 0 && f.base < t.top_k) p.why = refusal;
+    if (p.why.empty() && !t.ram.empty() && (f.main > 0 || f.file > 0))   // as ExpertTier::open refuses it
+        p.why = "packed experts are kept in RAM, all of them: " + std::to_string((f.one_each_ram * (uint64_t) t.n_expert) >> 20) + " MiB, more than it has room for";
     if (!p.why.empty()) f = {};
     c.experts = f.start * n_layers;
     c.expert_bytes = (uint64_t) f.start * f.one_each;

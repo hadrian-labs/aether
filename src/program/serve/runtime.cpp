@@ -658,7 +658,7 @@ int Runtime::execute() {
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;
-        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "basalt-traces"
+        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "aether-traces"
                                                                               : basalt::core::diagnostics().trace_dir;
         if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
             basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());

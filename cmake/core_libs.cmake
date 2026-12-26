@@ -103,6 +103,8 @@ endif()
 # reference is the whole point - a kernel checked against another copy of itself proves nothing.
 add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/expert_plan.cu
+                        src/kernels/cuda/packed_expert.cu
+                        src/kernels/cuda/packed_dense.cu
                         src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
                         src/kernels/cuda/elementwise.cu
@@ -223,7 +225,7 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
-  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
+  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/packed_landing.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -231,6 +233,10 @@ include(src/models/qwen4exp/qwen4exp.cmake)
 endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)
+  add_executable(card_squeeze_test tests/core/card_squeeze_test.cpp)
+  target_link_libraries(card_squeeze_test PRIVATE core)
+  basalt_embed_manifest(card_squeeze_test)
+  basalt_cpu_test(NAME card_squeeze_test COMMAND card_squeeze_test)
   add_executable(file_expert_source_test tests/core/file_expert_source_test.cpp)
   target_link_libraries(file_expert_source_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(file_expert_source_test)

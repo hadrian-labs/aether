@@ -59,6 +59,9 @@ struct MmqPlan {
     // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
     bool mx8_any = false;
     std::vector<char> mx8;                     // per layer
+    // layers of NVFP4 and MXFP8 experts (an Aether pack; also in `layer` and `mx8`)
+    bool mixed_v8_any = false;
+    std::vector<char> mixed_v8;                // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
@@ -71,17 +74,23 @@ constexpr int64_t kPeerSlowRows = 2559;
 // x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
 constexpr int64_t kPeerNoFp4Rows = 767;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
+// The FP4 terms an NVFP4 expert's activations are read in: one, or two (Prefill::set_act_bits)
+extern int g_fp4_terms;
+inline int64_t fp4_terms() { return g_fp4_terms; }
 
 struct Fp4Ptrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     int32_t *toh, *rel;
+    int32_t* blk;                // two terms: a run's block table and a group's blob addresses
+    unsigned long long* blobs;
 };
 struct Fp4FusedPtrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     void* grp;
     int32_t *tile_off, *blk_off, *blk_gate;
+    unsigned long long* blobs;   // two terms: a batch's blob addresses (TP=2: the layer's)
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
 
@@ -95,7 +104,8 @@ struct Mx8Ptrs {
     int32_t* blk_off;
     void* grp;
 };
-Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T, size_t xq_off = 0);
+size_t fp4_x_bytes(size_t tokens, int64_t ne);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);

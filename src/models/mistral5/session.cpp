@@ -210,9 +210,9 @@ uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share
     return sum;
 }
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs) {
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs, bool share) {
     bool ok = true;
-    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, true);
+    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, share);
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
 }

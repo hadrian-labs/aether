@@ -44,7 +44,8 @@ std::string LoadSummary::redraw(double now) {
     return std::string(kClear) + label_ + ": " + s;
 }
 
-std::string LoadSummary::feed(const std::string& raw, double now) {
+std::string LoadSummary::feed(const std::string& written, double now) {
+    const std::string raw = basalt::product::code_line(written);
     static const std::string tag = "basalt load: ";
     basalt::log::Parsed p;
     if (basalt::log::parse(raw, p) && p.level != basalt::log::Level::info) {   // shown at once; a warning keeps its marker

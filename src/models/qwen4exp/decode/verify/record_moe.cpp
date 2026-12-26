@@ -75,13 +75,40 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
                      const int32_t* gt, float* dst_buf) {
         const auto& f = lay.fmt[(size_t) l];
+        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        if (tty == Verifier::kMixedTiles) {
+            // the layer's NVFP4 groups, then its MXFP8 ones, each on its own tiles: an entry's row is its own either way
+            basalt::kernels::moe::SplitPlanOut fp4_o{v_.v8_fp4_ptr_, v_.v8_fp4_start_, v_.v8_fp4_counts_, v_.v8_fp4_dst_,
+                                                     v_.v8_fp4_tok_};
+            basalt::kernels::moe::SplitPlanOut mx8_o{v_.v8_mx8_ptr_, v_.v8_mx8_start_, v_.v8_mx8_counts_, v_.v8_mx8_dst_,
+                                                     v_.v8_mx8_tok_};
+            basalt::kernels::moe::split_tile_plan(tp, v_.ids_, v_.v8_is_mx8_d_ + l * g.n_expert, (int) g.n_expert,
+                                                  fp4_o, mx8_o, cs);
+            basalt::kernels::moe::Experts ex4;
+            ex4.n_expert = (int) g.n_expert; ex4.hidden = (int) f.n_embd; ex4.ff = (int) f.n_ff;
+            ex4.type = 40;
+            const basalt::kernels::moe::TilePlan tp4{v_.v8_fp4_ptr_, v_.v8_fp4_start_, v_.v8_fp4_counts_, v_.v8_fp4_dst_,
+                                                     v_.v8_fp4_tok_, n * (int) K};
+            basalt::kernels::moe::gate_up_tile(ex4, tp4, v_.mixed_, n, v_.xh16_, h16, cs);
+            basalt::kernels::moe::down_tile(ex4, tp4, h16, dst_buf, cs);
+            {
+                PdlScope ps8(false);   // wait for down_tile(40) to finish reading h16 before MXFP8 reuses it
+                basalt::kernels::moe::Experts ex8;
+                ex8.n_expert = (int) g.n_expert; ex8.hidden = (int) f.n_embd; ex8.ff = (int) f.n_ff;
+                ex8.type = 46;
+                const basalt::kernels::moe::TilePlan tp8{v_.v8_mx8_ptr_, v_.v8_mx8_start_, v_.v8_mx8_counts_, v_.v8_mx8_dst_,
+                                                         v_.v8_mx8_tok_, n * (int) K};
+                basalt::kernels::moe::gate_up_tile(ex8, tp8, v_.mixed_, n, v_.xh16_, h16, cs);
+                basalt::kernels::moe::down_tile(ex8, tp8, h16, dst_buf, cs);
+            }
+            return;
+        }
         basalt::kernels::moe::Experts ex;
         ex.n_expert = (int) g.n_expert;
         ex.hidden = (int) f.n_embd;
         ex.ff = (int) f.n_ff;
         ex.type = tty;
-        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
-        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
     };

@@ -71,13 +71,15 @@ struct Product {
     const int32_t* tile_off = nullptr;
     float* dst = nullptr;
     uint16_t* dst_f16 = nullptr;   ///< optional fp16 output for FLAT (replaces dst)
+    uint16_t* dst_bf16 = nullptr;  ///< optional BF16 output of a `two` product with w_rows a multiple of 256 (replaces dst)
     int64_t ld_dst = 0, max_rows = 0;
     bool swiglu = false;
     const int32_t* ids = nullptr;
     int64_t tokens = 0;
     size_t tail_off = 0;
     /// A layer's experts in one launch (any n): expert j's blob at base + j * stride (blob[] unused), its GEMM blocks
-    /// from blk_off (plan_blocks; the grid covers `blocks`, max_blocks()); output row r goes to dst row dst_ids[r]
+    /// from blk_off (plan_blocks, or with `two` and w_rows a multiple of 256 any run of its entries; the grid covers
+    /// `blocks`, max_blocks()); output row r goes to dst row dst_ids[r]
     /// (null: r); the SwiGLU, with a softcap > 0, is mmq::swiglu's softcapped form (both 0: the plain tail-scaled SwiGLU).  Its w_cols may end in a half
 /// k-tile (a multiple of 64) when the weight rows are 8-byte aligned or the product is `two` with w_rows a multiple of 256.
     const uint8_t* base = nullptr;
@@ -117,6 +119,11 @@ struct Group {
     float* gsh = nullptr;
     int32_t *toh = nullptr, *rel = nullptr; ///< kMaxExperts + 1 entries each
     int n_embd = 0, ff = 0;                 ///< the expert's input and intermediate widths (the caller's)
+    /// Both products on two-term activations: a4x from quantize_tokens(two), a4h sized for 2 * ff values a row, H as
+    /// BF16 rows in `h`, blobs[n] the addresses of blob[] on the device, blk [kMaxExperts + 1].  Each run is a Batch.
+    bool two = false;
+    const unsigned long long* blobs = nullptr;
+    int32_t* blk = nullptr;
 };
 /// Runs consecutive experts [i0, i0 + n) of the group (n >= 1): rows of `bounds_host` rows [i0, i0 + n].
 void run_experts(const Group& g, int i0, int n, void* stream);
@@ -153,6 +160,10 @@ struct Batch {
     /// Widths the TMA kernels take (tma_fits): the down product leaves BF16 rows in dm16 when set, else FP32 rows
     /// in dm.
     uint16_t* dm16 = nullptr;
+    /// Both products on two-term activations: a4x from quantize_tokens(two), a4h sized for 2 * ff values a row, blobs[n]
+    /// the addresses of blob[] on the device (blob[] and blk_gate unused).
+    bool two = false;
+    const unsigned long long* blobs = nullptr;
 };
 /// Whether run_batch takes the TMA kernels for these widths.
 bool tma_fits(int n_embd, int ff);

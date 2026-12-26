@@ -111,6 +111,10 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         basalt::log::error("basalt generate", "--prefill-cpu-share must be a number from 0 to 1");
         return 2;
     }
+    if (o.prefill_act_bits != 4 && o.prefill_act_bits != 8) {
+        basalt::log::error("basalt generate", "--prefill-act-bits must be 4 or 8");
+        return 2;
+    }
     if (o.peer_exclusive && (o.peer_device < 1 || !o.resident_cpu_experts || !o.serve)) {
         basalt::log::error("basalt generate", "--peer-exclusive needs a second GPU (--gpu 0,1 --gpu-mode peer), --resident-experts and --serve");
         return 2;

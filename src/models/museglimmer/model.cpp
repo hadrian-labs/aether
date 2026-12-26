@@ -6,6 +6,7 @@
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/platform/system.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -34,6 +35,9 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
+
+// An Aether pack plans by the card's own free memory (gpu_mem_info_card): below 256 MiB a card that pages slows to a crawl.
+int aether_floor_mib(const Pack& pack) { return pack.aether && basalt::platform::gpu_memory_pages() ? 256 : 0; }
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
 KvType kv_type_of(const std::string& kv) {
@@ -130,7 +134,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
     // convolutions' kernel projections and the selector's (BF16)
     const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
-    wg::Call dc[7];
+    wg::Call dc[8];
     for (wg::Call& x : dc) x.fmt = wg::Format::Nvfp4;
     dc[0].K = E, dc[0].m[0].rows = E;
     dc[1].K = E, dc[1].m[0].rows = dq, dc[1].m[1].rows = dc[1].m[2].rows = dk, dc[1].n = 3;
@@ -139,6 +143,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     dc[4].K = d.n_ff, dc[4].m[0].rows = E;
     dc[5].fmt = wg::Format::Bf16, dc[5].K = E, dc[5].m[0].rows = 4 * E / d.conv_group;
     dc[6].fmt = wg::Format::Bf16, dc[6].K = E, dc[6].m[0].rows = d.rank;
+    dc[7] = dc[5], dc[7].fmt = wg::Format::Q8;   // (an Aether pack's convolutions)
     for (const wg::Call& x : dc) {
         wg::workspace_need(x, p, t);
         partial = std::max(partial, p);
@@ -155,6 +160,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_q8_.host) cudaFreeHost(embd_q8_.host);   // in VRAM it is one of dev_
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -170,6 +176,17 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
 float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::string& err) {
     const int64_t E = pack_.geo.n_embd;
     const TensorRef* t = pack_.find(name);
+    if (pack_.aether) {   // the factors themselves, in fp32
+        std::vector<float> f((size_t) E);
+        if (!t || t->type != kTypeF32 || t->bytes != f.size() * 4 || !platform::pread_all(fd_, f.data(), t->bytes, t->offset)) {
+            err = name + (t ? " is not fp32 [n_embd]" : " is missing");
+            return nullptr;
+        }
+        float* p = (float*) device_buf(t->bytes);
+        if (p && core::device_copy(p, f.data(), t->bytes, cudaMemcpyHostToDevice) == cudaSuccess) return p;
+        err = "out of device memory loading " + name;
+        return nullptr;
+    }
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) E * 2) {
         err = name + (t ? " is not BF16 [n_embd]" : " is missing");
         return nullptr;
@@ -272,6 +289,121 @@ bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K,
     return true;
 }
 
+// An Aether pack's FP8 matrix: E4M3 codes [rows][K] and a tensor scale.
+bool MuseGlimmerModel::fp8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                               std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->type != kTypeF8E4M3 || t->bytes != (uint64_t) rows * K || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
+        (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" + (t ? " is not F8_E4M3 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file, it.off = t->offset, it.bytes = t->bytes, it.dev = p, it.device = load_dev_;
+    reads.add(it);
+    m.w = static_cast<uint8_t*>(p), m.rows = rows, m.K = K;
+    weight_bytes_ += t->bytes;
+    m.scale = small_f32(name + ".scale", reads, file, err);
+    return m.scale != nullptr;
+}
+
+// An Aether pack's q and gate: NVFP4 planes whose rows go [q | gate] a head. This engine's rows are every head's q, then
+// every head's gate; a head is 128 rows, the block both planes are laid out in, so the reads put the blocks in that order.
+bool MuseGlimmerModel::aether_q_gate(const std::string& name, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const int64_t heads = pack_.geo.n_head, rows = 2 * heads * kHeadDim, K = pack_.geo.n_embd;
+    static_assert(kHeadDim == 128);
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->type != kTypeNvfp4Planes || !nvfp4p::fits(rows, K) || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) ||
+        t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    uint8_t* p = static_cast<uint8_t*>(device_buf(t->bytes));
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    const uint64_t codes = (uint64_t) kHeadDim * K / 2, scales = (uint64_t) kHeadDim * K / 16, at = nvfp4p::scale_offset(rows, K);
+    for (int64_t b = 0; b < 2 * heads; ++b) {
+        const uint64_t to = (uint64_t) (b / 2 + (b % 2) * heads);
+        core::LoadItem it;
+        it.file = file, it.device = load_dev_;
+        it.off = t->offset + b * codes, it.bytes = codes, it.dev = p + to * codes;
+        reads.add(it);
+        it.off = t->offset + at + b * scales, it.bytes = scales, it.dev = p + at + to * scales;
+        reads.add(it);
+    }
+    m.w = p, m.rows = rows, m.K = K;
+    weight_bytes_ += t->bytes;
+    m.scale = small_f32(name + ".scale", reads, file, err);
+    return m.scale != nullptr;
+}
+
+// An Aether pack's MLP: one blob a layer, [gate, up, down] trellises, then su and sv of each (fp16).
+bool MuseGlimmerModel::aether_mlp(int l, core::LoadPlan& reads, int file, LayerWeights& w, std::string& err) {
+    const std::string name = "blk." + std::to_string(l) + ".ffn_stq";
+    const TensorRef* t = pack_.find(name);
+    const int64_t E = pack_.geo.n_embd, F = pack_.geo.n_ff;
+    int gu = 0, d = 0;
+    if (!stq_pair_type(pack_.aether_gu[(size_t) l], gu) || !stq_pair_type(pack_.aether_d[(size_t) l], d)) {
+        err = name + ": not STQ_PAIR1 types";
+        return false;
+    }
+    const uint64_t gu_bytes = (uint64_t) F * E * gu / 128, d_bytes = (uint64_t) E * F * d / 128, vec = 3 * 2 * (uint64_t) (E + F);
+    if (!t || t->bytes != 2 * gu_bytes + d_bytes + vec) {
+        err = name + (t ? " has " + std::to_string(t->bytes) + " bytes, its types make " + std::to_string(2 * gu_bytes + d_bytes + vec)
+                        : std::string(" is missing"));
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file, it.off = t->offset, it.bytes = t->bytes, it.dev = p, it.device = load_dev_;
+    reads.add(it);
+    weight_bytes_ += t->bytes;
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    const uint16_t* v = reinterpret_cast<const uint16_t*>(b + 2 * gu_bytes + d_bytes);
+    const auto part = [&](StqMat& m, uint64_t at, int64_t rows, int64_t K, int n, uint64_t bytes) {
+        m.blob = b + at, m.rows = rows, m.K = K, m.rate_n = n, m.bytes = bytes, m.su = v, m.sv = v + K;
+        v += K + rows;
+    };
+    part(w.stq_gate, 0, F, E, gu, gu_bytes);
+    part(w.stq_up, gu_bytes, F, E, gu, gu_bytes);
+    part(w.stq_down, 2 * gu_bytes, E, F, d, d_bytes);
+    return true;
+}
+
+// An Aether pack's token embedding: Q8_0 rows in mapped page-locked RAM, read by the row lookup over PCIe.
+bool MuseGlimmerModel::aether_embedding(core::LoadPlan& reads, int file, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const TensorRef* t = pack_.find("token_embd.weight");
+    constexpr int kQ8_0 = 8;
+    if (!t || t->type != kQ8_0 || t->bytes != (uint64_t) g.n_vocab * (g.n_embd / 32) * 34) {
+        err = std::string("token_embd.weight") + (t ? " is not Q8_0 [n_vocab][n_embd]" : " is missing");
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file, it.off = t->offset, it.bytes = t->bytes;
+    if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt museglimmer", "the token embedding", [&](uint64_t n) { return device_buf(n); },
+                                    embd_q8_, err))
+        return false;
+    reads.add(it);
+    const std::vector<float> one((size_t) g.n_embd, 1.f);
+    ones_ = (float*) device_buf(one.size() * 4);
+    if (ones_ && core::device_copy(ones_, one.data(), one.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess) return true;
+    err = "out of device memory loading token_embd.weight";
+    return false;
+}
+
 bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
@@ -310,7 +442,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter, rows) + (uint64_t) g.modules_mib * kMiB;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -320,6 +452,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "museglimmer: " + err};
     flags_ = req;
     cudaGetDevice(&device_);
+    squeeze_.open();   // before the model takes any of the card
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
     const Geometry& g = pack_.geo;
@@ -346,7 +479,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
-                  : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+                  : (pack_.aether ? !aether_embedding(reads, file, err) : !mat("token_embd", Vr, E, reads, file, embd_, err)) ||
+                    !mat("output", Vr, E, reads, file, head_, err))
         return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -384,6 +518,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, reads, file, w.gate_up, err) ||
                 !mx8_mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
                 return fail(err);
+        } else if (pack_.aether) {
+            if (!aether_q_gate(b + "attn_q", reads, file, w.qgkv, err) || !fp8_mat(b + "attn_k", kd, E, reads, file, w.k8, err) ||
+                !fp8_mat(b + "attn_v", kd, E, reads, file, w.v8, err) || !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
+                !aether_mlp(l, reads, file, w, err))
+                return fail(err);
         } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
             !proj_mat(b + "attn_output", E, qd, reads, file, w.o, w.stq_o, err) ||
             !proj_mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, w.stq_gate, err) ||
@@ -400,7 +539,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         w.attn_norm = norm(b + "attn_norm.weight", true, err);
         load_dev_ = device_of(card_of(l));
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
-            !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
+            !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + (pack_.aether ? "post_ffn_norm.weight" : "post_ffw_norm.weight"), true, err)))
             return fail(err);
         if (pack_.mx8) continue;   // no static activation scales: the prompt path rounds an 8-bit pack's rows per block
         const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
@@ -426,7 +565,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     // handle) comes out of the card's spare, which is there for the kernels' modules: at most half of it, so the graphs
     // and scratch allocated after the plan keep the other half.
     const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                      pack_.aether ? kAetherReserveMib : models::kMuseglimmerReserve.mib, aether_floor_mib(pack_));
     const uint64_t asked = (uint64_t) reserve.mib * kMiB;
     uint64_t vision_extra = 0, vision_modules = 0;
     if (req.vision) {
@@ -461,15 +601,21 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
     if (cut_.split()) return split_fit(want, vision_extra, vision_modules);
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    card_free(&free_b, &total_b);
     program::log_vram_reserve("basalt museglimmer", reserve);
     const uint64_t spare = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv =
-        shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows()) + spare + vision_extra +
-        kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+    uint64_t one_conv = 0;
+    fit_chunk(pack_, [&] {
+        if (req.vision) vision_extra = vision_room(pack_, true, has_drafter(), kv_ != KvType::F16 ? want : 0);   // what the chunk's buffers do not lend
+        pool_spares_ = {spare + vision_extra};
+        one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows()) + spare + vision_extra +
+                   kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        return one_conv <= free_b;
+    });
+    if (g.chunk < kChunk) basalt::log::info("basalt museglimmer", "prompt chunks of %d tokens (the card is short of memory for %d)", g.chunk, kChunk);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
@@ -477,7 +623,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
-                                                            " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
+                                                            " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context" +
+                                                            (pack_.aether && has_drafter() ? ", or start without the drafter (--spec 0)" : ""))};
     std::vector<model::KvFloorLaid> laid;
     if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(want)}}, laid);
         !e.empty())
@@ -486,7 +633,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB,
-                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,
+                      pack_.aether ? "STQ_PAIR1 + NVFP4 + FP8 (an Aether pack)" : pack_.has_stq ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_,
                       (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
@@ -558,10 +705,30 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
     return n;
 }
 
+bool MuseGlimmerModel::card_room(int64_t& over, int64_t& drafter) {
+    if (!squeeze_.on() || cut_.split() || pack_.geo.draft.layers <= 0) return false;
+    // what one conversation of the whole context has still to take, as the start counted it
+    const uint64_t conv = conv_bytes(pack_.geo, ctx_, kv_, has_drafter(), verify_rows());
+    uint64_t taken = 0;
+    {
+        const std::lock_guard<std::mutex> lk(kv_pool(0).mu);
+        taken = kv_pool(0).pool.taken();
+    }
+    over = squeeze_.over() + (int64_t) (conv > taken ? conv - taken : 0);
+    drafter = (int64_t) drafter_card_bytes(pack_);
+    return true;
+}
+
+// The current card's free memory as this pack plans it.
+void MuseGlimmerModel::card_free(size_t* free_b, size_t* total_b) const {
+    if (pack_.aether) basalt::core::gpu_mem_info_card(free_b, total_b);
+    else basalt::core::gpu_mem_info(free_b, total_b);
+}
+
 uint64_t MuseGlimmerModel::pool_room(int card) const {
     size_t free_b = 0, total_b = 0;
     const core::OnDevice on(device_of(card));
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    card_free(&free_b, &total_b);
     const uint64_t spare = pool_spares_[(size_t) card];
     return free_b > spare ? free_b - spare : 0;
 }
@@ -569,7 +736,7 @@ uint64_t MuseGlimmerModel::pool_room(int card) const {
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
 // what they leave.
 uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells) {
-    if (!vision) return 0;
+    if (!vision || pack.aether) return 0;   // (an Aether pack keeps none: on a full card a picture is read smaller)
     vision::Geometry vg;
     std::string err;
     const core::Json* kv = pack.file.meta().get("gguf_kv");
@@ -587,7 +754,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     struct Read {
-        Pack pack;
+        mutable Pack pack;   // (its prompt chunk is set below)
         std::string err;
         bool ok = false;
     };
@@ -614,6 +781,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
+        if (pack.aether && name == "token_embd.weight") continue;              // in RAM
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
@@ -624,14 +792,20 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (req.draft) c.weights += drafter_card_bytes(pack);
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                      pack.aether ? kAetherReserveMib : models::kMuseglimmerReserve.mib, aether_floor_mib(pack));
     const bool drafter = req.draft && g.draft.layers > 0;
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
-    uint64_t need = shared + c.reserve + conv;
+    uint64_t shared = 0, conv = 0, need = 0;
+    fit_chunk(read.pack, [&] {
+        c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0);
+        shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows);
+        conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
+        need = shared + c.reserve + conv;
+        return c.weights + need <= c.free;
+    });
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)

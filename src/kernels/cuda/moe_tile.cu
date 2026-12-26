@@ -51,6 +51,52 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// A layer's TilePlan into its NVFP4 and its MXFP8 experts' plans (one thread: a window has at most a few hundred groups).
+__global__ void split_tile_plan_kernel(const unsigned long long* __restrict__ in_ptr,
+                                       const int32_t* __restrict__ in_start,
+                                       const int32_t* __restrict__ in_ng,
+                                       const int32_t* __restrict__ in_dst,
+                                       const int32_t* __restrict__ in_tok,
+                                       const int32_t* __restrict__ ids,
+                                       const uint8_t* __restrict__ is_mx8, int n_expert,
+                                       SplitPlanOut fp4, SplitPlanOut mx8) {
+    pdl_wait();
+    pdl_launch_dependents();
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int ng = *in_ng;
+    int g0 = 0, e0 = 0, g1 = 0, e1 = 0;
+    for (int g = 0; g < ng; ++g) {
+        const int i0 = in_start[g], i1 = in_start[g + 1];
+        if (i1 <= i0) continue;
+        const int d0 = in_dst[i0];
+        const int eid = ids[d0];
+        const bool is_m = (eid >= 0 && eid < n_expert && is_mx8[eid] != 0);
+        if (is_m) {
+            mx8.ptr[g1] = in_ptr[g];
+            mx8.start[g1] = e1;
+            for (int i = i0; i < i1; ++i) {
+                mx8.dst[e1] = in_dst[i];
+                mx8.tok[e1] = in_tok[i];
+                ++e1;
+            }
+            ++g1;
+        } else {
+            fp4.ptr[g0] = in_ptr[g];
+            fp4.start[g0] = e0;
+            for (int i = i0; i < i1; ++i) {
+                fp4.dst[e0] = in_dst[i];
+                fp4.tok[e0] = in_tok[i];
+                ++e0;
+            }
+            ++g0;
+        }
+    }
+    fp4.start[g0] = e0;
+    fp4.counts[0] = g0;
+    mx8.start[g1] = e1;
+    mx8.counts[0] = g1;
+}
+
 // the same pairs as one bf16 word (the MXFP8 products' activations)
 __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
     pdl_wait();
@@ -359,6 +405,14 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         down_one<kFf, DownBulk64T16>(e, p, h, y, s);
     }
     check("moe down_tile");
+}
+
+void split_tile_plan(const TilePlan& in, const int32_t* ids, const uint8_t* is_mx8, int n_expert,
+                     const SplitPlanOut& fp4_out, const SplitPlanOut& mx8_out, void* stream) {
+    if (in.pairs <= 0) return;
+    launch_pdl(split_tile_plan_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, in.ptr, in.start, in.n_groups, in.dst,
+               in.tok, ids, is_mx8, n_expert, fp4_out, mx8_out);
+    check("moe split_tile_plan");
 }
 
 // ---- the peer tier's launches: any layout tile_layout_ok accepts, the cp.async kernels of expert_tile.cuh ----------------

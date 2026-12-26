@@ -119,6 +119,8 @@ struct Options : CommonOptions {
     bool peer_exclusive_given = false;   // --peer-exclusive on the command line
     float adapt_decay = (float) model::flag_default::adapt_decay;   ///< the usage counts are multiplied by this after each adaptation (--adapt-decay)
     bool adapt_decay_set = false;
+    /// the bits a prompt's NVFP4 experts read their activations at: 4 or 8 (--prefill-act-bits)
+    int prefill_act_bits = model::flag_default::prefill_act_bits;
     /// the share of the streamed prompt experts the CPU computes (--prefill-cpu-share)
     double prefill_cpu_share = model::flag_default::prefill_cpu_share;
     /// --diag-fixed-experts: every expert row runs the same way whatever the cards hold: a prompt's on the GPU (the

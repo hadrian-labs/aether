@@ -11,6 +11,7 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -108,6 +109,13 @@ inline void carveout_integrated_memory(size_t runtime_free, size_t runtime_total
     out_free = (size_t) bound;
 }
 
+/// planned_by_card(): the process has planned with NVML's figure alone (a model that fits the card whole, but not the
+/// runtime's budget). Every later reading then follows it, or the engine would give experts back that the plan placed.
+inline std::atomic<bool>& planned_by_card() {
+    static std::atomic<bool> on{false};
+    return on;
+}
+
 /// cudaMemGetInfo, with an integrated GPU's free memory bounded against host availability.
 ///
 /// A discrete card whose driver pages device memory out to system memory reports a per-process runtime budget rather
@@ -127,7 +135,8 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
             if (nvml_device_memory(nvml_free, nvml_total)) {
                 // WDDM's per-process budget is the runtime reading; NVML reports the card's free memory and can be
                 // larger than what this process may still allocate.  Never plan above either figure.
-                *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
+                *free_bytes = planned_by_card().load(std::memory_order_relaxed) ? std::min(nvml_free, *total_bytes)
+                                                                                : std::min({*free_bytes, nvml_free, *total_bytes});
             }
         }
         return e;
@@ -140,6 +149,18 @@ inline cudaError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
         return e;
     }
     *free_bytes = integrated_free_bytes(*free_bytes, *total_bytes, basalt::platform::available_memory());
+    return e;
+}
+
+/// The free memory of the card itself where the driver pages (WDDM): NVML's figure, which on an idle 16 GB card is about
+/// 1.1 GB above the runtime's per-process budget. For a model that would otherwise be refused beside its drafter; the
+/// caller keeps at least 256 MiB free, below which a paging card slows to a crawl. Elsewhere gpu_mem_info's figure.
+inline cudaError_t gpu_mem_info_card(size_t* free_bytes, size_t* total_bytes) {
+    const cudaError_t e = gpu_mem_info(free_bytes, total_bytes);
+    size_t nvml_free = 0, nvml_total = 0;
+    if (e == cudaSuccess && !current_device_integrated() && basalt::platform::gpu_memory_pages() &&
+        nvml_device_memory(nvml_free, nvml_total))
+        *free_bytes = std::min(nvml_free, *total_bytes);
     return e;
 }
 
@@ -172,7 +193,8 @@ inline cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_byte
         if (nvml_device_memory(nvml_free, nvml_total)) {
             const cudaError_t e = cudaMemGetInfo(&rt_free, &total);
             if (e != cudaSuccess) return e;
-            *avail_bytes = paged_free_after_reserve(rt_free, nvml_free, total, reserve);
+            *avail_bytes = paged_free_after_reserve(planned_by_card().load(std::memory_order_relaxed) ? total : rt_free, nvml_free,
+                                                    total, reserve);
             if (total_bytes) *total_bytes = total;
             return e;
         }
@@ -183,6 +205,16 @@ inline cudaError_t gpu_mem_info_after_reserve(size_t reserve, size_t* avail_byte
     *avail_bytes = free_b > reserve ? free_b - reserve : 0;
     if (total_bytes) *total_bytes = total;
     return ge;
+}
+
+/// The free memory for a plan that subtracts its own `reserve` from it: gpu_mem_info_after_reserve's room and the reserve.
+/// gpu_mem_info's figure would count both the reserve and the part of the card the driver's budget already holds back.
+inline cudaError_t gpu_mem_info_beside(size_t reserve, size_t* free_bytes, size_t* total_bytes) {
+    size_t room = 0;
+    const cudaError_t e = gpu_mem_info_after_reserve(reserve, &room, total_bytes);
+    if (e == cudaSuccess && room == 0) return gpu_mem_info(free_bytes, total_bytes);   // less than the reserve is free
+    if (e == cudaSuccess) *free_bytes = room + reserve;
+    return e;
 }
 
 /// Whether the current device shares the host's physical RAM pool (an integrated GPU without a carve-out in NVML, or

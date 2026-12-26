@@ -15,7 +15,7 @@ namespace basalt::program::cli {
 
 int config_subcommand(int argc, char** argv) {
     constexpr const char* kTag = "basalt config";
-    const char* usage = "usage: basalt config check FILE [--json] [--python PY]";
+    const char* usage = "usage: aether config check FILE [--json] [--python PY]";
     if (argc < 4 || std::strcmp(argv[2], "check") != 0) {
         basalt::log::error(kTag, "%s", usage);
         return 2;
@@ -39,7 +39,7 @@ int config_subcommand(int argc, char** argv) {
     // the working directory changes below: the file's path must not depend on it
     std::string real;
     if (!basalt::platform::absolute_path(file, real)) {
-        basalt::log::error(kTag, "the path '%s' cannot be made absolute: give the path of a basalt_config.json", file.c_str());
+        basalt::log::error(kTag, "the path '%s' cannot be made absolute: give the path of an aether_config.json", file.c_str());
         return 2;
     }
     const std::string exe = basalt::platform::module_path();

@@ -2,6 +2,7 @@
 // tensor table and the experts layout (tools/convert/checkpoint_mistral5.py writes it).
 #pragma once
 
+#include "basalt/kernels/packed_dense.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
@@ -59,17 +60,32 @@ struct Geometry {
     }
 };
 
+/// The type number of a packed dense matrix (kernels/packed_dense.hpp).
+constexpr int kTypePackedDense = 64;
+
 struct TensorRef {
     std::string name;
     int type = 0;
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
     uint64_t offset = 0;             ///< absolute file offset
     uint64_t bytes = 0;
+    /// kTypePackedDense: the matrix's one or two parts, one under the other, as they follow each other from `offset`; no `data`.
+    std::vector<kernels::packed_dense::Matrix> packed{};
 };
+/// The `packed` list of a tensor's entry `t` into `r`, whose name, shape and bytes are set: rows, runs, bits, mid, unit and the
+/// levels as hex bytes for each part. False with `err` when the parts do not make up the tensor or product() does not take them.
+bool read_packed_dense(const core::Json& t, TensorRef& r, std::string& err);
 
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
-    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section; the bytes of an expert as the card holds it
+    /// Packed experts (kernels/packed_expert.hpp): each one's bytes, one after the other from `offset`. Empty: MXFP4 as released.
+    std::vector<uint64_t> packed_bytes{};
+    uint64_t ram_bytes(int n_expert) const {
+        uint64_t n = 0;
+        for (uint64_t b : packed_bytes) n += b;
+        return packed_bytes.empty() ? blob_bytes * (uint64_t) n_expert : n;
+    }
 };
 
 struct Pack {

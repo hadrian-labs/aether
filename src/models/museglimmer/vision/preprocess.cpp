@@ -137,10 +137,16 @@ bool read_geometry(const core::Json& kv, int text_width, float text_eps, Geometr
     g.theta = (float) num("rope.freq_base");
     g.proj_hidden = (int) num("projector_hidden_size");
     g.max_image_tokens = (int) num("max_image_tokens");
-    g.max_frame_tokens = (int) num("max_video_frame_tokens");
-    g.video_fps = num("video_fps");
-    g.video_max_frames = (int) num("video_max_frames");
-    const int ratio = (int) num("video_compression_ratio");
+    // a pack that names no video settings (Aether's) reads pictures only
+    g.video = kv.get(A + "max_video_frame_tokens") || kv.get(A + "video_fps") || kv.get(A + "video_max_frames") ||
+              kv.get(A + "video_compression_ratio");
+    int ratio = 1;
+    if (g.video) {
+        g.max_frame_tokens = (int) num("max_video_frame_tokens");
+        g.video_fps = num("video_fps");
+        g.video_max_frames = (int) num("video_max_frames");
+        ratio = (int) num("video_compression_ratio");
+    }
     for (g.video_pool = 1; (g.video_pool + 1) * (g.video_pool + 1) <= ratio; ++g.video_pool) {}
     const core::Json* f = kv.get(A + "full_attention_pattern");
     g.full = model::pack_json::bools(f);

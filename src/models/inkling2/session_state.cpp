@@ -266,6 +266,9 @@ bool Session::settle_hits() {
 // caches back (resume_trims): the caches give back the cells past what the prompt needs (never below the base), and the
 // RAM experts come back to the card while it has room. Any other resume leaves both as they are.
 bool Session::restart_positions(int64_t positions, int64_t at) {
+    if (m_.crowded() && m_.loaned() > 0 && !recall_loan(at)) return false;   // the loan's copies count first
+    if (!settle_hits()) return false;   // the lookups count where they were served, before copies move
+    if (!m_.make_way()) return false;
     const int64_t keep = kept_positions(positions, kv_step(), kv_step(), m_.context());
     if (at > 0 && !resume_trims(keep, backed_)) return true;
     if (!feed_heat()) return false;

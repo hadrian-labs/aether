@@ -129,7 +129,7 @@ void InklingModel::log_copy_change(const char* event, int64_t before, uint64_t t
     const int64_t after = card_copies();
     if (before == after && !always && !wedged()) return;
     size_t free_b = 0, total_b = 0;
-    const std::string free_mib = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess
+    const std::string free_mib = card_free(&free_b, &total_b) == cudaSuccess
         ? std::to_string(free_b / kMiB) : "unknown";
     const auto log = warning || wedged() ? basalt::log::warn : basalt::log::info;
     // which experts have a copy, paid or loaned, as one number: equal runs log equal sets
@@ -591,7 +591,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     const uint64_t clamp = image_lend_clamp(spare_ != 0, elastic_keep());
     const uint64_t want = bytes + image_lend_keep(held_free(clamp), room0, clamp);
     size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    card_free(&free_b, &total_b);
     if (has_spill_ && room0 < want && promoted() > 0) {
         const int64_t before = promoted();
         const int64_t before_total = card_copies();
@@ -604,7 +604,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
             err = "the expert copies could not go back to RAM for the image encoder";
             return false;
         }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        card_free(&free_b, &total_b);
     }
     for (size_t i = ranges_.size(); i-- > 0 && free_b < want;) {
         Range& r = ranges_[i];
@@ -620,7 +620,7 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
         }
         r.handle = 0;
         lent_ranges_.push_back({i, std::move(keep)});
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        card_free(&free_b, &total_b);
     }
     lend_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (free_b >= want) return true;

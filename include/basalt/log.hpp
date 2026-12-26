@@ -6,7 +6,8 @@
 //     warning:  <tag>: warning: <text>
 //     error:    <tag>: error: <text>
 //
-// `tag` is the line's source, "basalt <area>" ("basalt generate", "basalt load"). The format is printf's; the line
+// `tag` is the line's source, "basalt <area>" ("basalt generate", "basalt load"), written with the product's name
+// ("aether load", product.hpp) and read back as given. The format is printf's; the line
 // is built whole and written with one call, so lines from different threads do not interleave. `raw` writes text
 // as given (tables, progress redraws) and counts as info. tools/check_stderr_logging.sh keeps every other write to
 // stderr out of the engine sources.
@@ -18,6 +19,7 @@
 #include <utility>
 
 #include "basalt/platform/format_check.hpp"
+#include "basalt/product.hpp"
 
 namespace basalt::log {
 
@@ -53,7 +55,7 @@ inline std::string format(const char* fmt, std::va_list ap) {
 
 /// The line `<tag>: [warning: |error: ]<text>` without its newline.
 inline std::string line(Level level, const char* tag, const std::string& text) {
-    std::string out = tag;
+    std::string out = product::tag(tag);
     out += level == Level::warning ? ": warning: " : level == Level::error ? ": error: " : ": ";
     return out + text;
 }
@@ -117,7 +119,8 @@ struct Parsed {
     std::string text;
 };
 
-inline bool parse(const std::string& line, Parsed& out) {
+inline bool parse(const std::string& given, Parsed& out) {
+    const std::string line = product::code_line(given);
     if (line.compare(0, 6, "basalt") != 0) return false;
     for (const char* legacy : {"basalt error: ", "basalt warning: "}) {
         const std::string head = legacy;

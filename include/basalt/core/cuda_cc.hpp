@@ -43,11 +43,11 @@ inline std::string cuda_cc_dotted() { return std::to_string(kCudaCCMajor) + "." 
 inline std::string cuda_cc_package_hint(int major, int minor, int build_cc) {
     const int cc = major * 10 + minor;
     if (build_cc == 120 && cc == 121)
-        return "sm_121, an integrated Blackwell: this build is for sm_120 (discrete cards); use the arm64 package "
-               "(basalt-vX.Y.Z-linux-arm64 or -windows-arm64)";
+        return "sm_121, an integrated Blackwell: this build is for sm_120 (discrete cards); build Aether on this "
+               "machine from source (docs/arm64.md)";
     if (build_cc == 121 && cc == 120)
         return "sm_120, a discrete Blackwell: this build is for sm_121 (integrated Blackwell); use the x64 package "
-               "(basalt-vX.Y.Z-linux-x64 or -windows-x64)";
+               "(aether-vX.Y.Z-linux-x86_64-cuda13 or -win64-cuda13)";
     return {};
 }
 

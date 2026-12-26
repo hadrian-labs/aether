@@ -90,6 +90,7 @@ public:
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
+    bool room_command(int64_t& over_mib, int64_t& drafter_mib) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;

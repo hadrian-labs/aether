@@ -117,6 +117,9 @@ public:
     bool run_fetched(std::string& err);
     /// A slot's bytes for an expert of `layer`.
     static uint64_t slot_bytes(int64_t layer);
+    /// Whether a peer holds the expert: not an MXFP8 one of a layer that mixes formats (an Aether pack), whose NVFP4 experts
+    /// are all of one size and run on the peer's tiles. The main card and the CPU keep those.
+    static bool takes(int64_t layer, int64_t expert);
     void close();
     /// The device bytes `open` allocates besides the expert slots (buffers and kernel scratch), taken before the
     /// slots are sized from what is left.

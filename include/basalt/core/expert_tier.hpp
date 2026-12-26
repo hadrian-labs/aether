@@ -18,6 +18,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "basalt/core/packed_landing.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -56,6 +57,10 @@ struct ExpertTierSpec {
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
         bool has_per_expert() const { return !expert_bytes.empty(); }
+        /// Packed experts (kernels/packed_expert.hpp): each one's bytes in the file and in RAM, and its offset inside the layer.
+        /// `blob_bytes` and the types stay those of the unpacked expert, which is what the card holds. Empty: one form everywhere.
+        std::vector<uint64_t> packed_offset{}, packed_bytes{};
+        bool packed() const { return !packed_bytes.empty(); }
     };
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
@@ -434,6 +439,13 @@ public:
     /// split's two cards run one CPU worker budget).
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// The way of packed experts to the card; null when the experts have one form everywhere.
+    PackedLanding* landing() { return landing_.is_open() ? &landing_ : nullptr; }
+    /// Expert (layer, e)'s bytes in RAM and in the file.
+    uint64_t host_bytes_at(int layer, int e) const {
+        const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+        return el.packed() ? el.packed_bytes[(size_t) e] : blob_bytes_at(layer, e);
+    }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
@@ -553,9 +565,16 @@ private:
     }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
-    /// The layer's exact expert bytes: the sum of a v8 layer's per-expert sizes, else the slot size times the count.
+    /// The layer's exact expert bytes in RAM: the sum of a packed or a v8 layer's per-expert sizes, else the slot size times the count.
     uint64_t layer_bytes(int layer) const;
-    /// The blob's exact bytes, relative offset inside the layer, and absolute offset in the pack file.
+    /// Queues expert (layer, e)'s way from its RAM bytes `src` to `dst` on the card, unpacked there when it is packed.
+    /// `behind`: a packed one's bytes too cross only once the stream's earlier work is done (a promotion waiting for its gap).
+    cudaError_t to_card(uint8_t* dst, int layer, int e, const uint8_t* src, cudaStream_t stream, bool behind = false);
+    /// Every packed expert's flags against the bytes the pack gives it, which every reader's offsets rest on.
+    bool check_packed(std::string& err) const;
+    /// Whether packed experts can run here; opens their way to the card.
+    bool open_packed(uint64_t largest, std::string& err);
+    /// The blob's exact bytes on the card, relative offset inside the layer, and absolute offset in the pack file.
     uint64_t blob_bytes_at(int layer, int e) const;
     uint64_t blob_rel_off_at(int layer, int e) const;
     uint64_t blob_off_at(int layer, int e) const;
@@ -571,6 +590,8 @@ private:
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
+    /// Takes a claim back whose bytes could not be queued: the slot is empty again.
+    void drop_claim(const Pending& p);
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
@@ -764,6 +785,7 @@ private:
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
+    PackedLanding landing_;
     void init_sparse_down();
     bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);

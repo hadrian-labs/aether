@@ -206,6 +206,24 @@ int cache_size(Context& context) {
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+        // Windows grants one process up to about 1.1 GB less than a 16 GB card has free. Where that alone would leave some
+        // experts to the CPU, the plan goes by the card's own figure, with the same reserve.
+        if (size_t card_b = 0, card_total = 0; !tp_on && la.one_card && o.peer_device < 1 && !profile.empty() &&
+                                               basalt::core::gpu_mem_info_card(&card_b, &card_total) == cudaSuccess && card_b > free_b) {
+            const auto holds_all = [&](size_t f) {
+                const int64_t room = (int64_t) f - fixed;
+                const int r = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, room, (int64_t) expert_total_bytes, window_b,
+                                               (int64_t) peer_room_bytes);
+                return room - window_b(r) - (int64_t) basalt::core::pin_mapping_bytes(expert_total_bytes) >=
+                       (int64_t) expert_total_bytes + (64ll << 20);
+            };
+            if (!holds_all(free_b) && holds_all(card_b)) {
+                basalt::log::info("basalt generate", "every expert fits the card's %.2f GiB free, not the %.2f GiB Windows grants one "
+                                     "program: planned by the card", (double) card_b / 1073741824.0, (double) free_b / 1073741824.0);
+                basalt::core::planned_by_card().store(true, std::memory_order_relaxed);
+                free_b = card_b;
+            }
+        }
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
                                           (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
         o.window_rows = rows;

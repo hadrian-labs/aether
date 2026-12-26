@@ -73,7 +73,7 @@ struct Work {
 struct PromptBuffers;
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs, bool share);
 
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {

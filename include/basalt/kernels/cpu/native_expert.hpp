@@ -53,6 +53,9 @@ struct NativeFmt {
     /// mxfp4_512_sparse_down_rows from the FP32 h and not native_down_rows (which reads block rows); set by the owner of
     /// the blobs after permuting them (AVX-512 only).
     bool sparse_down = false;
+    /// true, with sparse_down: the blobs are packed experts (packed_expert.hpp), each of its own size; the sizes and offsets
+    /// above are the unpacked expert's. Behind packed::cpu_ok().
+    bool packed = false;
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for

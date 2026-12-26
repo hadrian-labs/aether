@@ -45,14 +45,14 @@
     "  --hardware         measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\n" \
     "                     host-to-device copy speed (the figures --community records), then exit; no model, no engine\n"
 #define BASALT_BENCH_HELP_ENGINE \
-    "  --model FILE       a .basalt model file\n" \
+    "  --model FILE       an .aether model file\n" \
     "  --config FILE      read the model, GPUs and engine flags from a single-model serve config (needs Python).\n" \
     "                     Command-line flags win. Cannot be used with --model, --community or --hardware\n" \
     "  --gpu A,B,..|all   the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n" \
     "                     --gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\n" \
-    "                     other --flag is an engine flag, passed on as given (same names as `basalt`; the engine\n" \
+    "                     other --flag is an engine flag, passed on as given (same names as `aether`; the engine\n" \
     "                     rejects a bad one at startup); --print-command shows the command and exits\n" \
-    "  --engine BIN       engine binary (default: basalt beside this program, else the build's)\n" \
+    "  --engine BIN       engine binary (default: aether beside this program, else the build's)\n" \
     "  --set \"F V ...\"    FLAG VALUE pairs that replace or add engine arguments (repeatable)\n" \
     "  --spec N           speculation window for the engine (--spec N, e.g. 7; also --spec after --); without it\n" \
     "                     the engine default (speculation with the pack drafter, window 8); --spec 0 is a\n" \

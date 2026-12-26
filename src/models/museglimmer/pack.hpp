@@ -28,6 +28,8 @@ struct Geometry {
     int image_token = -1;
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
+    int modules_mib = 256;                        ///< what a start plans for the kernels' modules and graphs, beside the card's spare
+    int chunk = 2048;                             ///< rows of a prompt chunk (kChunk, or what fits: fit_chunk)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
@@ -62,9 +64,10 @@ struct StqMat {
     int64_t rows = 0, K = 0;
     int rate_n = 0;
     uint64_t bytes = 0;
+    const uint16_t *su = nullptr, *sv = nullptr;   ///< an Aether pack keeps a layer's vectors together, behind its trellises
     const uint8_t* trellis() const { return blob; }
-    const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
-    const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
+    const uint16_t* suh() const { return su ? su : (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
+    const uint16_t* svh() const { return sv ? sv : (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
 };
 
 struct Pack {
@@ -73,6 +76,11 @@ struct Pack {
     std::map<std::string, TensorRef> tensors;
     bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
+    /// An Aether pack (HadrianLabs/Muse-Glimmer-1.5-30B-Aether): each layer's MLP is one STQ_PAIR1 blob (gate, up and down's
+    /// trellises, then their vectors), attn_q holds [q | gate] a head in NVFP4 planes, attn_k and attn_v are FP8 E4M3, the
+    /// norms are fp32 factors and the token embedding is Q8_0, read from RAM.
+    bool aether = false;
+    std::vector<int> aether_gu, aether_d;   ///< per layer: the STQ_PAIR1 types of gate and up, and of down
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
@@ -92,6 +100,9 @@ inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
 }
 
 constexpr int kTypeMxfp8 = 46;
+/// The card's spare when --vram-reserve-mib does not say (an Aether pack is made for a 16 GB card beside its drafter).
+constexpr int kAetherReserveMib = 256;
+constexpr int kTypeF8E4M3 = 44;   // an Aether pack's k and v
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 

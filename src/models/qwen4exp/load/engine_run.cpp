@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -238,6 +239,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
     basalt::core::PeerExperts::set_capacity(64 * 10);   // a wide window's peer entries (64 rows of 10 routed experts)
     basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode || tensor_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    basalt::prefill::Prefill::set_act_bits(o.prefill_act_bits);
     // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks.
     // TP=2 holds 100% of half-experts VRAM-resident on both GPUs (no peer streaming), so use 1024 (FP4_MIN_TOKENS)
     // to unlock the GPU-grouped TMA NVFP4 prefill kernel on every chunk >= 1024.
@@ -399,10 +401,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!layout_ok) {
             return fatal_start_error(err);
         }
+        // Aether 1.0 could also run NVFP4 experts stored rotated; read without the rotation they would give wrong answers.
+        if (const basalt::core::Json* rotated = model_file.meta().get("nvfp4_hadamard"); rotated != nullptr && rotated->is_number() && rotated->i64() != 0)
+            return fatal_start_error(o.model + ": its NVFP4 experts are stored rotated (nvfp4_hadamard), which this version does not read; Aether 1.0.4 does");
         // Every layer's formats must have GPU expert kernels and a prompt-path dequantizer, checked here, before
         // anything is allocated: an unsupported type would otherwise fail from inside the first verify window or leave
         // the prompt path's fp16 buffer unwritten.
         const auto& lay = basalt::kernels::cpu::expert_layout();
+        if (o.prefill_act_bits == 8) {
+            bool nvfp4 = false;
+            for (int64_t l = 0; l < (int64_t) lay.fmt.size() && !nvfp4; ++l)
+                for (int64_t e = 0; e < lay.n_expert && !nvfp4; ++e) nvfp4 = lay.gu_type(l, e) == GGML_TYPE_NVFP4;
+            if (nvfp4) basalt::log::info("basalt generate", "NVFP4 experts read prompts at 8 bits");
+        }
         auto is_exl3_fam = [](int t) {
             return basalt::kernels::cpu::exl3_supported(t) || basalt::kernels::cpu::stq_pair_supported(t);
         };
@@ -423,8 +434,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                 return fatal_start_error(msg);
             }
             if (lay.has_per_expert(l)) {
-                // v8: per-expert mixed rates in qwen4exp require all experts on that layer to be STQ-PAIR1
-                // (covered by exl3_expert_grouped_v8_dev) or uniform plain types matching the layer line.
+                // v8: per-expert mixed rates in qwen4exp support STQ-PAIR1, NVFP4 beside MXFP8 (2048 x 512; Aether's packs),
+                // or uniform plain types matching the layer line.
+                const bool mixed_fp4_mx8 = lay.is_per_expert_fp4_mx8(l) && f.n_embd == 2048 && f.n_ff == 512;
+                if (!mixed_fp4_mx8)
                 for (int64_t e = 0; e < lay.n_expert; ++e) {
                     const int gt = lay.gu_type(l, e), dt = lay.d_type(l, e), ut = lay.up_type(l, e);
                     if (exl3) {

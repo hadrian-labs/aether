@@ -831,6 +831,12 @@ private:
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     void* v8_descs_ = nullptr;    // Exl3ExpertDesc[n_layers * n_expert] for v8 per-expert PAIR1 layers (null when uniform)
+    // an Aether pack's layers of NVFP4 and MXFP8 experts: each expert's format, and the window's plan split in two
+    static constexpr int kMixedTiles = 4046;   ///< tile_type of such a layer
+    uint8_t* v8_is_mx8_d_ = nullptr;
+    unsigned long long *v8_fp4_ptr_ = nullptr, *v8_mx8_ptr_ = nullptr;
+    int32_t *v8_fp4_start_ = nullptr, *v8_fp4_counts_ = nullptr, *v8_fp4_dst_ = nullptr, *v8_fp4_tok_ = nullptr;
+    int32_t *v8_mx8_start_ = nullptr, *v8_mx8_counts_ = nullptr, *v8_mx8_dst_ = nullptr, *v8_mx8_tok_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     // head split: CUDA0 computes rows [0, hs_rows_), the peer the rest; hs_rows_ 0 means no split
     int hs_rows_ = 0, hs_dev_ = -1;

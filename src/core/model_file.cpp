@@ -306,13 +306,15 @@ std::string base_name(const std::string& path) {
     return at == std::string::npos ? path : path.substr(at + 1);
 }
 
-constexpr const char kFirstSuffix[] = "-01.basalt";
+/// How the first part of a pack in parts ends, "-01.aether" or "-01.basalt": both take kFirstSuffix bytes.
+constexpr size_t kFirstSuffix = sizeof "-01.aether" - 1;
+static_assert(kFirstSuffix == sizeof "-01.basalt" - 1);
 
 /// The path of part `index` (from 0) of the pack whose first part is `first`: its trailing -01 becomes -02, -03, ...
 std::string part_path_of(const std::string& first, uint32_t index) {
     char num[8];
     std::snprintf(num, sizeof num, "-%02u", (unsigned) (index + 1));
-    return first.substr(0, first.size() - (sizeof kFirstSuffix - 1)) + num + ".basalt";
+    return first.substr(0, first.size() - kFirstSuffix) + num + first.substr(first.size() - (sizeof ".aether" - 1));
 }
 
 bool read_head(const std::string& path, uint64_t& actual, std::vector<uint8_t>& head) {
@@ -336,13 +338,13 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     const std::string name = base_name(path);
     uint64_t actual = 0;
     if (!platform::file_size(path, actual)) { err = "cannot open " + path; return false; }
-    if (actual < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
+    if (actual < kHeaderBytes) { err = path + ": not an .aether or .basalt model file (too short)"; return false; }
     std::vector<uint8_t> head;
     if (!read_head(path, actual, head)) { err = "cannot read the header of " + path; return false; }
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
-    if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {
-        err = path + ": not a .basalt model file (bad magic)";
+    if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0 && std::memcmp(h.magic, "AETHERMF", 8) != 0) {  // Aether's packs: the same layout
+        err = path + ": not an .aether or .basalt model file (bad magic)";
         return false;
     }
     if (h.version != kModelVersion && h.version != kModelVersionV2) {
@@ -374,8 +376,8 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
     part_paths_.push_back(path);
     std::vector<uint64_t> part_bytes{h.file_bytes};
     if (n_parts > 1) {
-        const size_t suffix = sizeof kFirstSuffix - 1;
-        if (name.size() < suffix || name.compare(name.size() - suffix, suffix, kFirstSuffix) != 0) {
+        const std::string end = name.size() < kFirstSuffix ? "" : name.substr(name.size() - kFirstSuffix);
+        if (end != "-01.aether" && end != "-01.basalt") {
             err = name + ": not named -01";
             return false;
         }
@@ -580,7 +582,7 @@ bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::stri
     out.clear();
     Hc8Header h{};
     if (!read_range_at(r, 0, &h, sizeof h, err)) return false;
-    if (std::memcmp(h.magic, "BASALTH8", 8) != 0 || h.version != 1) { err = "hc8: bad magic or version in " + r.path; return false; }
+    if ((std::memcmp(h.magic, "BASALTH8", 8) != 0 && std::memcmp(h.magic, "AETHERH8", 8) != 0) || h.version != 1) { err = "hc8: bad magic or version in " + r.path; return false; }
     const uint64_t total = r.size();
     if (h.n_entries > 4096) { err = "hc8: implausible entry count"; return false; }
     std::vector<Hc8Entry> entries(h.n_entries);

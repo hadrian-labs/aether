@@ -154,6 +154,7 @@ public:
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
+    bool card_room(int64_t& over, int64_t& drafter) override { return m_.card_room(over, drafter); }
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
@@ -202,10 +203,10 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : g_.chunk; }
     int prefill_beside_rows() const override { return 1; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    int64_t checkpoint_lag_rows() const override { return g_.chunk; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 

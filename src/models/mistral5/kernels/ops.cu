@@ -108,6 +108,14 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
+__global__ void put_rows_kernel(float* __restrict__ out, const float* __restrict__ src, const int32_t* __restrict__ pair,
+                                int width) {
+    const int i = blockIdx.x;
+    float* const o = out + (int64_t) pair[i] * width;
+    const float* const s = src + (int64_t) i * width;
+    for (int j = threadIdx.x; j < width; j += blockDim.x) o[j] = s[j];
+}
+
 template <bool Full>
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
@@ -779,6 +787,12 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     bk::launch_pdl(relu2_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, x, y, n, cap);
     check("relu2");
+}
+
+void put_rows(float* out, const float* src, const int32_t* pair, int n, int width, void* stream) {
+    if (n <= 0) return;
+    put_rows_kernel<<<(unsigned) n, 256, 0, (cudaStream_t) stream>>>(out, src, pair, width);
+    check("put_rows");
 }
 
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,

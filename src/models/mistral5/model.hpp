@@ -17,7 +17,9 @@
 #include "models/mistral5/tp_worker.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -39,11 +41,22 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 matrix (type 46) [rows][K] on the card. Or a packed one as the pack holds it: `packed`, its one or two
+/// `parts`, and no `w`; the windows multiply it as it is, a prompt chunk unpacks it first (PromptPath::unpacked).
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
+    const kernels::packed_dense::Matrix* packed = nullptr;
+    int parts = 0;
+    const uint8_t* data() const { return packed ? packed[0].data : w; }
+    /// The bytes of `rows` rows (of a packed matrix, whose rows do not lie one after another: their share of all).
+    uint64_t bytes() const {
+        if (!packed) return (uint64_t) rows * (uint64_t) (K / 128) * 132;
+        uint64_t n = 0, all = 0;
+        for (int i = 0; i < parts; ++i) n += kernels::packed_dense::bytes(packed[i].rows, packed[i].runs, packed[i].bits), all += (uint64_t) packed[i].rows;
+        return n * (uint64_t) rows / all;
+    }
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -129,6 +142,8 @@ public:
     const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
     /// mx_vhead's scratch on one card, which the slots' windows share (the tensor pair's sessions hold their own).
     void* vhead_scratch() const { return vhead_scr_; }
+    /// Room for the largest packed dense matrix as MXFP8, which a prompt's products share; null when none stays packed.
+    uint8_t* unpack_room() const { return unpack_room_; }
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
@@ -206,6 +221,7 @@ private:
 
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
+    bool packed_mx8(const TensorRef& t, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
     bool ports(const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
@@ -285,6 +301,12 @@ private:
     const float* readout_[2] = {};
     const float* output_norm_[2] = {};
     uint64_t weight_bytes_ = 0;
+    struct PackedDense {
+        std::array<kernels::packed_dense::Matrix, 2> part;
+        int parts = 0;
+    };
+    std::deque<PackedDense> packed_;   // the blocks' Mx8 point into it
+    uint8_t* unpack_room_ = nullptr;
     KvFmt kv_ = KvFmt::Fp8;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
@@ -340,6 +362,12 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot);
+/// What packed experts' way to the card (core::PackedLanding) takes there; 0 for a pack of MXFP4 experts.
+uint64_t landing_bytes(const std::vector<ExpertLayer>& experts);
+/// The card bytes of the room a prompt unpacks a packed dense matrix into; 0 for a pack without them.
+uint64_t unpack_room_bytes(const Pack& pack);
+bool has_packed_dense(const Pack& pack);
+inline constexpr const char* kPackedOneCard = "packed weights run on one card: --gpu N, without --gpu-mode";
 /// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
 /// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
 /// expert slots the tier opens with (or the `expert_cache` the user gave).

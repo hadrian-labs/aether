@@ -1,6 +1,7 @@
 // src/models/museglimmer/vision/encoder.cpp - see encoder.hpp.
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
@@ -22,9 +23,10 @@ namespace {
 
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46;
 constexpr int kPatchRow = 2 * 3 * 14 * 14;
-constexpr int kChunk = 2048;                    // rows of a product's chunk
+constexpr int kChunk = 256;                      // rows of a product's chunk
+constexpr int kMinCells = 256;                   // the fewest a picture is cut down to on a card short of memory
 constexpr int kWindow = 32;                      // patches a window side
-constexpr uint64_t kCublasWorkspace = 32ull << 20;
+constexpr uint64_t kCublasWorkspace = 8ull << 20;
 
 uint64_t align(uint64_t v) { return (v + 255) & ~255ull; }
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (K / 128) * 132; }
@@ -59,8 +61,8 @@ struct Slices {
 struct ImageEncoder::Impl {
     Geometry g;
     Slices ls{};
-    // the globals' offsets
-    uint64_t g_patch = 0, g_pos = 0, g_pre_w = 0, g_pre_b = 0, g_post_w = 0, g_post_b = 0, g_fc1 = 0, g_fc2 = 0, g_proj = 0,
+    // the globals' offsets: the tower's own first, [0, g_tower), then the adapter's and the projection's
+    uint64_t g_tower = 0, g_patch = 0, g_pos = 0, g_pre_w = 0, g_pre_b = 0, g_post_w = 0, g_post_b = 0, g_fc1 = 0, g_fc2 = 0, g_proj = 0,
              g_bytes = 0;
     std::vector<float> up_scale;   // each layer's fc1 tensor scale
     uint8_t* host = nullptr;       // page-locked: globals, then every layer
@@ -77,14 +79,15 @@ struct ImageEncoder::Impl {
 
     struct Region {
         uint8_t *globals, *layer[2];
-        uint16_t* fc1w;          // [F][W] bf16
+        uint16_t* fc1w;          // [F][W] bf16, in big1: q, k and v are read by then
+        uint8_t* after;          // after the last layer, over layer[]: the adapter's or the projection's matrix
         float* x;                // [n][W]
         uint8_t* big1;           // q, k, v fp16 [3][n][W]; the patch rows; the shuffled rows; the projection
         uint8_t* big2;           // the attention's rows fp32 [n][W]; the raster embedding; the adapter's products
         float* cbuf;             // [kChunk][max(3W, F)]
         uint8_t* act;            // MXFP8 planes [kChunk][max(W, F)]
         uint16_t* hb;            // [kChunk][max(W, F)] bf16
-        uint8_t* rgb;            // two frames
+        uint8_t* rgb;            // the picture (a video's two frames)
         int32_t* order;          // [n] the window order's raster patches
         int32_t* at;             // [n] each raster patch's place in it
         AttnBlock* blocks;       // window blocks, then frame blocks
@@ -93,7 +96,6 @@ struct ImageEncoder::Impl {
         int32_t* blk_off;        // [2]
         void* ws;
         uint64_t bytes;
-        uint64_t big1_bytes, big2_bytes;
     };
     static int max_blocks(int n) { return n / 64 + 2 * (n / (kWindow * kWindow) + 2) + n / kWindow + 64; }
     Region carve(uint8_t* at, int n) const {
@@ -105,21 +107,20 @@ struct ImageEncoder::Impl {
             return p;
         };
         const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, m = n / 4;
-        r.globals = take(g_bytes);
-        r.layer[0] = take(ls.bytes);
-        r.layer[1] = take(ls.bytes);
-        r.fc1w = (uint16_t*) take((uint64_t) F * W * 2);
+        r.globals = take(g_tower);
+        r.after = take(std::max({2 * align(ls.bytes), (uint64_t) P * 4 * W * 2, (uint64_t) P * P * 2, (uint64_t) E * P * 2}));
+        r.layer[0] = r.after;
+        r.layer[1] = at ? r.layer[0] + align(ls.bytes) : nullptr;
         r.x = (float*) take((uint64_t) n * W * 4);
-        r.big1_bytes = std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
-                                 (uint64_t) m * 4 * W * 2});
-        r.big1 = take(r.big1_bytes);
-        r.big2_bytes = std::max({(uint64_t) n * W * 4, (uint64_t) m * P * 4});
-        r.big2 = take(r.big2_bytes);
+        r.big1 = take(std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
+                                (uint64_t) m * 4 * W * 2, (uint64_t) F * W * 2}));
+        r.fc1w = (uint16_t*) r.big1;
+        r.big2 = take(std::max((uint64_t) n * W * 4, (uint64_t) m * P * 4));
         const int wide = std::max(3 * W, F);
         r.cbuf = (float*) take((uint64_t) kChunk * wide * 4);
         r.act = take(mx::act_bytes(kChunk, std::max(W, F)));
         r.hb = (uint16_t*) take((uint64_t) kChunk * std::max(W, F) * 2);
-        r.rgb = take((uint64_t) 2 * n * 14 * 14 * 3);
+        r.rgb = take((uint64_t) (g.video ? 2 : 1) * n * 14 * 14 * 3);
         r.order = (int32_t*) take((uint64_t) n * 4);
         r.at = (int32_t*) take((uint64_t) n * 4);
         r.blocks = (AttnBlock*) take((uint64_t) 2 * max_blocks(n) * sizeof(AttnBlock));
@@ -166,7 +167,7 @@ struct ImageEncoder::Impl {
         }
         region_patches = n;
         const Region r = carve(base, n);
-        return cuda_ok(cudaMemcpyAsync(r.globals, host, g_bytes, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
+        return cuda_ok(cudaMemcpyAsync(r.globals, host, g_tower, cudaMemcpyHostToDevice, s), "the encoder's weights", err) &&
                cuda_ok(cudaMemcpyAsync(r.inv, inv_freq, sizeof inv_freq, cudaMemcpyHostToDevice, s), "the encoder's tables", err) &&
                cuda_ok(cudaStreamSynchronize(s), "the encoder's weights", err);
     }
@@ -221,6 +222,7 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     uint64_t o = 0;
     for (Want& w : globals) {
         m.*w.at = o;
+        if (w.at == &I::g_fc1) m.g_tower = o;
         o += align(w.widen ? w.bytes * 2 : w.bytes);
     }
     m.g_bytes = o;
@@ -358,7 +360,16 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     src.h = img.h;
     src.px = std::move(img.rgb);
     composite_white(src, alpha);
-    const ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
+    // the picture at its own size or, on a card short of memory, at the largest one its region has room for
+    ImagePlan p = plan_image(src.w, src.h, impl_->g.max_image_tokens);
+    const int full = p.cells();
+    while (full <= impl_->g.max_image_tokens && !impl_->open(p.patches(), err)) {
+        const ImagePlan less = plan_image(src.w, src.h, std::max(kMinCells, p.cells() * 7 / 8));
+        if (p.cells() <= kMinCells || less.cells() >= p.cells()) return false;
+        p = less;
+    }
+    if (p.cells() < full)
+        basalt::log::info("basalt museglimmer", "a picture of %d tokens read at %d (the card is short of memory for more)", full, p.cells());
     const Rgb pic = resize_lanczos(src, p.w(), p.h());
     if (!run(pic, nullptr, 1, rows, err)) return false;
     w = p.w();
@@ -558,6 +569,11 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         // ln_post, the pool x pool average and the 2 x 2 shuffle (raster order again), then gelu(fc2(gelu(fc1 x))), the
         // projection, its RMS norm
         uint16_t* sh = (uint16_t*) r.big1;
+        // (the three matrices one after the other where the layers were)
+        const auto matrix = [&](uint64_t off, uint64_t bytes) {
+            ok = ok && cuda_ok(cudaMemcpyAsync(r.after, m.host + off, bytes, cudaMemcpyHostToDevice, s), "the adapter's weights", err);
+            return (const void*) r.after;
+        };
         launch_post_pool_shuffle(r.x, r.at, (const float*) (G0 + m.g_post_w), (const float*) (G0 + m.g_post_b), gh, gw, pool, W,
                                  g.eps, sh, s);
         if (shuffled) {
@@ -572,12 +588,12 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         }
         float* a1 = (float*) r.big2;
         uint16_t* h1 = (uint16_t*) r.x;
-        linear(sh, G0 + m.g_fc1, a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(sh, matrix(m.g_fc1, (uint64_t) P * 4 * W * 2), a1, nm, 4 * W, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
-        linear(h1, G0 + m.g_fc2, a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, matrix(m.g_fc2, (uint64_t) P * P * 2), a1, nm, P, P, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_gelu_bf16(a1, h1, (int64_t) nm * P, s);
         float* y = (float*) r.big1;
-        linear(h1, G0 + m.g_proj, y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
+        linear(h1, matrix(m.g_proj, (uint64_t) E * P * 2), y, nm, P, E, CUDA_R_16BF, CUDA_R_16BF, 1.f);
         if (ok) launch_rms(y, nm, E, g.text_eps, s);
         out.resize((size_t) nm * E);
         ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err);

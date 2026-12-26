@@ -661,10 +661,24 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
         return slot;
     }
     if (home) pieces(ram_[(size_t) layer] + (size_t) place * slot_stride, dst, home_bytes, cudaMemcpyDeviceToHost);
-    pieces(dst, src, bytes, cudaMemcpyHostToDevice);
+    if (landing_.is_open()) {
+        if (to_card(dst, layer, e, src, stream) != cudaSuccess) {   // (left pending: the window's check ends on it)
+            drop_claim({layer, e, slot, ev, -1, -1});
+            return -1;
+        }
+    } else {
+        pieces(dst, src, bytes, cudaMemcpyHostToDevice);
+    }
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
     return slot;
+}
+
+// The slot of a claim whose bytes never came: empty, and the expert stays where it was.
+void ExpertTier::drop_claim(const Pending& p) {
+    owner_[(size_t) p.slot] = -1;
+    busy_[(size_t) p.slot] = 0;
+    free_events_.push_back(p.event);
 }
 
 void ExpertTier::mark_gap(cudaStream_t main) {
@@ -725,6 +739,16 @@ void ExpertTier::issue(int layer, int pieces) {
     // and a 4-byte memset of its own. `budget` is the pieces this call may issue (the window's gap or all of them).
     const auto drain = [&](Queued& q, int budget) {
         if (q.off >= q.bytes || budget <= 0) return 0;
+        if (landing_.is_open()) {   // whole: an expert is unpacked at once (and replaces no home)
+            q.off = q.bytes;
+            if (to_card(q.dst, q.p.layer, q.p.expert, q.src, copy_stream_, /*behind=*/true) == cudaSuccess) {
+                cudaEventRecord(events_[(size_t) q.p.event], copy_stream_);
+                pending_.push_back(q.p);
+            } else {
+                drop_claim(q.p);
+            }
+            return (int) ((host_bytes_at(q.p.layer, q.p.expert) + P - 1) / P);
+        }
         if (q.home_to && q.off == 0) {
             out(q);
             cudaStreamWaitEvent(copy_stream_, out_events_[(size_t) q.p.event], 0);
@@ -910,7 +934,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     waited_scratch = true;
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
-                cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
+                if (to_card(dst, layer, lk.experts[i], lk.host[i], fetch_stream_) != cudaSuccess && landing_.is_open()) continue;   // the CPU keeps it
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;

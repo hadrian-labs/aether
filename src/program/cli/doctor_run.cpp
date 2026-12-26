@@ -3,6 +3,7 @@
 #include "doctor.hpp"
 #include "serve.hpp"
 
+#include "basalt/product.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/cublas_library.hpp"
 #include "basalt/platform/dynlib.hpp"
@@ -115,7 +116,7 @@ bool run_checks(const char* tag, const std::string& exe, const std::string& root
     }
     // The Python half writes its own lines in the same form; 0 is no problem, kPythonProblems is problems it has named,
     // anything else that it did not run to the end.
-    std::vector<std::string> py = {sa.python, "-m", "serve.doctor", "--tag", tag};
+    std::vector<std::string> py = {sa.python, "-m", "serve.doctor", "--tag", basalt::product::tag(tag)};
     if (quiet) py.push_back("--quiet");
     py.insert(py.end(), {"--engine-bin", exe});
     py.insert(py.end(), sa.args.begin(), sa.args.end());
@@ -144,7 +145,7 @@ int doctor_json(const std::string& exe, const std::string& root, const ServerArg
     if (r.queried) r = machine_report();
     else add_ram(r);
     for (const std::string& p : sa.problems) r.findings.push_back({true, p, false, "arguments"});
-    std::vector<std::string> py = {sa.python, "-m", "serve.doctor", "--tag", "basalt doctor", "--json",
+    std::vector<std::string> py = {sa.python, "-m", "serve.doctor", "--tag", basalt::product::tag("basalt doctor"), "--json",
                                    "--machine", machine_json(r), "--engine-bin", exe};
     py.insert(py.end(), sa.args.begin(), sa.args.end());
     const int code = basalt::platform::spawn_and_wait(py);
@@ -190,7 +191,7 @@ int doctor_subcommand(int argc, char** argv) {
     if (says(sa.args, "--json")) return doctor_json(exe, root, sa);
     const bool ok = run_checks("basalt doctor", exe, root, sa, /*quiet=*/false);
     if (ok) basalt::log::info("basalt doctor", "no problems found");
-    else basalt::log::error("basalt doctor", "a problem above stops `basalt serve`");
+    else basalt::log::error("basalt doctor", "a problem above stops `aether serve`");
     return ok ? 0 : 1;
 }
 

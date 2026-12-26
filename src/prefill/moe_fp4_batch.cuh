@@ -174,13 +174,14 @@ __global__ __launch_bounds__(kThreads, 2) void batch_gemm_kernel(const BatchGemm
 }
 
 // Single-pass BF16 -> FP4 quantizer for cols = 640 or 512 (NBL = 2 or 1): reads each row once into registers (half the traffic of FP32
-// and no second global load), placing tiles directly at tile_off[lo] for rows [bounds[0], bounds[n]).
-template <int kCols>
+// and no second global load), placing tiles directly at tile_off[lo] for rows [bounds[0], bounds[n]).  TWO: quantize's two terms,
+// where a scale too small to invert reads as zero.
+template <int kCols, bool TWO = false>
 __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ bounds,
                                          const int32_t* __restrict__ tile_off, int n, uint8_t* __restrict__ a4,
                                          float* __restrict__ gs, float* __restrict__ amax_out = nullptr,
                                          const float* __restrict__ amax_in = nullptr) {
-    constexpr int kNb = kCols / 16, kNkt = kCols / kKTile, kNbl = (kNb + 31) / 32;
+    constexpr int kNb = kCols / 16, kTerms = TWO ? 2 : 1, kNkt = kCols / kKTile * kTerms, kNbl = (kNb + 31) / 32;
     const int64_t r0 = bounds[0], r1 = bounds[n];
     const int lane = threadIdx.x & 31;
     const int64_t warp_id = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -227,7 +228,11 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
         if (amax_in != nullptr) amax = amax_in[r];   // the full row's, both ranks'
         const float g = amax * (1.0f / (6.0f * 448.0f));
         if (lane == 0) gs[pos] = g;
-        const float inv_g = amax > 0.0f ? 1.0f / g : 0.0f;
+        const auto inverse = [](float v) {
+            const float i = v > 0.0f ? 1.0f / v : 0.0f;
+            return TWO && !isfinite(i) ? 0.0f : i;
+        };
+        const float inv_g = amax > 0.0f ? inverse(g) : 0.0f;
         uint8_t* tbase = a4 + tile * ((int64_t) kNkt * kAStage);
 #pragma unroll
         for (int i = 0; i < kNbl; ++i) {
@@ -235,13 +240,22 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
             if (b >= kNb) continue;
             const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(bm[i] * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
             const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-            const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
+            const float inv = sd > 0.0f ? inverse(sd * g) : 0.0f;
             uint32_t w[2];
             e2m1_block(xv[i], inv, w);
-            const int kt = b / 8, lb = (b % 8) * 8;
+            const int kt = b / 8 * kTerms, lb = (b % 8) * 8;
             uint8_t* ktp = tbase + (int64_t) kt * kAStage;
             *(uint2*) (ktp + rr * 64 + swz(rr, lb)) = make_uint2(w[0], w[1]);
             ktp[kACodeBytes + rr * 8 + (b % 8)] = (uint8_t) sb;
+            if constexpr (TWO) {
+                const float m2 = e2m1_residual(xv[i], w, sd * g);
+                const __nv_fp8_storage_t sb2 = __nv_cvt_float_to_fp8(m2 * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+                const float sd2_g = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb2, __NV_E4M3))) * g;
+                e2m1_block(xv[i], inverse(sd2_g), w);
+                ktp += kAStage;
+                *(uint2*) (ktp + rr * 64 + swz(rr, lb)) = make_uint2(w[0], w[1]);
+                ktp[kACodeBytes + rr * 8 + (b % 8)] = (uint8_t) sb2;
+            }
         }
     }
 }

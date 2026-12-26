@@ -280,6 +280,14 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line == "ROOM") {   // between requests: does the model still fit the card beside the other programs
+        int64_t over = 0, drafter = 0;
+        if (batch_on()) std::printf("ERR ROOM: not while batch slots are decoding\n");
+        else if (!room_command(over, drafter)) std::printf("ERR ROOM: not for this model\n");
+        else std::printf("ROOM %lld %lld\n", (long long) over, (long long) drafter);
+        std::fflush(stdout);
+        return Flow::next;
+    }
     if (line == "CACHE CLEAR") {   // between requests and windows: nothing in flight holds a parked conversation
         clear_conversation_cache();
         return Flow::next;

@@ -17,6 +17,13 @@ constexpr int kTypeBF16 = 30;
 
 float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::string& err) {
     const TensorRef* t = pack_.find(name);
+    if (t && pack_.aether && t->type == 0 /* F32 */ && t->bytes == (uint64_t) n * 4) {
+        std::vector<float> f((size_t) n);
+        float* p = platform::pread_all(fd_, f.data(), t->bytes, t->offset) ? (float*) device_buf(t->bytes) : nullptr;
+        if (p && core::device_copy(p, f.data(), t->bytes, cudaMemcpyHostToDevice) == cudaSuccess) return p;
+        err = "cannot load " + name;
+        return nullptr;
+    }
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) n * 2) {
         err = name + (t ? " is not BF16 of " + std::to_string(n) + " values" : " is missing");
         return nullptr;
@@ -42,6 +49,32 @@ float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::st
 const uint16_t* MuseGlimmerModel::bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
                                                  std::string& err) {
     const TensorRef* t = pack_.find(name);
+    constexpr int kQ8_0 = 8;
+    const bool q8 = pack_.aether && name.ends_with("_conv.weight");   // stored and read as Q8_0; all others as BF16
+    if (q8 && !(t && t->type == kQ8_0 && cols % 32 == 0 && t->bytes == (uint64_t) rows * (cols / 32) * 34)) {
+        err = name + (t ? " is not Q8_0 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
+        return nullptr;
+    }
+    if (q8 && t && t->type == kQ8_0 && cols % 32 == 0 && t->bytes == (uint64_t) rows * (cols / 32) * 34) {
+        // an Aether pack's convolutions, Q8_0 blocks (an fp16 scale, 32 codes): the same bytes in window_gemm's Q8 planes
+        std::vector<uint8_t> raw((size_t) t->bytes), planes((size_t) t->bytes);
+        if (!platform::pread_all(fd_, raw.data(), t->bytes, t->offset)) {
+            err = "cannot read " + name;
+            return nullptr;
+        }
+        const size_t blocks = (size_t) (rows * cols / 32);
+        for (size_t b = 0; b < blocks; ++b) {
+            std::memcpy(planes.data() + b * 32, raw.data() + b * 34 + 2, 32);
+            std::memcpy(planes.data() + blocks * 32 + b * 2, raw.data() + b * 34, 2);
+        }
+        void* p = device_buf(t->bytes);
+        if (!p || core::device_copy(p, planes.data(), t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "out of device memory loading " + name;
+            return nullptr;
+        }
+        weight_bytes_ += t->bytes;
+        return static_cast<const uint16_t*>(p);
+    }
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * cols * 2 || t->shape.size() != 2 || (int64_t) t->shape[0] != cols ||
         (int64_t) t->shape[1] != rows) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(cols) + "]" : " is missing");
@@ -68,6 +101,7 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
     const DraftGeometry& d = g.draft;
     auto w = std::make_unique<DraftWeights>();
     w->g = d;
+    w->conv_q8 = pack_.aether;
     const uint64_t before = weight_bytes_;
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd, dyn = 4 * E / d.conv_group;
     for (int j = 0; j < kTaps; ++j)

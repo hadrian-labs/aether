@@ -346,7 +346,7 @@ std::string default_beside(const std::string& self, const std::string& name, con
 }
 
 std::string default_engine(const std::string& self, const std::string& built) {
-    return default_beside(self, "basalt", built);
+    return default_beside(self, "aether", built);
 }
 
 std::string default_fixtures(const std::string& root, const std::string& built) {

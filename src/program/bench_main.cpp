@@ -9,7 +9,7 @@
 namespace {
 
 // The device the hardware measurements run through follows the same rule.
-std::string device_default() { return default_beside(basalt::platform::module_path(), "basalt-device", BASALT_BENCH_DEVICE); }
+std::string device_default() { return default_beside(basalt::platform::module_path(), "aether-device", BASALT_BENCH_DEVICE); }
 
 Hardware measure_hardware() {
     Hardware h;

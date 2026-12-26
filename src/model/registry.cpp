@@ -61,7 +61,7 @@ std::string unavailable_architecture(const std::string& arch) {
         for (const std::string& m : built) held += (held.empty() ? "" : ";") + m;
         for (const std::string& m : known)
             if (m == arch || contains(built, m)) rebuild += (rebuild.empty() ? "" : ";") + m;
-        return "architecture is '" + arch + "', a Basalt model this build left out (built with BASALT_MODELS=" + held +
+        return "architecture is '" + arch + "', an Aether model this build left out (built with BASALT_MODELS=" + held +
                "); rebuild with cmake -DBASALT_MODELS=\"" + rebuild + "\" to load it";
     }
     std::string registered;

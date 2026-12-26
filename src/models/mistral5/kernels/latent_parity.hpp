@@ -6,6 +6,27 @@
 
 namespace basalt::models::mistral5::kernel_test {
 
+// The processor's rows land on their own pairs, bit for bit, and no other row changes.
+inline bool test_put_rows() {
+    constexpr int P = 90, N = 37, L = 768;
+    const auto was = seeded_uniform((size_t) P * L, -1, 1, 21), src = seeded_uniform((size_t) N * L, -1, 1, 22);
+    std::vector<int32_t> pair(N);
+    for (int i = 0; i < N; ++i) pair[(size_t) i] = (i * 53 + 11) % P;   // distinct: 53 and 90 share no factor
+    float *d_out = dev(was), *h_src = nullptr;
+    int32_t* h_pair = nullptr;
+    if (cudaHostAlloc((void**) &h_src, src.size() * 4, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_pair, pair.size() * 4, cudaHostAllocDefault) != cudaSuccess)
+        return false;
+    std::copy(src.begin(), src.end(), h_src);
+    std::copy(pair.begin(), pair.end(), h_pair);
+    put_rows(d_out, h_src, h_pair, N, L, nullptr);
+    auto want = was;
+    for (int i = 0; i < N; ++i) std::copy_n(src.data() + (size_t) i * L, L, want.data() + (size_t) pair[(size_t) i] * L);
+    const bool ok = std::memcmp(host(d_out, want.size()).data(), want.data(), want.size() * sizeof(float)) == 0;
+    cudaFree(d_out), cudaFreeHost(h_src), cudaFreeHost(h_pair);
+    return ok;
+}
+
 inline bool test_latent_combine() {
     constexpr int R = 5, K = 10, L = 768;
     constexpr float eps = 1e-5f;

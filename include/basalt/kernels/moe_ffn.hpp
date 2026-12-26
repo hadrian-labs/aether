@@ -63,6 +63,18 @@ struct TilePlan {
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
 
+/// The two halves of a layer whose experts are NVFP4 and MXFP8 (an Aether pack): `in`'s groups, each to the plan of its
+/// expert's format (is_mx8 [n_expert]), written on the device. Every entry keeps its place in the window's rows.
+struct SplitPlanOut {
+    unsigned long long* ptr = nullptr;
+    int32_t* start = nullptr;
+    int32_t* counts = nullptr;
+    int32_t* dst = nullptr;
+    int32_t* tok = nullptr;
+};
+void split_tile_plan(const TilePlan& in, const int32_t* ids, const uint8_t* is_mx8, int n_expert,
+                     const SplitPlanOut& fp4_out, const SplitPlanOut& mx8_out, void* stream);
+
 
 /// The peer tier's tile products: a layer whose layout is NVFP4 or MXFP8 (gate, up and down one type, the SwiGLU as the
 /// layout names it) at a width the launcher is built for takes them in place of native_expert_grouped. The activations

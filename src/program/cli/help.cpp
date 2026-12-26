@@ -1,11 +1,12 @@
 #include "help.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/product.hpp"
 
 namespace basalt::program::cli {
 
 void usage() {
-    basalt::log::raw_text("basalt serve --config FILE [--python PY] [server args...]\n"
+    basalt::log::raw_text(basalt::product::text("basalt serve --config FILE [--python PY] [server args...]\n"
                  "basalt serve MODEL.basalt [--python PY] [server args...]\n"
                  "    runs the Python server (serve/) over this binary: the server reads its options and the engine flags\n"
                  "    from the config file and the command line (the model is the config's or MODEL.basalt, which stands\n"
@@ -28,7 +29,7 @@ void usage() {
                  "basalt --model FILE.basalt --tokens \"1,2,3\" [options]\n"
                  "\n"
 #include "flag_help.inc"
-    );
+    ));
 }
 
 }  // namespace basalt::program::cli

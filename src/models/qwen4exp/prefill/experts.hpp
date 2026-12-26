@@ -27,7 +27,10 @@ struct Prefill::Run::Chunk::Experts {
     bool execute();
     bool fused();
     bool fp4_fused();
+    /// The device addresses of a batch's or group's n blobs, written to `table`, for two-term activations (else null)
+    const unsigned long long* fp4_blobs(const uint8_t* const* blob, int n, unsigned long long* table);
     bool mx8_flat();
+    bool mixed_v8_flat();
     bool finish();
     bool wait_issued(size_t k) { return chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
@@ -94,9 +97,23 @@ struct Prefill::Run::Chunk::Experts {
     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
-    const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
-    const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-    const int mmq_ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;   // the up rows' type
+    // a layer of NVFP4 and MXFP8 experts (an Aether pack): the NVFP4 ones run as an NVFP4 layer's, the MXFP8 ones as an
+    // MXFP8 layer's, into the same rows
+    const bool mixed_v8_l = mmq_plan().mixed_v8_any && mmq_plan().mixed_v8[(size_t) l];
+    const int mmq_gt = mixed_v8_l ? GGML_TYPE_NVFP4 : lay.native ? lay.fmt[(size_t) l].gu_type : 42;
+    const int mmq_dt = mixed_v8_l ? GGML_TYPE_NVFP4 : lay.native ? lay.fmt[(size_t) l].d_type : 42;
+    const int mmq_ut = mixed_v8_l ? GGML_TYPE_NVFP4 : lay.native ? lay.fmt[(size_t) l].up_type : 42;   // the up rows' type
+    basalt::kernels::cpu::NativeFmt mixed_format(int type) const {
+        basalt::kernels::cpu::NativeFmt f;
+        std::string ferr;
+        if (mixed_v8_l) (void) basalt::kernels::cpu::native_fmt(type, type, N, FF, f, ferr, lay.fmt[(size_t) l].swiglu_limit, type);
+        return f;
+    }
+    const basalt::kernels::cpu::NativeFmt mixed_fp4 = mixed_format(GGML_TYPE_NVFP4), mixed_mx8 = mixed_format(GGML_TYPE_MXFP8);
+    /// The format of the layer's experts: of its MXFP8 ones (`mx8`) or its NVFP4 ones in a layer of both.
+    const basalt::kernels::cpu::NativeFmt& format_of(bool mx8) const {
+        return !mixed_v8_l ? lay.fmt[(size_t) l] : mx8 ? mixed_mx8 : mixed_fp4;
+    }
     mmq::SwigluForm scale_form() const {
         mmq::SwigluForm form;
         form.scale_gu = mmq_gt == GGML_TYPE_NVFP4;
@@ -105,18 +122,19 @@ struct Prefill::Run::Chunk::Experts {
     }
     // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
-                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
-    const bool fused_nat = use_mmq && stream_all && lay.native &&
+                       format_of(false).tail != 0 && T >= FP4_MIN_TOKENS;
+    const bool fused_nat = !mixed_v8_l && use_mmq && stream_all && lay.native &&
                            fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
                                                    lay.fmt[(size_t) l].n_ff);
     const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
-    const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
+    const bool fp4_fused_l = !mixed_v8_l && fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
     // MXFP8 experts: the FP8 block-scaled tensor cores at every chunk size, read in place from the blobs
     // (expert_mx8.cpp); the streamed walk's layers grouped on the GPU with no host sync, like the flat NVFP4 path
-    const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
+    const bool mx8_l = !mixed_v8_l && mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
+    const bool mixed_v8_flat_l = mixed_v8_l && fp4_l && stream_all && !ppc && fp4_fused_layout((size_t) m.T, m.src != nullptr);
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU results form the last rows_cpu rows of Dm.
     std::vector<char> on_cpu;
@@ -208,6 +226,14 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::mmq_ut)& mmq_ut = experts.mmq_ut;
     decltype(Experts::fp4_l)& fp4_l = experts.fp4_l;
     decltype(Experts::mx8_l)& mx8_l = experts.mx8_l;
+    decltype(Experts::mixed_v8_l)& mixed_v8_l = experts.mixed_v8_l;
+    const basalt::kernels::cpu::NativeFmt& format_of(bool mx8) const { return experts.format_of(mx8); }
+    int mixed_active = -1;      // a layer of both formats: the open group's (0 NVFP4, 1 MXFP8; -1 none yet)
+    size_t mixed_fp4_end = 0;   // ... and on MMQ, where the MXFP8 experts start in `order`
+    /// Where the MXFP8 activations start in Xq: behind the NVFP4 experts' in a layer of both.
+    size_t mx8_xq_off() const {
+        return mixed_v8_l ? al256(fp4_l ? fp4_x_bytes((size_t) m.T, m.g->n_expert) : mmq::q8_bytes((int64_t) (T * K), N)) : 0;
+    }
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;

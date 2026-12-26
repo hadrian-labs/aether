@@ -88,7 +88,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
     // Under --community a discrete GPU cannot use --power-label; the community-row check below reports any unread limit.
     bool primary_integrated = have_primary && (primary.vram_gib <= 0 || hw.is_integrated(primary_bus));
     if (power == "unknown" && !primary_integrated && !o.community && have_primary) {
-        const std::string dev = default_beside(basalt::platform::module_path(), "basalt-device", BASALT_BENCH_DEVICE);
+        const std::string dev = default_beside(basalt::platform::module_path(), "aether-device", BASALT_BENCH_DEVICE);
         if (!dev.empty() && fs::exists(dev)) {
             if (const auto out = basalt::platform::capture_output({dev, "--integrated"}, false)) {
                 Hardware devices;
@@ -149,7 +149,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
 
     std::string rep;
     if (o.format == "md" && do_perf) {
-        rep += fmt("basalt-bench  build %s  power limit %s%s\n\n", BASALT_BENCH_GIT, power.c_str(), lossy.empty() ? "" : "  LOSSY");
+        rep += fmt("aether-bench  build %s  power limit %s%s\n\n", BASALT_BENCH_GIT, power.c_str(), lossy.empty() ? "" : "  LOSSY");
         std::vector<std::array<std::string, 4>> cells;
         cells.push_back({"test", "t/s", "accept %", "draft len"});
         for (const Row& r : rows) {

@@ -12,6 +12,8 @@ using namespace detail;
 bool Prefill::Run::Chunk::Experts::execute() {
     if (fused_l) {
         if (!fused()) return false;
+    } else if (mixed_v8_flat_l) {
+        if (!mixed_v8_flat()) return false;
     } else if (fp4_fused_l) {
         if (!fp4_fused()) return false;
     } else if (mx8_flat_l) {
@@ -47,6 +49,15 @@ bool Prefill::Run::Chunk::Experts::Group::compute(size_t j, const uint8_t* blob_
     if (blob_dev == nullptr && slot < 0) {   // a resolved expert with no place: the streamed walk refuses with these words
         err = "prefill: an expert is neither resident, streamed nor on the peer";
         return false;
+    }
+    if (mixed_v8_l) {
+        const int want = (lay.gu_type(l, order[j]) == GGML_TYPE_MXFP8) ? 1 : 0;
+        if (mixed_active >= 0 && mixed_active != want) {   // the open group's rows end here
+            if (mixed_active == 1 ? !mx8_flush() : fp4_l && !fp4_flush()) return false;
+        }
+        mixed_active = want;
+        return want == 1 ? compute_mx8(j, blob_dev, slot)
+                         : (fp4_l ? compute_fp4(j, blob_dev, slot) : compute_mmq(j, blob_dev, slot));
     }
     if (mx8_l) return compute_mx8(j, blob_dev, slot);
     if (fp4_l) return compute_fp4(j, blob_dev, slot);

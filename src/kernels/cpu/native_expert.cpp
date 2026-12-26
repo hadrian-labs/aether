@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
+#include "basalt/kernels/packed_expert.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx2.hpp"
@@ -387,7 +388,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.n_ff = u.n_ffk = f.n_embd;
         u.n_embd = f.n_ff;
         u.tail = 0;
-        native_down_rows(u, blob, act, nt, ff, r0, r1);
+        if (f.packed) packed::up_rows(blob, act, nt, ff, r0, r1);
+        else native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {

@@ -55,6 +55,7 @@ inline constexpr int vram_reserve_mib = 0;
 inline constexpr int peer_reserve_mib = 600;
 inline constexpr int adapt_every = 4;
 inline constexpr double adapt_decay = 0.7;
+inline constexpr int prefill_act_bits = 8;
 inline constexpr double prefill_cpu_share = 0.6;
 inline constexpr int adapt_swaps = 96;
 inline constexpr int peer_adapt_swaps = -1;

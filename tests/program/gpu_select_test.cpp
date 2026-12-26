@@ -319,12 +319,12 @@ int main() {
         CHECK_STR(pick("all", v, "peer").error, "gpu all: GPU 0 (RTX 4090) is sm_89; the main card must be " + kOurs);
         CHECK_STR(cards(pick("1", v)), "1");
     }
-    // The other Blackwell as the first card: the refusal names the package that runs it; any other card keeps the plain text.
+    // The other Blackwell as the first card: the refusal names what runs it; any other card keeps the plain text.
     {
-        const std::string integrated = "sm_121, an integrated Blackwell: this build is for sm_120 (discrete cards); use the arm64 package "
-                                       "(basalt-vX.Y.Z-linux-arm64 or -windows-arm64)";
+        const std::string integrated = "sm_121, an integrated Blackwell: this build is for sm_120 (discrete cards); build Aether on this "
+                                       "machine from source (docs/arm64.md)";
         const std::string discrete = "sm_120, a discrete Blackwell: this build is for sm_121 (integrated Blackwell); use the x64 package "
-                                     "(basalt-vX.Y.Z-linux-x64 or -windows-x64)";
+                                     "(aether-vX.Y.Z-linux-x86_64-cuda13 or -win64-cuda13)";
         CHECK_STR(basalt::core::cuda_cc_package_hint(12, 1, 120), integrated);
         CHECK_STR(basalt::core::cuda_cc_package_hint(12, 0, 121), discrete);
         CHECK_STR(basalt::core::cuda_cc_package_hint(12, 0, 120), "");

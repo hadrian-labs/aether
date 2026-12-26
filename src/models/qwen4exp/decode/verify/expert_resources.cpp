@@ -34,6 +34,7 @@ int Verifier::tile_type(int64_t l) const {
     // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
     // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
     const int t = tile_format(l);
+    if (t == kMixedTiles) return t;   // NVFP4 and MXFP8 experts: always on the tiles, one format after the other
     const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
     return t == 40 && !(ar_on() || alone) ? 0 : t;
 }
@@ -41,8 +42,9 @@ int Verifier::tile_type(int64_t l) const {
 int Verifier::tile_format(int64_t l) const {
     if (g_ == nullptr || g_->dense() || l < 0) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
+    if (!lay.native || (size_t) l >= lay.fmt.size()) return 0;
     const auto& f = lay.fmt[(size_t) l];
+    if (lay.has_per_expert(l)) return lay.is_per_expert_fp4_mx8(l) && f.n_embd == 2048 && f.n_ff == 512 ? kMixedTiles : 0;
     if (f.n_embd != 2048 || (f.n_ff != 512 && f.n_ff != 256) || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
     if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, (int) f.n_ff) + 16) return 40;
@@ -161,7 +163,10 @@ bool Verifier::dm_init(std::string& err) {
     const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
         return f.gu_act == basalt::kernels::cpu::kNativeActF32;
     });
-    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
+    // and for one size of expert: a layer that mixes formats has two
+    bool one_size = true;
+    for (int64_t l = 0; l < (int64_t) lay.fmt.size(); ++l) one_size = one_size && !lay.has_per_expert(l);
+    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows && one_size &&
                           std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
                               return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
                           });
@@ -180,13 +185,16 @@ bool Verifier::dm_init(std::string& err) {
         std::vector<NativeExpertLayout> ls((size_t) g.n_layers);
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
-            ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+            // a layer of NVFP4 and MXFP8 experts: the peer holds the NVFP4 ones alone (PeerExperts::takes)
+            const bool mixed = tile_format(l) == kMixedTiles;
+            ls[(size_t) l] = mixed ? native_expert_layout(40, 40, f.n_embd, f.n_ff, 0.0f, 40)
+                                   : native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
             d->pq2 |= f.gu_type == 42;
         }
         // the tensor-core experts: every layer NVFP4 2048 x 512 on the tiles (the main card's tile format), on every peer card
         // that holds their kernel; the rows are then f16 for all of them
         bool tile_all = !d->pq2 && dec_moe_peer_tile_ok();
-        for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40;
+        for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40 || tile_format(l) == kMixedTiles;
         for (PeerExperts* xpe : xpeers_) {
             if (!tile_all || xpe == nullptr || !xpe->valid()) continue;
             const OnDevice onx(xpe->device());

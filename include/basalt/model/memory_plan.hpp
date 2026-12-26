@@ -147,6 +147,7 @@ PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, 
 /// second cards' slots per layer.
 struct TierAsk {
     std::vector<uint64_t> blob;     ///< [layer] an expert's bytes (a v8 layer's largest)
+    std::vector<uint64_t> ram;      ///< [layer] the same in RAM where that is less (packed experts, their average); empty: as on the card
     int n_expert = 0, top_k = 1;
     uint64_t free = 0;              ///< the card's free memory when the tier opens
     uint64_t copies = 0, homes = 0, beside_homes = 0, modules = 0, caches = 0;

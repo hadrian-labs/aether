@@ -26,8 +26,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
+        const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / g_.chunk + 1) * g_.chunk - at);
+        if ((at + n - 1) % g_.chunk >= kRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
@@ -74,10 +74,11 @@ model::Result Session::lend_encoder() {
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
-    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
+    const MuseGlimmerModel* model = &m_;
+    enc.set_lender({[sh, spare, model](uint64_t want, std::string& e) {
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
-                        cudaMemGetInfo(&free_b, &total_b);
+                        model->card_free(&free_b, &total_b);
                         if (free_b >= want + spare) return true;
                         std::string ue;
                         if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
@@ -114,6 +115,7 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     vision::ImageEncoder& enc = m_.encoder();
     const vision::Geometry& vg = enc.geometry();
     basalt::vision::VideoOptions vo;
+    if (!vg.video) return {model::Status::Error, "museglimmer: this model file reads pictures, not video"};
     const int most = std::min(max_frames, vg.video_max_frames);
     const double rate = vision::sample_rate(fps, vg);
     vo.sample = [&](int64_t total, double src_fps) { return vision::sample_frames(total, src_fps, rate, most); };
@@ -148,7 +150,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
-        const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
+        const int n = (int) std::min<int64_t>(n_rows - t0, (at / g_.chunk + 1) * g_.chunk - at);
         try {
             if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_);

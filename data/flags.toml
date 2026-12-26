@@ -42,7 +42,7 @@
 [engine]
 help.flag = {short = "-h"}
 model.flag = {value = "FILE", type = "string", by_hand = false}
-model.help = "the .basalt model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles"
+model.help = "the .aether model file (required): the dense weights, experts, source tensors\n(embedding, PLE table, native projections, head), draft layer and 8-bit\nhyper-connection copies all come from it; the expert profile from\n--expert-profile, else data/profiles"
 expert-profile.flag = {value = "P", type = "string", by_hand = false}
 expert-profile.help = "the expert profile to place at start (the format of data/profiles)\ninstead of the engine's own for the model"
 expert-profile.doc = {type = "file", default = "`data/profiles/<arch>-<layers>x<experts>.prof`", text = "Which experts start in VRAM."}
@@ -163,8 +163,8 @@ no-capture.flag = {models = ["qwen4exp"]}
 no-capture.help = "run the layers directly instead of replaying graphs"
 no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Needs `--no-pool`."}
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
-vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
-vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+vision-external.help = "--serve takes images whose embeddings come from aether-vision --model FILE\n(GENI requests)"
+vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `aether-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
@@ -328,8 +328,8 @@ trace-ring.flag = {value = "SECONDS", form = "optional", eq = true, type = "cust
 trace-ring.help = "flight recorder: the last SECONDS (at most 60) of trace events,\ndumped to a file on request (serve path)"
 trace-ring.doc = {binary = "serve", text = "Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on."}
 trace-dir.flag = {value = "DIR", type = "string", by_hand = true}
-trace-dir.help = "where the trace dumps go (default: basalt-traces, serve path)"
-trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `basalt-traces`)."}
+trace-dir.help = "where the trace dumps go (default: aether-traces, serve path)"
+trace-dir.doc = {binary = "serve", text = "Where the trace dumps go (default `aether-traces`)."}
 trace-gap-ms.flag = {value = "MS", eq = true, type = "custom", by_hand = true}
 trace-gap-ms.help = "a decode gap of MS ms or more dumps the flight recorder too, at\nmost once a minute (serve path)"
 trace-gap-ms.doc = {binary = "serve", text = "A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute."}
@@ -382,6 +382,9 @@ adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode 
 adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
 adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
+prefill-act-bits.flag = {value = "4|8", type = "int", default = 8, models = ["qwen4exp"]}
+prefill-act-bits.help = "bits the main GPU's NVFP4 experts read a prompt's activations at in chunks\nof 1024 tokens or more (default 8; 4 = a faster prompt, further from the\nfull-precision model; shorter chunks, and the experts the CPU or a peer\nGPU computes, always read 8)"
+prefill-act-bits.doc = {type = "4 or 8", default = "8", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Bits the NVFP4 experts read a prompt's activations at in chunks of 1024 tokens or more. 4 reads faster and drifts further from the full-precision model."}
 prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
 prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
 prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
@@ -476,8 +479,11 @@ mock-engine.flag = {action = "switch", by_hand = true}
 mock-engine.help = "run a scripted engine instead of the model, for clients and tests (no --model needed)"
 mock-engine.doc = {type = "switch", default = "off", text = "Run a scripted engine instead of a model, for clients and tests; `model` is not needed."}
 model.flag = {scope = "model-entry", path = true, by_hand = false}
-model.help = "the .basalt model file: the engine, tokenizer, sampling and vision come from it"
-model.doc = {type = "path", default = "required", text = "The `.basalt` file: weights, tokenizer, chat template, drafter, vision projector and default sampling."}
+model.help = "the .aether model file: the engine, tokenizer, sampling and vision come from it"
+model.doc = {type = "path", default = "required", text = "The `.aether` file: weights, tokenizer, chat template, drafter, vision projector and default sampling."}
+models-dir.flag = {scope = "command-line", action = "append", value = "DIR", by_hand = true}
+models-dir.help = "folder to look for .aether model files in, for the console's Models page (repeatable)"
+models-dir.doc = {type = "path, repeatable", default = "none", text = "Command line only. A folder whose `.aether` files the console's Models page lists. `aether serve DIR` is the same; `aether serve` alone starts without a model, to pick one there."}
 engine-bin.flag = {scope = "command-line", hidden = true, by_hand = true}
 alias.flag = {scope = "model-entry"}
 alias.help = "the model name the API reports (default: the name stored in the model file)"
@@ -498,8 +504,8 @@ vision.flag = {value = "MODE|GPU", type = "vision", action = "optional", const =
 vision.help = "image input: off (default), dynamic (inside the engine: it borrows expert-cache slots on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card"
 vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", text = "Image input. A GPU number runs a sidecar on that card (a slice of its expert cache). `cpu` is slow. Needs a model with a vision projector. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision)"}
 vision-exe.flag = {value = "PATH", scope = "entry", by_hand = true}
-vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
-vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
+vision-exe.help = "custom path to the aether-vision executable for a sidecar --vision (cpu or a GPU number); default: aether-vision beside the engine binary"
+vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `aether-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
 vision-cache-mib.flag = {value = "MIB", type = "int", default = 1024, scope = "entry"}
 vision-cache-mib.help = "server cache for encoded images and videos in MiB per vision encoder (default 1024, 0 disables retention)"
 vision-cache-mib.doc = {type = "MiB", default = "1024", text = "Server cache for encoded images and videos per encoder. Raise it above the combined embedding size to reuse long videos. Active requests can exceed this budget. Zero drops entries after use. With `media-cache` on, verified bytes also occupy RAM. The engine handle cache has its own limit."}
@@ -535,13 +541,13 @@ web-port.help = "give the page a port of its own: the page, its data, /status an
 web-port.doc = {type = "integer, not `port`", default = "none (one port)", text = "The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port)"}
 gpu.flag = {scope = "entry"}
 gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list whose first is the main card (0,1), or all (default: GPU 0 alone)"
-gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
+gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `aether` and `aether-bench` take it too. [GPUs](gpus.md)"}
 gpu-mode.flag = {scope = "entry"}
 gpu-mode.help = "what the GPUs do together, required with two or more: peer (the main card runs every layer, the others help), split (the layers are divided), tensor or pool (one replica per GPU)"
-gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` (Qwen4-35B-A3B and Mistral 5 Nano, two cards)", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
+gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` (Qwen4-35B-A3B and Mistral 5 Nano, two cards)", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `aether` and `aether-bench` take it too. [GPUs](gpus.md#modes)"}
 gpu-share.flag = {scope = "entry"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu (3,1); default: by the mode"
-gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"}
+gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `aether` and `aether-bench` take it too. [GPUs](gpus.md#shares)"}
 tokenizer.flag = {default = "{root}/pack/full/tokenizer", path = true, by_hand = true}
 tokenizer.help = "tokenizer directory for the mock engine (a byte tokenizer if absent)"
 tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "The mock engine's tokenizer (a byte tokenizer if absent)."}
@@ -767,19 +773,19 @@ hardware.flag = {section = "hardware"}
 hardware.help = "measure and print this machine's CPU, RAM read speed and, per GPU, PCIe link and\nhost-to-device copy speed (the figures --community records), then exit; no model, no engine"
 hardware.doc = {default = "", text = "Measure CPU, RAM and each GPU's link, then exit."}
 model.flag = {value = "FILE", type = "string", section = "engine"}
-model.help = "a .basalt model file"
+model.help = "an .aether model file"
 config.flag = {value = "FILE", eq = true, type = "string", section = "engine"}
 config.help = "read the model, GPUs and engine flags from a single-model serve config (needs Python).\nCommand-line flags win. Cannot be used with --model, --community or --hardware"
 config.doc = {default = "", text = "Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`."}
 gpu.flag = {value = "A,B,..|all", type = "string", forward = true, section = "engine"}
-gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `basalt`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
+gpu.help = "the GPUs, as for the server and the engine (default: GPU 0 alone); --gpu-mode MODE and\n--gpu-share A,B,.. as for the engine (two or more GPUs need a mode; --community takes all three). Every\nother --flag is an engine flag, passed on as given (same names as `aether`; the engine\nrejects a bad one at startup); --print-command shows the command and exits"
 gpu-mode.flag = {value = "MODE", type = "string", forward = true, section = "engine"}
 gpu-share.flag = {value = "A,B,..", type = "string", forward = true, section = "engine"}
 print-command.flag = {section = "engine"}
 print-command.doc_in = "logs"
 engine.flag = {value = "BIN", type = "string", section = "engine"}
-engine.help = "engine binary (default: basalt beside this program, else the build's)"
-engine.doc = {default = "`basalt` beside the bench, `data/bench`", text = "Binary and fixtures."}
+engine.help = "engine binary (default: aether beside this program, else the build's)"
+engine.doc = {default = "`aether` beside the bench, `data/bench`", text = "Binary and fixtures."}
 set.flag = {value = "\"F V ...\"", type = "custom", section = "engine"}
 set.help = "FLAG VALUE pairs that replace or add engine arguments (repeatable)"
 set.doc = {default = "", text = "Replace or add engine arguments (repeatable)."}
@@ -804,3 +810,4 @@ help.flag = {section = "output"}
 python.flag = {value = "PY", type = "string"}
 model.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
 config.flag = {value = "FILE", eq = true, type = "string", path = true, forward = true}
+models-dir.flag = {value = "DIR", eq = true, type = "string", path = true, forward = true}

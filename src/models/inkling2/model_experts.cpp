@@ -284,7 +284,7 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
         size_t free_b = 0, total_b = 0;
-        s.room.push_back(basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0);
+        s.room.push_back(card_free(&free_b, &total_b) == cudaSuccess ? free_b : 0);
     }
     cudaSetDevice(device_);
     return s;
@@ -591,7 +591,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     // that cannot be met is never silently served
     if (spare_) {
         size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
+        if (card_free(&free_b, &total_b) == cudaSuccess && free_b < spare_) {
             return {model::Status::Error,
                     basalt::core::refuse_settings("inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
                                                   " MiB cannot be met after loading: only " + std::to_string(free_b / kMiB) +
@@ -601,7 +601,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     if (copies()) {   // the sessions' buffers are in place (their caches back only what the pool gave them): the RAM experts
                       // come back while the card has room beyond its spare
         size_t was_b = 0, free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&was_b, &total_b);
+        card_free(&was_b, &total_b);
         sync_room();
         const int64_t before = card_copies();
         const uint64_t moved = promote(held_free(kCardSpare));
@@ -610,7 +610,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             log_copy_change("startup failed", before);
             return {model::Status::Error, "inkling2: expert copy placement failed"};
         }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        card_free(&free_b, &total_b);
         basalt::log::info("basalt inkling2", "elastic spill: %lld of %lld RAM experts copied back to the card (%.2f GiB), %.0f -> %.0f MiB "
                           "free; they go back to RAM, the least routed first, as a conversation's caches grow",
                           (long long) promoted(), (long long) spill_.spilled, (double) moved / (double) kGiB, (double) was_b / (double) kMiB,
@@ -663,7 +663,7 @@ model::Result InklingModel::settle_start() {
         return {};
     }
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {   // the count stays as it was
+    if (card_free(&free_b, &total_b) != cudaSuccess) {   // the count stays as it was
         (void) cudaGetLastError();
         return {model::Status::Error, "inkling2: the card's free memory could not be read after the server took its buffers"};
     }
@@ -688,9 +688,37 @@ model::Result InklingModel::settle_start() {
     return {};
 }
 
+// The current card's free memory for a step that keeps the card's spare out of it.
+cudaError_t InklingModel::card_free(size_t* free_b, size_t* total_b) const {
+    return basalt::core::gpu_mem_info_beside(spare_ ? spare_ : kCardSpare, free_b, total_b);
+}
+
+namespace {
+constexpr int64_t kReturnStep = 128ll << 20;   // freed memory less than this stays with the card
+}  // namespace
+
+bool InklingModel::make_way() {
+    if (!squeeze_.on() || !copies() || lent_ || copies_retired_ || loaned() > 0 || wedged()) return !wedged();
+    const int64_t over = squeeze_.over();
+    const int64_t before = card_copies();
+    if (over > 0 && promoted() > 0) {
+        uint64_t freed = 0;
+        if (!demote((uint64_t) over, freed)) return false;
+        account((int64_t) freed);
+        given_ += freed;
+        log_copy_change("another program took part of the card", before);
+    } else if (given_ > 0 && over < -kReturnStep) {   // room again: the next promote() takes it
+        const uint64_t back = std::min<uint64_t>(given_, (uint64_t) -over);
+        account(-(int64_t) back);
+        given_ -= back;
+    }
+    return !wedged();
+}
+
 void InklingModel::sync_room() {
+    given_ = 0;   // the card's own figure has the other programs' memory in it
     size_t free_b = 0, total_b = 0;
-    room_ = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (int64_t) free_b : 0;
+    room_ = card_free(&free_b, &total_b) == cudaSuccess ? (int64_t) free_b : 0;
 }
 
 std::vector<size_t> InklingModel::copy_candidates() const {

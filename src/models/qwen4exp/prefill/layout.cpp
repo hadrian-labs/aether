@@ -41,6 +41,7 @@ using namespace detail;
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
+int g_fp4_terms = 1;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
@@ -182,6 +183,21 @@ const MmqPlan& mmq_plan() {
         for (int64_t l = 0; l < layers; ++l) {
             const int gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42, dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
+            // an Aether pack's layer of NVFP4 and MXFP8 experts (2048 x 512): both formats' paths
+            if (lay.native && lay.is_per_expert_fp4_mx8(l) && lay.fmt[(size_t) l].n_embd == plan_n &&
+                lay.fmt[(size_t) l].n_ff == plan_ff) {
+                if (p.mx8.empty()) p.mx8.assign(p.layer.size(), 0);
+                if (p.mixed_v8.empty()) p.mixed_v8.assign(p.layer.size(), 0);
+                p.mx8[(size_t) l] = 1;
+                p.mx8_any = true;
+                p.mixed_v8[(size_t) l] = 1;
+                p.mixed_v8_any = true;
+                p.layer[(size_t) l] = 1;
+                p.any = true;
+                p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, plan_ff, plan_n));
+                p.d_max = std::max(p.d_max, mmq::matrix_bytes(GGML_TYPE_NVFP4, plan_n, plan_ff));
+                continue;
+            }
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
             if (lay.native && gt == 46 && ut == 46 && dt == 46 && lay.fmt[(size_t) l].n_embd == plan_n &&
@@ -232,18 +248,24 @@ bool fp4_pack() {
     static const bool any = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (!lay.native) return false;
-        for (const auto& f : lay.fmt)
-            if (f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) return true;
+        for (size_t l = 0; l < lay.fmt.size(); ++l) {
+            const auto& f = lay.fmt[l];
+            if ((f.gu_type == GGML_TYPE_NVFP4 && f.d_type == GGML_TYPE_NVFP4 && f.tail != 0) ||
+                lay.is_per_expert_fp4_mx8((int64_t) l))
+                return true;
+        }
         return false;
     }();
     return any;
 }
 size_t fp4_x_bytes(size_t tokens, int64_t /*ne*/) {
-    return al256(fp4::token_bytes((int64_t) tokens, N)) + al256(tokens * sizeof(float));
+    return al256(fp4::token_bytes((int64_t) tokens, fp4_terms() * N)) + al256(tokens * sizeof(float));
 }
 size_t fp4_h_bytes(size_t rows) {
-    return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
-           al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
+    const size_t tables = fp4_terms() == 2 ? al256((size_t) 3 * (MMQ_GROUP + 1) * 4) + al256(MMQ_GROUP * sizeof(unsigned long long))
+                                           : al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
+    return al256(fp4::a4_bytes((int64_t) rows, fp4_terms() * FF, MMQ_GROUP)) +
+           al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) + tables;
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() {
@@ -259,30 +281,56 @@ bool fp4_every_layer() {
     }();
     return all;
 }
+// Every layer's experts are either NVFP4 (on the FP4 tensor-core path at T >= FP4_MIN_TOKENS) or MXFP8 (on the FP8
+// tensor-core path at every chunk size), with at least one NVFP4 layer.  No layer runs MMQ for T >= FP4_MIN_TOKENS,
+// so mixed NVFP4 + MXFP8 packs can keep the host-sync-free flat NVFP4 kernel on all NVFP4 layers while MXFP8 layers
+// take mx8_flat.
+bool fp4_or_mx8_every_layer() {
+    static const bool all = [] {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        const MmqPlan& mp = mmq_plan();
+        if (!lay.native || lay.fmt.empty() || (!mp.any && !mp.mx8_any) || mp.layer.size() < lay.fmt.size()) return false;
+        bool any_fp4 = false;
+        for (size_t l = 0; l < lay.fmt.size(); ++l) {
+            const bool is_mix = mp.mixed_v8_any && l < mp.mixed_v8.size() && mp.mixed_v8[l];
+            const bool is_fp4 = is_mix || (mp.layer[l] && lay.fmt[l].gu_type == GGML_TYPE_NVFP4 &&
+                                lay.fmt[l].d_type == GGML_TYPE_NVFP4 && lay.fmt[l].tail != 0);
+            const bool is_mx8 = mp.mx8_any && l < mp.mx8.size() && mp.mx8[l];
+            if (!is_fp4 && !is_mx8) return false;
+            if (is_fp4) any_fp4 = true;
+        }
+        return any_fp4;
+    }();
+    return all;
+}
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
+// Works for both uniform NVFP4 packs and mixed NVFP4 + MXFP8 packs (each NVFP4 layer runs fp4_fused, each MXFP8 layer
+// runs mx8_flat, and moe_bufs/dm_floats take the union of both paths' scratch).
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
+    return src && fused::built() && !fused_ring() && fp4_or_mx8_every_layer() && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by
 // the layer's absolute row, so the cap also covers that chunk's rows.
 size_t group_rows_cap(size_t T) {
-    if (!(fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS)) return T * K;
+    if (!(fp4_or_mx8_every_layer() && (int64_t) T >= FP4_MIN_TOKENS))
+        return T * K;
     return std::min(T * K, std::max(T, (size_t) (FP4_MIN_TOKENS - 1) * K));
 }
 // The floats of Dm, the down products' rows.  The flat FP4 path's TMA down writes BF16 slot rows (T * K of N) and the
-// slots' assignment table after them (expert_fp4.cpp); a chunk below the streamed walk's size runs MMQ's FP32 rows.
+// slots' assignment table after them (expert_fp4.cpp); MXFP8 layers and chunks below the streamed walk write FP32 rows.
 size_t dm_floats(size_t T, bool fp4_fused) {
-    if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF)) return T * K * N;
-    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
     const size_t bf16_rows = al256(T * K * N * sizeof(uint16_t)) + al256(T * K * sizeof(int32_t));
+    if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF) || mmq_plan().mx8_any)
+        return std::max<size_t>(T * K * N, (bf16_rows + 3) / 4);
+    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
     return std::max<size_t>(ts * K * N, (bf16_rows + 3) / 4);
 }
 MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (fp4_fused) {
-        // MMQ runs only on chunks below FP4_MIN_TOKENS (fp4_fused_layout guarantees fp4_every_layer());
+        // MMQ runs only on chunks below FP4_MIN_TOKENS (fp4_fused_layout guarantees fp4_or_mx8_every_layer());
         // chunks in [FP4_MIN_TOKENS, stream_all_min()) run Group::compute_fp4 using fp4_x_bytes/fp4_h_bytes/gr.
         const size_t qt = (size_t) std::min<int64_t>((int64_t) T, FP4_MIN_TOKENS - 1);
         const size_t gr = group_rows_cap(T);
@@ -291,14 +339,15 @@ MoeBufs moe_bufs_mmq(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         const size_t gu_f = std::max<size_t>(qt * K * 2 * FF, (grp_b + 3) / 4);
         const size_t h_f = std::max({qt * K * FF, gr * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4});
         const size_t xq = std::max<size_t>(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert));
-        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), FF, (int) n_expert)) +
-                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float));
+        const size_t hq_fused = al256(fp4::a4_bytes((int64_t) (T * K), fp4_terms() * FF, (int) n_expert)) +
+                                al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float)) +
+                                (fp4_terms() == 2 ? al256(std::max<size_t>(fp4::kMaxBatch, (size_t) n_expert) * sizeof(unsigned long long)) : 0);
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
     }
     if (!fused) {
-        // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4 planes cover the rest
-        const size_t qt = fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS ? (size_t) (FP4_MIN_TOKENS - 1) : T;
+        // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4/MXFP8 planes cover the rest
+        const size_t qt = fp4_or_mx8_every_layer() && (int64_t) T >= FP4_MIN_TOKENS ? (size_t) (FP4_MIN_TOKENS - 1) : T;
         const size_t gr = group_rows_cap(T);
         size_t xq = mmq::q8_bytes((int64_t) (qt * K), N), hq = mmq::q8_bytes((int64_t) (qt * K), FF);
         if (fp4_pack()) { xq = std::max(xq, fp4_x_bytes(T, n_expert)); hq = std::max(hq, fp4_h_bytes(gr)); }
@@ -317,9 +366,9 @@ MoeBufs mx8_bufs(size_t T, int64_t n_expert) {
     return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, T * K * FF,
             al256(mxfp8::act_bytes((int64_t) T, N)), hq};
 }
-Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
+Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T, size_t xq_off) {
     Mx8Ptrs p;
-    p.xa = xq;
+    p.xa = (uint8_t*) xq + xq_off;
     p.hf = h;
     p.ha = hq;
     uint8_t* t = (uint8_t*) hq + al256(mxfp8::act_bytes(T * K, FF));
@@ -332,7 +381,11 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
     if (mmq_plan().mx8_any) {
         const MoeBufs x = mx8_bufs(T, n_expert);
-        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
+        const size_t qt = std::min<size_t>(T, (size_t) (FP4_MIN_TOKENS - 1));
+        const size_t xq_need = mmq_plan().mixed_v8_any
+            ? al256(std::max(mmq::q8_bytes((int64_t) (qt * K), N), fp4_x_bytes(T, n_expert))) + al256(mxfp8::act_bytes((int64_t) T, N))
+            : x.xq;
+        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, xq_need), std::max(b.hq, x.hq)};
     }
     return b;
 }
@@ -340,23 +393,26 @@ Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t /*n_expert*/) {
     Fp4Ptrs p;
     uint8_t* x = (uint8_t*) xq;
     p.a4x = x;
-    p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
+    p.gsx = (float*) (x + al256(fp4::token_bytes(T, fp4_terms() * N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
     const size_t hrows = group_rows_cap((size_t) T);
-    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, FF, MMQ_GROUP)));
+    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, fp4_terms() * FF, MMQ_GROUP)));
     p.toh = (int32_t*) ((uint8_t*) p.gsh + al256(fp4::scale_count((int64_t) hrows, MMQ_GROUP) * 4));
     p.rel = p.toh + (MMQ_GROUP + 1);
+    p.blk = p.rel + (MMQ_GROUP + 1);
+    p.blobs = (unsigned long long*) ((uint8_t*) p.toh + al256((size_t) 3 * (MMQ_GROUP + 1) * 4));
     return p;
 }
 Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert) {
     Fp4FusedPtrs p;
     uint8_t* x = (uint8_t*) xq;
     p.a4x = x;
-    p.gsx = (float*) (x + al256(fp4::token_bytes(T, N)));
+    p.gsx = (float*) (x + al256(fp4::token_bytes(T, fp4_terms() * N)));
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
-    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, FF, (int) n_expert)));
+    p.gsh = (float*) (h + al256(fp4::a4_bytes(T * K, fp4_terms() * FF, (int) n_expert)));
+    p.blobs = (unsigned long long*) ((uint8_t*) p.gsh + al256(fp4::scale_count(T * K, (int) n_expert) * sizeof(float)));
     p.grp = gu;
     uint8_t* g = (uint8_t*) gu + al256(fused::group_bytes(T * K, (int) n_expert));
     p.tile_off = (int32_t*) g;
@@ -592,7 +648,14 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
     return mixed;
 }
 
+void Prefill::Impl::fp4_tokens(int64_t T, void* a4, float* gs, void* stream) {
+    if (fp4_terms() == 2) fp4::quantize_tokens(mixed32(T, stream), T, N, N, a4, gs, stream, true);
+    else if (mixed32_ok) fp4::quantize_tokens(mixed, T, N, N, a4, gs, stream);
+    else fp4::quantize_tokens_f16(mixed_h, T, N, N, a4, gs, stream);
+}
+
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_act_bits(int bits) { g_fp4_terms = bits == 8 ? 2 : 1; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_link_gbps(double gbps) { impl_->link_gbps = gbps > 0.0 ? gbps : 0.0; }

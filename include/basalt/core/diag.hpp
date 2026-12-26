@@ -14,7 +14,7 @@ struct Diag {
     double gap_warnings_bar_ms = 50;
     bool gap_warnings_all = false;
     double trace_ring_s = 0;   ///< --trace-ring SECONDS (0-60): > 0 runs the flight recorder, dumping on request
-    std::string trace_dir;     ///< --trace-dir DIR: where the dumps go (default: basalt-traces)
+    std::string trace_dir;     ///< --trace-dir DIR: where the dumps go (default: aether-traces)
     double trace_gap_ms = 0;   ///< --trace-gap-ms MS: a decode gap of MS or more dumps the flight recorder (at most once a minute)
     std::string draft_log;     ///< --draft-log FILE: one line per verify window (width, accepted, ms)
     bool zero_doorbell = false;   ///< --force-zero-doorbell: every window on the zero-doorbell graph (a scheduling test)

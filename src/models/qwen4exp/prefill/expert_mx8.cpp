@@ -114,16 +114,107 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
     return true;
 }
 
+// A layer of NVFP4 and MXFP8 experts (an Aether pack), grouped on the GPU: batches of consecutive experts of one format in
+// id order, each through its own format's products, into the same FP32 rows.
+bool Prefill::Run::Chunk::Experts::mixed_v8_flat() {
+    if (static bool said = false; !said) {
+        said = true;
+        basalt::log::info("basalt", "prompt experts on the NVFP4 and MXFP8 tensor cores (GPU-grouped)");
+    }
+    const int E = (int) m.g->n_expert;
+    const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
+    const Mx8Ptrs mp = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T, al256(fp4_x_bytes((size_t) m.T, E)));
+    m.fp4_tokens(T, fp.a4x, fp.gsx, m.cs);
+    mxfp8::quantize_tokens(m.mixed32(T, m.cs), T, N, N, mp.xa, m.cs);
+    fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
+    const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
+    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
+    const auto &f4 = format_of(false), &f8 = format_of(true);
+    size_t k = seq_start[(size_t) l];
+    const size_t kend = seq_start[(size_t) l + 1];
+    // expert e's blob: the ring's next slot when it is streamed (false with `more` false at the batch's share of the ring)
+    const auto blob_of = [&](int32_t e, size_t k0, size_t per, const uint8_t*& blob, bool& more) {
+        if (k < kend && seq[k].e == e) {
+            if (k - k0 == per) { more = false; return true; }
+            blob = m.stage_dev[k % (size_t) m.ring];
+            ++k;
+            return true;
+        }
+        const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
+        blob = rs < 0 ? nullptr : m.cache->device_slot(rs);
+        if (blob == nullptr) {
+            err = rs < 0 ? "prefill: an expert is neither resident nor streamed"
+                         : "prefill: a resident expert's slot is past the expert cache's live end";
+            return false;
+        }
+        ++owner.stats_.experts_resident;
+        return true;
+    };
+    for (int32_t e = 0; e < E;) {
+        const bool mx8 = lay.gu_type(l, e) == GGML_TYPE_MXFP8;
+        const int32_t e0 = e;
+        const size_t k0 = k;
+        const int cap = mx8 ? mxfp8::kTableMax : fp4::kMaxBatch;
+        const size_t per = (size_t) std::min<int>(cap, std::max(1, m.ring / 3));
+        mxfp8::BlobTable t;
+        fp4::Batch b;
+        for (bool more = true; e < E && e - e0 < cap && (lay.gu_type(l, e) == GGML_TYPE_MXFP8) == mx8; ++e) {
+            const uint8_t* blob = nullptr;
+            if (!blob_of(e, k0, per, blob, more)) return false;
+            if (!more) break;
+            if (mx8) t.blob[e - e0] = blob;
+            else b.blob[e - e0] = blob;
+        }
+        if (k > k0) {
+            if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
+        }
+        core::progress_beat();
+        if (mx8) {
+            t.n = e - e0;
+            mx8_products(mp, t, off_dev + e0, T * K, m.src_dev, T, T * K, f8.down_off, m.Dm, m.cs);
+        } else {
+            b.n = e - e0;
+            b.bounds = off_dev + e0;
+            b.tile_off = fp.tile_off + e0;
+            b.blk_off = fp.blk_off + e0;
+            b.blk_gate = fp.blk_gate + e0;
+            b.ids = m.src_dev;
+            b.a4x = fp.a4x;
+            b.gsx = fp.gsx;
+            b.tokens = T;
+            b.total_rows = T * K;
+            b.down_off = f4.down_off;
+            b.tail_off = f4.bytes - f4.tail;
+            b.h_bf16 = reinterpret_cast<uint16_t*>(m.H);
+            b.a4h = fp.a4h;
+            b.gsh = fp.gsh;
+            b.dm = m.Dm;   // FP32 rows, beside the MXFP8 experts' (dm16 null)
+            b.n_embd = (int) N; b.ff = (int) FF;
+            b.blobs = fp4_blobs(b.blob, b.n, fp.blobs);
+            b.two = b.blobs != nullptr;
+            fp4::run_batch(b, m.cs);
+        }
+        if (k > k0) {
+            const int rel = (int) ((k - 1) % (size_t) m.ring);
+            if (!chunk.record_used(rel, m.cs)) return false;
+            for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
+            consumed = k;
+            give_back(consumed);
+        }
+    }
+    return true;
+}
+
 bool Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     if (fp4_n == 0) return true;
     if (gg_nslots > 0 && !experts.chunk.wait_copy(gg_slots[gg_nslots - 1])) return false;
-    const Mx8Ptrs p = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T);
+    const Mx8Ptrs p = mx8_ptrs(m.Xq, m.H, m.Hq, m.GU, m.T, mx8_xq_off());
     mxfp8::BlobTable t;
     t.n = fp4_n;
     for (int i = 0; i < fp4_n; ++i) t.blob[i] = fp4_blob[i];
     // prepare_products' absolute bounds of the walk's experts: the group's rows are contiguous
     const int64_t rows = m.bounds_host[fp4_j0 + (size_t) fp4_n] - m.bounds_host[fp4_j0];
-    mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, m.cs);
+    mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, format_of(true).down_off, m.Dm, m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
         if (!experts.chunk.record_used(rel_slot, m.cs)) return false;
@@ -140,7 +231,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mx8(size_t j, const uint8_t* b
     if (slot >= 0) gg_slots[gg_nslots++] = slot;
     // groups of MMQ_GROUP experts in the staged and resident walks (the staging ring holds two groups, each copy
     // waited for before its expert joins); the streamed walk gives each slot back after its own expert
-    if (!stream_all && j % MMQ_GROUP != MMQ_GROUP - 1 && j + 1 < order.size()) return true;
+    if (!stream_all && (mixed_v8_l ? fp4_n < MMQ_GROUP : j % MMQ_GROUP != MMQ_GROUP - 1) && j + 1 < order.size()) return true;
     return mx8_flush();
 }
 

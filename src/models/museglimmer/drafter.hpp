@@ -38,6 +38,7 @@ struct DraftLayer {
 };
 
 struct DraftWeights {
+    bool conv_q8 = false;                ///< the layers' conv_a and conv_f are Q8 planes (window_gemm.hpp; an Aether pack)
     DraftGeometry g;
     Mat fc[kTaps];                                        ///< tap j's block of the feature projection [E][E]
     const float *hidden_norm = nullptr, *norm = nullptr;
@@ -153,7 +154,7 @@ struct DraftOps {
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
-            c.fmt = kernels::wgemm::Format::Bf16;
+            c.fmt = w.conv_q8 ? kernels::wgemm::Format::Q8 : kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {

@@ -427,6 +427,10 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
+    /// For a model that cannot give memory back while it runs, asked between requests: `over`, the bytes it holds of the card
+    /// that other programs need by now (negative: what is free beside it), and `drafter`, what its drafter takes of the card
+    /// or would take. The server starts the engine again when that fits better. False: the model needs no such question.
+    virtual bool card_room(int64_t& over, int64_t& drafter) { (void) over; (void) drafter; return false; }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
     /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them

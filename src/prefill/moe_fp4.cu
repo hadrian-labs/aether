@@ -108,7 +108,7 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
     const unsigned grid = (unsigned) ((tokens + 7) / 8);
     const cudaStream_t s = (cudaStream_t) stream;
     if (two) {
-        if (cols == 2304) quantize_kernel<5, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+        if (cols == 2560 || cols == 2304) quantize_kernel<5, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2048) quantize_kernel<4, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2816) quantize_kernel<6, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 1536) quantize_kernel<3, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
@@ -164,6 +164,10 @@ void run(const Product& p, void* stream) {
             std::exit(1);
         }
         const bool wide = p.two && p.w_rows % kRows256 == 0;
+        if (p.dst_bf16 && !wide) {
+            basalt::log::error("basalt", "prefill fp4: BF16 rows come from the 256-row two-term tiles only");
+            std::exit(1);
+        }
         if (p.w_cols % 64 || (!wide && (p.w_cols / 64 * 36) % 8)) {
             basalt::log::error("basalt", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
                                (long long) p.w_cols);
@@ -171,7 +175,8 @@ void run(const Product& p, void* stream) {
         }
         GemmArgs a{};
         a.w_off = p.w_off; a.w_cols = (int) p.w_cols; a.half = (int) (p.w_rows / 2); a.a4 = (const uint8_t*) p.a4;
-        a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.dst_f16 = p.dst_f16; a.ld_dst = p.ld_dst;
+        a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.dst = p.dst; a.ld_dst = p.ld_dst;
+        a.dst_f16 = p.dst_bf16 ? p.dst_bf16 : p.dst_f16; a.bf16 = p.dst_bf16 != nullptr;
         a.tail_off = p.tail_off;
         a.a4s = p.ids ? (const uint8_t*) p.a4 + (size_t) p.tokens * (size_t) ((p.two ? 2 : 1) * p.w_cols / 2) : nullptr;
         a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n; a.dst_ids = p.dst_ids;
@@ -223,6 +228,19 @@ void run_experts(const Group& g, int i0, int n, void* stream) {
     if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }
     const int32_t* bh = g.bounds_host + i0;
     const int64_t r0 = bh[0], nr = bh[n] - r0;
+    if (g.two) {
+        Batch b;
+        b.n = n;
+        b.bounds = g.bounds_dev + i0; b.tile_off = g.toh; b.blk_off = g.blk; b.ids = g.ids;
+        b.a4x = g.a4x; b.gsx = g.gsx; b.tokens = g.tokens; b.total_rows = nr;
+        b.down_off = g.down_off; b.tail_off = g.tail_off;
+        b.h_bf16 = reinterpret_cast<uint16_t*>(g.h) - r0 * kFF; b.a4h = g.a4h; b.gsh = g.gsh; b.dm = g.dm;
+        b.n_embd = kN; b.ff = kFF;
+        b.two = true; b.blobs = g.blobs + i0;
+        plan_blocks(b.bounds, n, g.toh, g.blk, stream);   // the run's own tiles and blocks
+        run_batch(b, stream);
+        return;
+    }
     int64_t maxr = 0;
     for (int i = 0; i < n; ++i) maxr = std::max<int64_t>(maxr, bh[i + 1] - bh[i]);
     Product gu;   // gate/up from the token planes, straight to this run's H rows
@@ -270,12 +288,31 @@ void run_batch_phase(const Batch& b, void* stream, int phase, float* amax_out, c
     const int64_t blocks = max_blocks(b.total_rows, b.n);
     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
     const auto quantize = [&] {
-        uint8_t* const a4 = (uint8_t*) b.a4h;
-        if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, a4, b.gsh, amax_out, amax_in);
-        else if (kFF == 256) quantize_bf16_kernel<256><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, a4, b.gsh, amax_out, amax_in);
-        else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, a4, b.gsh, amax_out, amax_in);
+        const auto go = [&](auto* kernel) {
+            kernel<<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh, amax_out, amax_in);
+        };
+        if (kFF == 512) go(b.two ? quantize_bf16_kernel<512, true> : quantize_bf16_kernel<512>);
+        else if (kFF == 256) go(b.two ? quantize_bf16_kernel<256, true> : quantize_bf16_kernel<256>);
+        else go(b.two ? quantize_bf16_kernel<640, true> : quantize_bf16_kernel<640>);
         ck(cudaGetLastError(), "quantize_bf16");
     };
+
+    if (b.two) {
+        if (!b.blobs) { basalt::log::error("basalt", "prefill fp4: a two-term batch needs its blob table"); std::exit(1); }
+        Product p;
+        p.n = b.n; p.blobs = b.blobs; p.bounds = b.bounds; p.blk_off = b.blk_off; p.blocks = blocks; p.two = true;
+        Product gu = p;
+        gu.w_rows = 2 * kFF; gu.w_cols = kN; gu.a4 = b.a4x; gu.gs = b.gsx; gu.ids = b.ids; gu.tokens = b.tokens;
+        gu.swiglu = true; gu.tail_off = b.tail_off; gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF;
+        if (phase != 2) run(gu, stream);
+        quantize();
+        if (phase == 1) return;
+        Product dn = p;
+        dn.w_off = b.down_off; dn.w_rows = kN; dn.w_cols = kFF; dn.a4 = b.a4h; dn.gs = b.gsh; dn.tile_off = b.tile_off;
+        dn.dst = b.dm; dn.dst_bf16 = b.dm16; dn.ld_dst = kN;
+        run(dn, stream);
+        return;
+    }
 
     if (tma_fits(kN, kFF)) {
         tma::Args a{};

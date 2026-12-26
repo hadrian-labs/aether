@@ -73,6 +73,8 @@ struct Prefill::Impl {
     // the MoE half's combine, left to the next hc read (hc_read's cb) instead of written to bo; comb.Dm null: none
     HcCombine comb;
     float* mixed32(int64_t T, void* stream);
+    // the FFN half's rows as the FP4 experts' token planes and token scales (fp4_terms() terms a row)
+    void fp4_tokens(int64_t T, void* a4, float* gs, void* stream);
     // the BF16 hyper-connection matrices' rows (a pack without int8 or FP8 ones): the normed rows' BF16 image, the
     // bottleneck's, the gated rows
     uint16_t *xn16 = nullptr, *lo16 = nullptr;

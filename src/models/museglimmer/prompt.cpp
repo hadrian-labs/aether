@@ -7,6 +7,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split_blas.hpp"
@@ -23,6 +24,7 @@ namespace basalt::models::museglimmer {
 namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
+namespace fp8 = basalt::prefill::fp8;
 namespace mx = basalt::prefill::mxfp8;
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
@@ -39,7 +41,7 @@ struct PromptPath::Carve {
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = (size_t) g.chunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     // The two projection outputs are dead during attention. Size their storage
@@ -92,10 +94,17 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     } else {
         stq_ = StqPromptScratch{};
     }
+    win_ = {};
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        if (g.chunk == kChunk) {
+            wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+            blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        } else {   // the card is short of memory (fit_chunk)
+            window_workspace(g, win_.partial_floats, win_.tickets_n, true);
+            win_.partial = c.take<float>(win_.partial_floats);
+            win_.tickets = c.take<int32_t>(win_.tickets_n);
+        }
         zero_ = c.take<float>(1);
         dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
@@ -124,8 +133,8 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) m.geo().chunk * 4) != cudaSuccess ||
+        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) m.geo().chunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -190,15 +199,16 @@ bool PromptPath::unpark(std::string& err) {
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    if (win_.tickets_n) cudaMemset(win_.tickets, 0, win_.tickets_n * sizeof(int32_t));
     return true;
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    for (int i = 0; i < rows; ++i) io_h_[m_->geo().chunk + i] = (int32_t) (pos0 + i);
+    cudaMemcpyAsync(io_ + m_->geo().chunk, io_h_ + m_->geo().chunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
-    return io_ + kChunk;
+    return io_ + m_->geo().chunk;
 }
 
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1) {
@@ -216,19 +226,29 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+        io_h_[m_->geo().chunk + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + m_->geo().chunk, io_h_ + m_->geo().chunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     embed_tokens(m, io_, rows, x_, st);
-    const int32_t* pos = io_ + kChunk;
+    const int32_t* pos = io_ + m_->geo().chunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
 // The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
 // accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
+    if (!wb_) {
+        for (int t = 0; t < rows; t += wg::kRows) {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = w.K;
+            c.m[0] = {w.w, w.rows, w.scale, y + (size_t) t * ld, ld};
+            wg::gemm(c, static_cast<const uint16_t*>(act) + (size_t) t * w.K, std::min(wg::kRows, rows - t), win_, st);
+        }
+        return;
+    }
     bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
@@ -257,6 +277,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const auto attn_input = [&](int l) {
         if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
+        // an Aether pack's k and v read the same normed rows in FP8 (mlp_ holds nothing between two layers)
+        if (m.layer(l).k8.w) fp8::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, mlp_, nullptr, st);
     };
     if (l0 == 0) attn_input(0);
     // an 8-bit pack: the rows of this call as the one dense matrix of the block-scaled product, its plan written when
@@ -288,7 +310,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        else fp4d::product(w.qgkv.w, w.qgkv.scale, w.qgkv.rows, E, a4_, gs_, rows, qg_, QG, false, st);
+        if (w.k8.w) {
+            const fp8::Segment kv[2] = {{w.k8.w, kd, w.k8.scale, qg_ + 2 * qd, QG}, {w.v8.w, kd, w.v8.scale, qg_ + 2 * qd + kd, QG}};
+            fp8::gemm_segmented(kv, 2, E, mlp_, rows, fp8::Epilogue::Store, st);
+        }
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
@@ -341,9 +367,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
-        if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
-        for (int j = 0; j < kTaps; ++j)
+        for (int j = 0; j < kTaps; ++j)   // before the next layer's input: a tap's product goes through mlp_, which then holds it
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }

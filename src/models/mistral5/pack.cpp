@@ -1,8 +1,11 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
+#include "basalt/kernels/packed_expert.hpp"
 #include "basalt/model/pack_json.hpp"
 
+#include <cmath>
+#include <cstring>
 #include <sstream>
 
 namespace basalt::models::mistral5 {
@@ -36,6 +39,48 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
         }
         blocks.push_back(b);
     }
+    return true;
+}
+
+bool read_packed_dense(const Json& t, TensorRef& r, std::string& err) {
+    namespace pd = kernels::packed_dense;
+    const auto bad = [&](const std::string& what) {
+        err = "tensor " + r.name + ": " + what;
+        return false;
+    };
+    const Json* list = t.get("packed");
+    if (!list || list->items.empty() || list->items.size() > 2 || r.shape.size() != 2) return bad("no list of one or two packed parts");
+    uint64_t rows = 0, bytes = 0;
+    for (const Json& j : list->items) {
+        const auto number = [&](const char* k) { return j.get(k) ? j.get(k)->num() : 0.0; };
+        for (const char* k : {"rows", "runs", "bits", "mid", "unit"})
+            if (!j.get(k) || !j.get(k)->is_number()) return bad(std::string("a packed part without its ") + k);
+        pd::Matrix m;
+        const double nr = number("rows"), nn = number("runs"), nb = number("bits");
+        if (!(nr >= 1 && nr <= (double) r.shape[1]) || !(nn >= 1 && nn <= pd::kMaxRuns) || (nb != 4 && nb != 5)) return bad("a packed part of a size this engine does not run");
+        m.rows = (int) nr, m.runs = (int) nn, m.bits = (int) nb;
+        m.mid = (float) number("mid"), m.unit = (float) number("unit");
+        const Json* lv = j.get("levels");
+        const size_t n = (size_t) 2 << m.bits;
+        if (!lv || !lv->is_string() || lv->s.size() != 2 * n) return bad("a packed part without its " + std::to_string(n) + " levels");
+        for (size_t i = 0; i < n; ++i) {
+            int v = 0;
+            for (const char c : {lv->s[2 * i], lv->s[2 * i + 1]}) {
+                const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : 256;
+                v = 16 * v + d;
+            }
+            if (v > 127) return bad("a packed level that is no whole number up to 127");
+            m.level[i] = (uint8_t) v;
+        }
+        if (!(m.unit > 0.f) || !std::isfinite(m.unit) || !(m.mid >= 0.f && m.mid <= 127.f)) return bad("a packed part whose mid or unit makes no sense");
+        if ((uint64_t) m.runs * pd::kRun != r.shape[0]) return bad("a packed part of another width");
+        rows += (uint64_t) m.rows, bytes += pd::bytes(m.rows, m.runs, m.bits);
+        r.packed.push_back(m);
+    }
+    if (r.name == "output") return bad("the head cannot be packed: its rows are gathered and screened one by one");
+    if (r.shape[1] % 16) return bad("a packed matrix whose rows are no multiple of 16");
+    if (rows != r.shape[1] || bytes != r.bytes) return bad("packed parts that do not make up the matrix");
+    if (r.packed.size() == 2 && (r.packed[0].bits != 4 || r.packed[1].bits != 5)) return bad("two packed parts are 4 bits above 5");
     return true;
 }
 
@@ -136,6 +181,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         r.offset = sec->offset + t.get("offset")->u64();
+        if (r.type == kTypePackedDense && !read_packed_dense(t, r, err)) {
+            err = path + ": " + err;
+            return false;
+        }
         p.tensors.emplace(name, std::move(r));
     }
 
@@ -165,6 +214,32 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    if (p.file.find("experts.packed")) {   // u32 [layer][expert]: the bytes of each packed expert
+        std::vector<uint8_t> raw;
+        if (!p.file.read("experts.packed", raw, err)) return false;
+        const size_t n = (size_t) n_layers * g.n_expert;
+        if (raw.size() != n * 4) {
+            err = "experts.packed: " + std::to_string(raw.size()) + " bytes, not " + std::to_string(n * 4);
+            return false;
+        }
+        for (int l = 0; l < n_layers; ++l) {
+            ExpertLayer& el = p.experts[(size_t) l];
+            for (int e = 0; e < g.n_expert; ++e) {
+                uint32_t b = 0;
+                std::memcpy(&b, raw.data() + ((size_t) l * g.n_expert + e) * 4, 4);
+                if (b < kernels::packed::expert_bytes(0) || b > kernels::packed::expert_bytes(kernels::packed::kUnits) ||
+                    (b - kernels::packed::expert_bytes(0)) % (kernels::packed::kUnitLong - kernels::packed::kUnitShort)) {
+                    err = "experts.packed: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " cannot have " + std::to_string(b) + " bytes";
+                    return false;
+                }
+                el.packed_bytes.push_back(b);
+            }
+            if (el.offset + el.ram_bytes(g.n_expert) > p.experts_range.size()) {
+                err = "experts.packed: layer " + std::to_string(l) + " ends past the experts section";
+                return false;
+            }
+        }
+    }
     return true;
 }
 

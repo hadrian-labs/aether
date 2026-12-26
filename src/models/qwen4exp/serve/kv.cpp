@@ -485,7 +485,7 @@ bool Engine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     int64_t held = 0;   // the evicted experts the peer already holds
     for (const int32_t i : off) {
         if (pres[(size_t) i] >= 0) ++held;
-        else in[pool_of((size_t) i)].push_back(i);
+        else if (basalt::core::PeerExperts::takes(i / g.n_expert, i % g.n_expert)) in[pool_of((size_t) i)].push_back(i);
     }
     for (size_t i = 0; i < pres.size(); ++i)
         if (pres[i] >= 0 && !in[pool_of(i)].empty()) on[pool_of(i)].push_back((int32_t) i);

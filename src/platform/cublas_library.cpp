@@ -120,7 +120,7 @@ Loaded load() {
 #define BASALT_CUBLAS_RESOLVE(lib, name, params, args)                                                                    \
     s.table.name = s.libs[lib].sym<decltype(s.table.name)>(#name);                                                             \
     if (s.table.name == nullptr) {                                                                                        \
-        s.info.problem = files[lib] + " has no " #name ", which this Basalt calls";                                     \
+        s.info.problem = files[lib] + " has no " #name ", which this Aether calls";                                     \
         return s;                                                                                                         \
     }
     BASALT_CUBLAS_FUNCTIONS(BASALT_CUBLAS_RESOLVE)
@@ -167,7 +167,7 @@ std::string cublas_missing_line(const CublasLibrary& lib) {
     return "cuBLAS " + major + " did not load (" + lib.problem + "): download a CUDA " + major +
            " libcublas zip from https://developer.download.nvidia.com/compute/cuda/redist/libcublas/" +
            redist_arch + "/ and copy " + dlls +
-           " beside basalt.exe (or put that folder on PATH), or install the CUDA " + major +
+           " beside aether.exe (or put that folder on PATH), or install the CUDA " + major +
            " toolkit from https://developer.nvidia.com/cuda-downloads";
 #else
     const std::string where = "put its library folder on the loader path (ldconfig, or LD_LIBRARY_PATH)";

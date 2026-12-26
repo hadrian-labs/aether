@@ -35,6 +35,7 @@ struct GemmArgs {
     float cg, cu;             // FLAT SWIGLU: the softcaps (each applied when > 0)
     float swiglu_limit;       // FLAT SWIGLU: optional clamped SwiGLU limit (> 0: gate <= limit, up in [-limit, limit])
     int gelu;                 // FLAT SWIGLU: the tail-scaled GELU gate in place of the SwiGLU
+    int bf16;                 // the 256-row tiles: dst_f16 takes BF16 rows
 };
 
 // The weight row behind B tile row sr of block rb: 128 consecutive rows, or (SWIGLU) the block's 64 gate rows and the
@@ -365,11 +366,21 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
     }
 }
 
+// Two values as BF16 or FP16 bits
+__device__ __forceinline__ uint32_t pack16(float x, float y, bool bf16) {
+    if (bf16) {
+        const __nv_bfloat162 v = __floats2bfloat162_rn(x, y);
+        return *reinterpret_cast<const uint32_t*>(&v);
+    }
+    const __half2 v = __floats2half2_rn(x, y);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
-    const int rb = blockIdx.x, y = blockIdx.y;
+    const int rb = blockIdx.x, y = a.blk_off[0] + (int) blockIdx.y;
     if (y >= a.blk_off[a.n]) return;
     int lo = 0, hi = a.n;
     while (hi - lo > 1) {
@@ -496,12 +507,10 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
             if (SWIGLU && a.dst_f16) {
                 uint16_t* out = a.dst_f16 + (row0 + t) * a.ld_dst + rb * 128 + warp_n * 32 + 2 * tig;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const __half2 h2 = __floats2half2_rn(
+                for (int r = 0; r < 4; ++r)
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = pack16(
                         flat_gate(a, acc[mt][r][2 * h] * g, acc[mt][r + 4][2 * h] * g, tail, inv_cg, inv_cu),
-                        flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu));
-                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&h2);
-                }
+                        flat_gate(a, acc[mt][r][2 * h + 1] * g, acc[mt][r + 4][2 * h + 1] * g, tail, inv_cg, inv_cu), a.bf16 != 0);
             } else if (SWIGLU) {
                 float* out = a.dst + (row0 + t) * a.ld_dst + rb * 128 + warp_n * 32 + 2 * tig;
 #pragma unroll
@@ -513,10 +522,8 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                 const int64_t orow = a.dst_ids ? a.dst_ids[row0 + t] : row0 + t;
                 uint16_t* out = a.dst_f16 + orow * a.ld_dst + rb * kRows256 + warp_n * 64 + 2 * tig;
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const __half2 h2 = __floats2half2_rn(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
-                    *reinterpret_cast<uint32_t*>(out + 8 * r) = *reinterpret_cast<const uint32_t*>(&h2);
-                }
+                for (int r = 0; r < 8; ++r)
+                    *reinterpret_cast<uint32_t*>(out + 8 * r) = pack16(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g, a.bf16 != 0);
             } else {
                 const int64_t orow = a.dst_ids ? a.dst_ids[row0 + t] : row0 + t;
                 float* out = a.dst + orow * a.ld_dst + rb * kRows256 + warp_n * 64 + 2 * tig;

@@ -119,7 +119,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (!mtp) experts.resize((size_t) g.n_moe);
     const int layers = (int) experts.size();
     p.experts_total = (int64_t) layers * g.n_expert;
-    for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+    for (const ExpertLayer& e : experts) p.experts_total_bytes += e.ram_bytes(g.n_expert);
     p.host.available = ask.host_available;
     if (req.sessions > 1) {
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
@@ -312,6 +312,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "mistral5: unsupported --kv '" + ask.kv + "' (use fp8 or int8)";
         return;
     }
+    if ((landing_bytes(read.pack.experts) > 0 || has_packed_dense(read.pack)) && req.gpus.cards.size() > 1) {
+        p.reason = std::string("mistral5: ") + kPackedOneCard;
+        return;
+    }
     if (tensor) {
         plan_tensor(ask, read.pack, p);
         return;
@@ -329,7 +333,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.longest = g.context_length;
     const int layers = (int) experts.size();
     p.experts_total = (int64_t) layers * g.n_expert;
-    for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+    for (const ExpertLayer& e : experts) p.experts_total_bytes += e.ram_bytes(g.n_expert);
     p.host.available = ask.host_available;
 
     model::CardMemory c;
@@ -393,11 +397,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.host.pinned += ImageEncoder::staged_bytes(g);
         }
     }
+    if (const uint64_t room = unpack_room_bytes(read.pack)) d.bytes += core::cuda_malloc_bytes(room);
     c.weights = d.bytes;
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
     if (c.free > c.weights + kContextBytes)   // the start reads the free memory with its context made
         c.weights += vhead_bytes(g, experts, sz, want, req.expert_cache, c.free - c.weights - kContextBytes, c.reserve);
+    c.weights += landing_bytes(experts);
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
@@ -419,7 +425,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
 
     model::TierAsk t;
-    for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);
+    for (const ExpertLayer& e : experts) {
+        t.blob.push_back(e.blob_bytes);
+        if (!e.packed_bytes.empty()) t.ram.push_back(e.ram_bytes(g.n_expert) / (uint64_t) g.n_expert);
+    }
     t.n_expert = g.n_expert;
     t.top_k = g.n_used;
     t.copies = r.copies;

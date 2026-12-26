@@ -299,14 +299,31 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         bool need_v8 = false;
+        bool need_v8_mix = false;
         for (int64_t l = 0; lay.native && l < lay.n_layers; ++l) {
             if (lay.has_per_expert(l) && basalt::kernels::cpu::stq_pair_supported(lay.gu_type(l, 0))) {
                 need_v8 = true;
-                break;
+            }
+            if (lay.is_per_expert_fp4_mx8(l)) {
+                need_v8_mix = true;
             }
         }
         if (need_v8)
             v8_descs_ = b.take<basalt::kernels::Exl3ExpertDesc>((uint64_t) g.n_layers * (uint64_t) g.n_expert);
+        if (need_v8_mix) {
+            const uint64_t capx = (uint64_t) T * (uint64_t) K;
+            v8_is_mx8_d_ = b.take<uint8_t>((uint64_t) g.n_layers * (uint64_t) g.n_expert);
+            v8_fp4_ptr_ = b.take<unsigned long long>(capx);
+            v8_fp4_start_ = b.take<int32_t>(capx + 1);
+            v8_fp4_counts_ = b.take<int32_t>(4);
+            v8_fp4_dst_ = b.take<int32_t>(capx);
+            v8_fp4_tok_ = b.take<int32_t>(capx);
+            v8_mx8_ptr_ = b.take<unsigned long long>(capx);
+            v8_mx8_start_ = b.take<int32_t>(capx + 1);
+            v8_mx8_counts_ = b.take<int32_t>(4);
+            v8_mx8_dst_ = b.take<int32_t>(capx);
+            v8_mx8_tok_ = b.take<int32_t>(capx);
+        }
     }
     return b.used;
 }
@@ -474,6 +491,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (cudaMemcpy(v8_descs_, hd.data(), hd.size() * sizeof(basalt::kernels::Exl3ExpertDesc),
                        cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "verify: v8 STQ expert descriptor upload failed";
+            return false;
+        }
+    }
+    if (v8_is_mx8_d_ != nullptr) {
+        const auto& lay = basalt::kernels::cpu::expert_layout();
+        std::vector<uint8_t> hf((size_t) g.n_layers * (size_t) g.n_expert, 0);
+        for (int64_t l = 0; lay.native && l < g.n_layers && l < lay.n_layers; ++l) {
+            if (!lay.is_per_expert_fp4_mx8(l)) continue;
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                hf[(size_t) l * (size_t) g.n_expert + (size_t) e] = (lay.gu_type(l, e) == 46) ? 1u : 0u;
+        }
+        if (cudaMemcpy(v8_is_mx8_d_, hf.data(), hf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "verify: v8 NVFP4/MXFP8 expert format table upload failed";
             return false;
         }
     }

@@ -824,6 +824,7 @@ int main(int argc, char** argv) {
     try {
         test_residual(expect);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
+        expect(test_put_rows(), "put_rows: the processor's rows on their own pairs only");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");

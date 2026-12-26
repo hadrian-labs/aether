@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-            std::printf("usage: basalt-device [--max-context N] [--selftest] [--list-devices] [--link-rates] [--integrated]\n"
+            std::printf("usage: aether-device [--max-context N] [--selftest] [--list-devices] [--link-rates] [--integrated]\n"
                         "  --max-context N context length for the memory plan (default 20480)\n"
                         "  --list-devices  every GPU the runtime enumerates, numbered as\n"
                         "                  CUDA_VISIBLE_DEVICES numbers them, and whether this binary can run it\n"
@@ -144,7 +144,7 @@ int main(int argc, char** argv) {
             } catch (const basalt::core::CudaError&) {
                 std::printf("selftest: over-allocation refused as required\n");
             }
-            std::printf("basalt-device selftest OK\n");
+            std::printf("aether-device selftest OK\n");
         }
         return 0;
     } catch (const std::exception& e) {

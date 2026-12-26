@@ -11,6 +11,33 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
+// An Aether pack holds the q and k norms' weights a layer, all one value: q's is this engine's q_scale, k's is 1.
+bool aether_q_scale(Pack& p, std::string& err) {
+    float q = 0.f;
+    for (int l = 0; l < p.geo.n_layers; ++l)
+        for (const char* n : {"attn_q_norm", "attn_k_norm"}) {
+            const std::string name = "blk." + std::to_string(l) + "." + n + ".weight";
+            const TensorRef* t = p.find(name);
+            std::vector<float> f((size_t) p.geo.hd);
+            if (!t || t->bytes != f.size() * 4) {
+                err = name + (t ? " is not fp32 [head_dim]" : " is missing");
+                return false;
+            }
+            core::FileRange r;
+            r.path = p.file.path(), r.offset = t->offset, r.bytes = t->bytes;
+            if (!core::read_range_at(r, 0, f.data(), t->bytes, err)) return false;
+            const bool is_q = n[5] == 'q';
+            if (is_q && l == 0) q = f[0];
+            for (const float v : f)
+                if (v != (is_q ? q : 1.f)) {
+                    err = name + " is not one value (q the same in every layer, k 1)";
+                    return false;
+                }
+        }
+    p.geo.q_scale = q;
+    return true;
+}
+
 }  // namespace
 
 bool text_table(Pack& p, std::string& err) {
@@ -79,14 +106,27 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.n_kv = (int) num("attention.head_count_kv");
     g.hd = (int) num("attention.key_length");
     g.window = (int) num("attention.sliding_window");
-    g.swa = bools(k("attention.sliding_window_pattern"));
+    p.aether = kv->get("museglimmer.stq.gu_types") && kv->get("museglimmer.stq.d_types");
+    if (p.aether) {   // every full_attention_interval-th layer is global
+        g.modules_mib = 64;   // measured: with 1,000 MiB of the card taken by others, a 20,000-token read left 398 MiB free
+        const int every = (int) num("attention.full_attention_interval");
+        for (int l = 0; l < g.n_layers && every > 0; ++l) g.swa.push_back((l + 1) % every != 0);
+        p.aether_gu = ints(k("stq.gu_types"));
+        p.aether_d = ints(k("stq.d_types"));
+        if ((int) p.aether_gu.size() != g.n_layers || (int) p.aether_d.size() != g.n_layers) {
+            err = path + ": museglimmer.stq names other layers than block_count";
+            return false;
+        }
+    } else {
+        g.swa = bools(k("attention.sliding_window_pattern"));
+    }
     g.rms_eps = (float) num("attention.layer_norm_rms_epsilon");
-    g.post_eps = (float) num("attention.post_norm_epsilon");
-    g.q_scale = (float) num("attention.q_scale");
+    g.post_eps = (float) num(p.aether ? "attention.post_norm_rms_epsilon" : "attention.post_norm_epsilon");
+    if (!p.aether) g.q_scale = (float) num("attention.q_scale");   // an Aether pack's is its q norm (aether_q_scale)
     g.rope_base = (float) num("rope.freq_base");
     g.out_mult = (float) num("output_multiplier");
     g.softcap = (float) num("final_logit_softcapping");
-    g.image_token = (int) num("image_token_id");
+    if (!p.aether || kv->get("museglimmer.image_token_id")) g.image_token = (int) num("image_token_id");
     g.context_length = (int64_t) num("context_length");
     if (const Json* t = kv->get("tokenizer.ggml.tokens")) g.n_vocab = (int) t->count;
     if (!missing.empty()) {
@@ -190,9 +230,17 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
+    if (p.aether && !aether_q_scale(p, err)) {
+        err = path + ": " + err;
+        return false;
+    }
     if (!text_table(p, err)) {
         err = path + ": " + err;
         return false;
+    }
+    if (p.aether) {
+        p.has_stq = true;
+        return true;
     }
     if (p.has_stq) {
         const Json* sm = meta.get("stq");

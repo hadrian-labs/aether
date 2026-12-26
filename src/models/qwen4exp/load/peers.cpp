@@ -15,7 +15,11 @@ void TierPeers::set_open(const Open& in) {
     // the experts the main card lacks, then the copies, dealt only from the room those leave: the main card's
     // experts, coldest first, which are the slots the elastic KV takes first.  Beside a main card that holds every
     // expert the peer holds copies alone
-    deal_ = peer_deal_list(*in.profile, [&](int32_t l, int32_t e) { return in.main->slot_of(l, e) >= 0; }, in.copies);
+    std::vector<std::pair<int32_t, int32_t>> eligible;
+    eligible.reserve(in.profile->size());
+    for (const auto& pr : *in.profile)
+        if (basalt::core::PeerExperts::takes(pr.first, pr.second)) eligible.push_back(pr);
+    deal_ = peer_deal_list(eligible, [&](int32_t l, int32_t e) { return in.main->slot_of(l, e) >= 0; }, in.copies);
 }
 
 bool TierPeers::peer_card(size_t card, int device, std::string& err) {

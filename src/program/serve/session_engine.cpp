@@ -136,6 +136,7 @@ void SessionRuntime::print_info() {
                                           : std::string();
     const std::string resident = o.resident_budget_given
         ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
+    if (int64_t over = 0, drafter = 0; room_command(over, drafter)) std::printf("INFO card_room=1\n");   // ROOM has an answer
     std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
                 slots.c_str(), resident.c_str());
@@ -176,6 +177,13 @@ bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, 
         return false;
     }
     return model_reply(reserve, slots, reply);
+}
+
+bool SessionRuntime::room_command(int64_t& over_mib, int64_t& drafter_mib) {
+    int64_t over = 0, drafter = 0;
+    if (!session().card_room(over, drafter)) return false;
+    over_mib = over >> 20, drafter_mib = drafter >> 20;
+    return true;
 }
 
 void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply) {

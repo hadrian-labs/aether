@@ -190,7 +190,7 @@ bool gpu_memory_pages() { return true; }
 bool StayAwake::supported() noexcept { return true; }
 
 StayAwake StayAwake::acquire(const char* reason) {
-    std::wstring wreason = to_wide(reason != nullptr && reason[0] != '\0' ? reason : "Basalt serving");
+    std::wstring wreason = to_wide(reason != nullptr && reason[0] != '\0' ? reason : "Aether serving");
     REASON_CONTEXT ctx{};
     ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
     ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;

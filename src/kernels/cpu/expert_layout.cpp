@@ -53,6 +53,16 @@ bool cpu_avx512_ok() {
     return ok;
 }
 
+bool cpu_avx512_gfni_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx512_ok()) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        platform::cpuid(7, 0, r);
+        return ((r[2] >> 6) & 1u) && ((r[2] >> 8) & 1u);
+    }();
+    return ok;
+}
+
 bool cpu_avx2_ok() {
     static const bool ok = [] {
         if (cpu_isa_cap() < 2) return false;

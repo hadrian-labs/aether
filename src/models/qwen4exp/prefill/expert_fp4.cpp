@@ -7,12 +7,23 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <vector>
 
 namespace basalt::prefill {
 using namespace detail;
+
+const unsigned long long* Prefill::Run::Chunk::Experts::fp4_blobs(const uint8_t* const* blob, int n, unsigned long long* table) {
+    static_assert(fp4::kMaxBatch <= mxfp8::kTableMax && fp4::kMaxExperts <= mxfp8::kTableMax);
+    if (fp4_terms() != 2) return nullptr;
+    mxfp8::BlobTable t;
+    t.n = n;
+    std::copy_n(blob, n, t.blob);
+    mxfp8::write_table(t, table, m.cs);
+    return table;
+}
 
 bool Prefill::Run::Chunk::Experts::fp4_fused() {
     if (static bool said = false; !said) {
@@ -21,8 +32,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     }
     const int E = (int) m.g->n_expert;
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
-    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
+    m.fp4_tokens(T, fp.a4x, fp.gsx, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
@@ -87,6 +97,9 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         core::progress_beat();
+        // TP=2 runs the layer's batches after this loop: each keeps its own part of the table
+        b.blobs = fp4_blobs(b.blob, b.n, fp.blobs + (tp ? e0 : 0));
+        b.two = b.blobs != nullptr;
         if (tp && k == k0) { tp_batches.push_back(b); continue; }
         if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
         fp4::run_batch(b, m.cs);
@@ -122,11 +135,14 @@ bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fg.bounds_host = m.bounds_host.data() + fp4_j0;
     fg.bounds_dev = m.bounds_dev + fp4_j0;
     fg.ids = m.src_dev; fg.a4x = fp.a4x; fg.gsx = fp.gsx; fg.tokens = T;
-    fg.down_off = lay.fmt[(size_t) l].down_off;
-    fg.tail_off = lay.fmt[(size_t) l].bytes - lay.fmt[(size_t) l].tail;
+    const basalt::kernels::cpu::NativeFmt& f = format_of(false);
+    fg.down_off = f.down_off;
+    fg.tail_off = f.bytes - f.tail;
     fg.h = m.H; fg.dm = m.Dm;
     fg.n_embd = (int) N; fg.ff = (int) FF;
-    fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel;
+    fg.a4h = fp.a4h; fg.gsh = fp.gsh; fg.toh = fp.toh; fg.rel = fp.rel; fg.blk = fp.blk;
+    fg.blobs = experts.fp4_blobs(fg.blob, fg.n, fp.blobs);
+    fg.two = fg.blobs != nullptr;
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];

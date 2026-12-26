@@ -4,6 +4,7 @@
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
 
+#include "basalt/core/card_squeeze.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/device.hpp"
@@ -169,6 +170,7 @@ public:
         core::gpu_left_running().store(true);
     }
     bool wedged() const { return wedged_; }
+    cudaError_t card_free(size_t* free_b, size_t* total_b) const;
     uint64_t held_free(uint64_t base) const { return std::max(spare_ ? spare_ : base, reserve_); }
     /// The counted free VRAM a cache grow and a promote aim to leave without --vram-reserve-mib (plan_charge.hpp
     /// elastic_keep: a target from estimates, not a bound).
@@ -186,6 +188,10 @@ public:
     uint64_t room() const { return room_ > 0 ? (uint64_t) room_ : 0; }
     void account(int64_t mapped) { room_ -= mapped; }
     void sync_room();
+    /// Before a conversation reads: expert copies go back to RAM for what other programs took of the card since the start,
+    /// and the room is counted again when they leave.
+    bool make_way();
+    bool crowded() { return squeeze_.over() > 0; }
     /// Once a model, at the sessions' prepare after loading: what the server took on the card since (its checkpoint spare),
     /// before any request, comes into the count. The count reads the card again and copies go back until the card's spare is
     /// free, as at startup; an asked --vram-reserve-mib is checked against what is free then. Calls after a success change
@@ -363,6 +369,8 @@ private:
     uint64_t late_room() const;
     /// Copies `pairs` to the card in that order while `keep_free` bytes stay free (promote's body).
     uint64_t promote_pairs(const std::vector<size_t>& pairs, uint64_t keep_free);
+    core::CardSqueeze squeeze_;
+    uint64_t given_ = 0;   ///< the copies' bytes other programs have now (make_way): outside room()
     int64_t room_ = 0;   ///< room(): may run below 0 when the caches grow past what placement counted
     bool map_short_ = false;   ///< a promote could not map a page it counted (note_shortage)
     bool grow_short_ = false;  ///< a cache grow found the card short and none has mapped cleanly since (grow_short)

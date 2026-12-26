@@ -536,6 +536,23 @@ int main() {
         t.host_available = 4096 * kMiB + 400 * kMiB;   // RAM for a few places past the reserve: the rest in the file
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram + f.file == 26 && f.file > 0);
+        {   // packed experts, 3 MiB each in RAM: all of them there or none, whatever homes the card could hold
+            TierAsk k = t;
+            k.ram.assign(10, 3 * kMiB);
+            k.host_total = 8192 * kMiB;   // room for the 1920 MiB, short of them and the card's homes beside them
+            k.host_available = 16384 * kMiB;
+            const TierFit g = plan_tier(k);
+            CHECK(g.one_each == 40 * kMiB && g.one_each_ram == 30 * kMiB);
+            CHECK(g.main == 0 && g.ram == 64 && g.file == 0 && g.base == 64);   // (the card has room for 89 copies)
+            CardMemory card;
+            card.free = k.free;
+            MemoryPlan fits, too_small;
+            plan_tier_card(card, k, 10, "refused", fits, nullptr);
+            CHECK(fits.why.empty() && fits.host.expert_bytes == 1920 * kMiB);
+            k.host_available = 4096 * kMiB + 1000 * kMiB;
+            plan_tier_card(card, k, 10, "refused", too_small, nullptr);
+            CHECK(too_small.why.find("packed experts are kept in RAM, all of them: 1920 MiB") == 0);
+        }
         t.host_total = 1ull << 40;   // a machine with room for every expert twice over: the card holds copies
         t.host_available = 1ull << 40;
         t.free = 2048 * kMiB;

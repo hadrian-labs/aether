@@ -91,6 +91,24 @@ core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, 
     return res;
 }
 
+uint64_t landing_bytes(const std::vector<ExpertLayer>& experts) {
+    uint64_t largest = 0;
+    for (const ExpertLayer& e : experts)
+        for (uint64_t b : e.packed_bytes) largest = std::max(largest, b);
+    return largest ? core::PackedLanding::ring_bytes((size_t) largest) : 0;
+}
+
+uint64_t unpack_room_bytes(const Pack& pack) {
+    uint64_t largest = 0;
+    for (const auto& [name, t] : pack.tensors)
+        if (t.type == kTypePackedDense) largest = std::max(largest, mx8_bytes((int64_t) t.shape[1], (int64_t) t.shape[0]));
+    return largest;
+}
+
+bool has_packed_dense(const Pack& pack) {
+    return std::any_of(pack.tensors.begin(), pack.tensors.end(), [](const auto& t) { return t.second.type == kTypePackedDense; });
+}
+
 uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing, int64_t context,
                      int expert_cache, uint64_t free, uint64_t reserve) {
     if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, g.n_vocab, 1)) return 0;
@@ -102,7 +120,7 @@ uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts,
         const core::ExpertTier::Reserve res = tier_reserve(g, sizing, context, slot);
         room = std::max(room, res.homes + ((uint64_t) g.n_expert - n) * res.per_off + n * layers * slot);
     }
-    return free >= room + reserve + bytes ? bytes : 0;
+    return free >= room + landing_bytes(experts) + reserve + bytes ? bytes : 0;
 }
 
 Mistral5Model::Mistral5Model() = default;
@@ -303,6 +321,7 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
+    if (t && t->type == kTypePackedDense) return packed_mx8(*t, rows, K, reads, file, m, err);
     if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
         err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -321,6 +340,39 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     reads.add(it);
     m = {static_cast<const uint8_t*>(p), rows, K};
     weight_bytes_ += t->bytes;
+    return true;
+}
+
+// A packed matrix: it lies on the card as in the pack.
+bool Mistral5Model::packed_mx8(const TensorRef& t, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err) {
+    if ((int64_t) t.shape[1] != rows || (int64_t) t.shape[0] != K) {
+        err = t.name + " is not [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
+        return false;
+    }
+    auto* p = static_cast<uint8_t*>(device_buf(t.bytes));
+    if (!p) {
+        err = "out of device memory loading " + t.name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t.offset;
+    it.bytes = t.bytes;
+    it.dev = p;
+    it.device = device_;
+    reads.add(it);
+    PackedDense& d = packed_.emplace_back();
+    d.parts = (int) t.packed.size();
+    uint64_t in = 0;
+    for (int i = 0; i < d.parts; ++i) {
+        d.part[(size_t) i] = t.packed[(size_t) i];
+        d.part[(size_t) i].data = p + in;
+        in += kernels::packed_dense::bytes(d.part[(size_t) i].rows, d.part[(size_t) i].runs, d.part[(size_t) i].bits);
+    }
+    m = {};
+    m.rows = rows, m.K = K;
+    m.packed = d.part.data(), m.parts = d.parts;
+    weight_bytes_ += t.bytes;
     return true;
 }
 
@@ -396,6 +448,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
+    if ((landing_bytes(pack_.experts) > 0 || has_packed_dense(pack_)) && req.gpus.cards.size() > 1) return fail(kPackedOneCard);
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
@@ -494,6 +547,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
+    if (const uint64_t room = unpack_room_bytes(pack_)) {
+        if (!(unpack_room_ = static_cast<uint8_t*>(device_buf(room)))) return fail("the prompt's room for a dense matrix: " + std::to_string(room >> 20) + " MiB");
+        basalt::log::info("basalt mistral5", "packed dense matrices: a prompt unpacks one at a time into %.0f MiB",
+                          (double) room / (double) kMiB);
+    }
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
@@ -526,7 +584,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
     kv_pool_[0].pool.set_budget(sz.pool);
-    const uint64_t need = sz.need, cells = sz.cells;
+    const uint64_t need = sz.need + landing_bytes(pack_.experts), cells = sz.cells;   // (the tier opens the landing itself)
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
@@ -580,6 +638,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         lay.offset = el.offset;
         lay.blob_bytes = el.blob_bytes;
         lay.relu2 = g.clamp;
+        lay.packed_bytes = el.packed_bytes;
+        uint64_t in = 0;
+        for (uint64_t b : el.packed_bytes) lay.packed_offset.push_back(in), in += b;
         s.layers.push_back(lay);
     }
     s.path = req.paths.front();

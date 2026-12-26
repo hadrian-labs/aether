@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "basalt/kernels/cpu/pool.hpp"
+
 #include "basalt/prefill/moe_mxfp8.hpp"
 
 namespace basalt::kernels {
@@ -63,6 +65,14 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    /// On one card, a read of at most this many rows copies in only the experts its rows pick (pick()), and the processor
+    /// computes some of them. A longer one picks nearly all, and runs each layer beside the copies of the next: at 3,700 rows
+    /// on an RTX 5060 Ti that is the faster way again.
+    static constexpr int kPickRows = 3072;
+    /// Its staging holds this many experts a layer at most, for reads of at most 512 and 1,024 rows (a longer one: every
+    /// expert off the card), so that it borrows less from the copies. The processor takes what a layer picks beyond them.
+    static constexpr int kPickStage[2] = {160, 208};
+    static constexpr int kPickStageRows = 1024;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -111,8 +121,15 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// Prepare the staging buffers for a pass.
-    void start(cudaStream_t st);
+    /// Prepare the staging buffers for a pass of `chunks` chunks.
+    void start(int chunks, cudaStream_t st);
+    /// Whether the pass copies in picked experts only: each layer's between route() and experts() by pick(). Its buffers are
+    /// disjoint, so the mixer and the shared expert can run between the two, beside the copies.
+    bool picking() const { return picking_; }
+    void cancel_picks() { cpu_finish(-1); }   ///< a pass that failed: the pool's batch in hand ends
+    /// The processor computes the experts the fewest rows pick, from `lat`, while the others are copied in; experts() takes
+    /// their rows. `ids` loses the pairs it computes.
+    void pick(int l, const float* lat, int32_t* ids, int rows, cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes().
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
@@ -138,6 +155,8 @@ public:
 
 private:
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
+    /// `m`, or a packed matrix as MXFP8 in the model's one room for it: queue its product on `st` before the next one's unpacking.
+    Mx8 unpacked(const Mx8& m, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
@@ -153,6 +172,25 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    int32_t* ids_h_ = nullptr;          // pinned [kPickRows][n_used]: a layer's picks
+    cudaEvent_t picked_ev_ = nullptr;
+    std::vector<char> picked_;          // [n_expert] the layer's picks, for issue() (empty: every expert)
+    bool pick_layout_ = false, picking_ = false;
+    /// The processor's share of a layer's picked experts off the card (0.5 and 0.65 read alike, 0.35 slower: RTX 5060 Ti on
+    /// 8 PCIe 5 lanes beside 11 pool workers), and the rows (pairs) it takes at most.
+    static constexpr double kCpuShare = 0.5;
+    static constexpr int kCpuPairs = 10 * kPickStageRows;   // every pair of a read whose staging is smaller than a layer
+    float *lat_h_ = nullptr, *cpu_out_h_ = nullptr;   // pinned [kPickRows], [kCpuPairs][n_latent]
+    int32_t* cpu_pair_h_ = nullptr;                   // pinned [kCpuPairs]: each row's (row, slot) pair
+    const void** tab_h_ = nullptr;                    // pinned [2][n_expert]: a layer's rows of up_ptrs_ and dn_ptrs_
+    std::vector<const void*> up_, dn_;                // the host's copy of both tables
+    size_t down_off_ = 0;                             // the down matrix inside a blob
+    uint8_t* cpu_acts_ = nullptr;                     // [kPickRows][kNativeActBytes]
+    std::vector<basalt::kernels::cpu::ExpertJobMulti> cpu_jobs_;
+    size_t cpu_begun_ = 0;                            // the jobs handed to the pool
+    int cpu_pairs_ = 0;
+    bool cpu_running_ = false;
+    void cpu_finish(int l);
     PromptBuffers bufs_;
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
@@ -178,6 +216,8 @@ private:
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
         bool ready = false;       // already staged for the next use of this layer
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
+        int e = -1;               // the expert
+        uint64_t host_bytes = 0;  // of `host`: fewer than `bytes` when the expert is packed
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
     // staging on the main card's, as the RAM tier's do (no peer access between the cards; cudaMemcpyPeer through the
@@ -205,6 +245,8 @@ private:
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
     std::vector<size_t> batch_len_;
+    std::vector<int> kept_[2];         // [half] packed experts only: the staging slots that hold an expert for this layer or a later one
+    std::vector<char> batch_pinned_;   // [copy] packed experts only: whether its source is page-locked
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);

@@ -51,7 +51,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
             }
         }
-        prompt_->start(stream_);
+        prompt_->start(S, stream_);
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
@@ -101,6 +101,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->use(0);
     } catch (const std::exception& e) {
         prompt_->hold(false);
+        prompt_->cancel_picks();
         err = e.what();
         return false;
     }
@@ -112,11 +113,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows. On one card a short chunk copies in the experts its rows
+// pick (PromptPath::pick), about the time of 110 rows in windows. With a second card's experts it copies in every expert the
+// main card lacks (about a second when most are off it, the time of some 300 rows in windows).
 int Session::chunk_from() const {
-    constexpr int kCopiedFrom = 320;
-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
+    constexpr int kPickedFrom = 112, kCopiedFrom = 320;
+    if (!m_.experts_off()) return 2 * kRows;
+    return m_.tier()->peers().empty() ? kPickedFrom : kCopiedFrom;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
@@ -226,17 +229,21 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        if (tier->partial_lend()) {
-            if (!tier->lend(room))
-                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                                  " MiB)"};
-        } else if (tier->main_card_homes() > 0) {
-            tier->shrink();
-        } else {
-            tier->lend_all();
+        // another program can take some of what was just given up, so lending copies is asked again for what is short by then
+        cudaError_t status = cudaSuccess;
+        for (int round = 0;; ++round) {
+            bool lent = true;
+            if (tier->partial_lend()) {
+                lent = tier->lend(room);
+            } else if (tier->main_card_homes() > 0) {
+                tier->shrink();
+            } else {
+                tier->lend_all();
+            }
+            tier->settle();
+            status = core::gpu_mem_info(&free_b, &total_b);
+            if (status != cudaSuccess || !lent || free_b >= tier->free_floor() + room || !tier->partial_lend() || round == 7) break;
         }
-        tier->settle();
-        const auto status = core::gpu_mem_info(&free_b, &total_b);
         if (status != cudaSuccess || free_b < tier->free_floor() + room) {
             if (status != cudaSuccess) (void) cudaGetLastError();
             if (!prompt_->restore_tier(stream_, err)) return {model::Status::Error, "mistral5: " + err};

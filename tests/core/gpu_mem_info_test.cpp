@@ -139,6 +139,9 @@ int main() {
     // nvml_free above total: clamped to total before subtracting reserve
     check(paged_free_after_reserve((size_t) gib(20), (size_t) gib(20), card_total, res_700) == card_total - res_700,
           "WDDM nvml_free above total is clamped to total");
+    // planned by the card: the total stands in for the runtime budget, and the whole reserve still comes off the card's free memory
+    check(paged_free_after_reserve(card_total, nvml_free, card_total, res_700) == std::min(nvml_free, card_total) - res_700,
+          "planned by the card, the reserve comes off NVML's figure alone");
 
     std::printf("gpu_mem_info_test: %d checks passed\n", checks);
     return 0;

@@ -152,7 +152,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     std::vector<std::pair<int32_t, int32_t>> pick;
     uint64_t used = 0;
     for (const auto& pr : ranked) {
-        if (primary.slot_of(pr.first, pr.second) >= 0) continue;
+        if (primary.slot_of(pr.first, pr.second) >= 0 || !takes(pr.first, pr.second)) continue;
         const uint64_t b256 = slot_bytes(pr.first);
         if (used + b256 > budget) break;
         if (max_slots > 0 && (int64_t) pick.size() >= max_slots) break;
@@ -162,9 +162,17 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     return fill(pick, reads, err);
 }
 
+bool PeerExperts::takes(int64_t layer, int64_t expert) {
+    constexpr int kMxfp8 = 46;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    return !lay.has_per_expert(layer) || lay.gu_type(layer, expert) != kMxfp8;
+}
+
 uint64_t PeerExperts::slot_bytes(int64_t layer) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    const uint64_t b = lay.blob_bytes(layer);
+    int64_t e = 0;   // a layer that mixes formats: the size of the experts a peer takes
+    while (e < lay.n_expert && !takes(layer, e)) ++e;
+    const uint64_t b = e < lay.n_expert ? lay.blob_size(layer, e) : lay.blob_bytes(layer);
     return lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
 }
 
@@ -348,7 +356,7 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
     On on(device);
     if (pick.empty()) { err = "peer experts: no room or no expert left for the peer"; close(); return false; }
     std::vector<int64_t> sizes;
-    for (const auto& pr : pick) sizes.push_back((int64_t) lay.blob_bytes(pr.first));
+    for (const auto& pr : pick) sizes.push_back((int64_t) lay.blob_size(pr.first, pr.second));
     // in segments, so a sleep can give the slots' VRAM back and take it again at the same addresses
     cache_.set_segment_bytes(512ll << 20);
     const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
@@ -383,7 +391,7 @@ bool PeerExperts::verify_fill(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
     if (!cache_.verify_slot(res_[(size_t) (first_.first * n_expert_ + first_.second)], src_->blob(first_.first, first_.second), err,
-                            (int64_t) lay.blob_bytes(first_.first))) {
+                            (int64_t) lay.blob_size(first_.first, first_.second))) {
         err = "peer experts: " + err;
         return false;
     }
@@ -398,7 +406,10 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         return false;
     }
     const auto& f = lay.fmt[(size_t) layer];
-    auto L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.swiglu_limit, f.up_type);
+    // a layer of NVFP4 and MXFP8 experts: this card holds its NVFP4 ones alone (takes), whatever the layer's line says
+    const bool mixed = lay.is_per_expert_fp4_mx8(layer);
+    auto L = basalt::kernels::native_expert_layout(mixed ? 40 : f.gu_type, mixed ? 40 : f.d_type, f.n_embd, f.n_ff, f.swiglu_limit,
+                                                   mixed ? 40 : f.up_type);
     L.gate_softcap = f.gate_softcap;
     L.up_softcap = f.up_softcap;
     L.gelu = f.gelu;
@@ -455,7 +466,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
                 // A second copy serves no extra routes while another tier covers this expert.
                 if (!hold_[(size_t) (l * n_expert_ + e)]) vict.emplace_back(r0[e] >= 0 ? -1.0f : u[e], e);
             }
-            else if (r0[e] < 0 && u[e] >= 2.0f && (inflight.empty() || !inflight[(size_t) (l * n_expert_ + e)])) cand.emplace_back(u[e], e);
+            else if (r0[e] < 0 && u[e] >= 2.0f && takes(l, e) && (inflight.empty() || !inflight[(size_t) (l * n_expert_ + e)])) cand.emplace_back(u[e], e);
         }
         if (cand.empty() || vict.empty()) continue;
         std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -482,7 +493,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             if (!fsrc_->has_resident(s.layer, s.out)) {
                 uint8_t* dst = fsrc_->spare_take(s.layer, off);
                 if (dst == nullptr) continue;
-                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
+                if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_size(s.layer, s.out),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
                     fsrc_->spare_return(s.layer, off);
                     return false;
@@ -497,7 +508,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(s.layer, s.in), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
@@ -545,6 +556,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
     // holds them, adapt can reuse that copy for a different expert on its next round.
     if (res_[i_out] >= 0) { ++refill_skips_.destination_mapped; return true; }
     if (blob == nullptr) { ++refill_skips_.missing_host_copy; return true; }
+    if (!takes(lout, out)) return true;   // the CPU computes it
     for (const auto& p : pending_)
         if ((size_t) p.first == i_out) { ++refill_skips_.destination_in_flight; return true; }
     for (const Evict& x : evicting_) {
@@ -553,7 +565,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
     }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     On on(device_);
-    if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_bytes(lout), cudaMemcpyHostToDevice,
+    if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), blob, (size_t) lay.blob_size(lout, out), cudaMemcpyHostToDevice,
                             refill_), "reassign", err))
         return false;
     res_[i_in] = kNotResident;
@@ -565,7 +577,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
 bool PeerExperts::copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err) {
     const uint8_t* p = slot_ptr(layer, expert);
     if (p == nullptr) { err = "peer experts: an expert to copy out is not resident"; return false; }
-    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+    return ck(cudaMemcpyPeerAsync(dst, 0, p, device_, (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, expert),
                                   stream), "copy to the primary", err);
 }
 
@@ -590,7 +602,7 @@ bool PeerExperts::give_back(const std::vector<std::pair<int32_t, int32_t>>& lent
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
                 "give back", err))
             return false;
     }
@@ -619,7 +631,8 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
         if (res_[i] >= 0 && res_[i] < (int32_t) holder.size()) holder[(size_t) res_[i]] = (int32_t) i;
     std::vector<std::pair<int32_t, int32_t>> change;
     for (const auto& [slot, i] : want)
-        if (slot >= 0 && slot < (int32_t) holder.size() && i >= 0 && (size_t) i < res_.size() && holder[(size_t) slot] != i)
+        if (slot >= 0 && slot < (int32_t) holder.size() && i >= 0 && (size_t) i < res_.size() && holder[(size_t) slot] != i &&
+            takes(i / n_expert_, i % n_expert_))
             change.emplace_back(slot, i);
     for (const auto& [slot, i] : change) {   // every expert leaving or changing slot stops being resident first
         if (holder[(size_t) slot] >= 0) res_[(size_t) holder[(size_t) slot]] = kNotResident;
@@ -632,7 +645,7 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) continue;
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, refill_),
+        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(l, e), cudaMemcpyHostToDevice, refill_),
                 "place", err))
             return false;
         done.emplace_back(slot, i);
@@ -672,7 +685,7 @@ bool PeerExperts::wake(std::string& err, std::function<bool(const void*, uint64_
         const int64_t l = i / n_expert_, e = i % n_expert_;
         const uint8_t* b = src_->blob(l, e);
         if (b == nullptr) { err = "peer experts: a lent expert has no host copy"; return false; }
-        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_bytes(l)});
+        copies.push_back({b, (uint8_t*) cache_.device_slot(slot), (uint64_t) lay.blob_size(l, e)});
     }
     std::sort(copies.begin(), copies.end(),
               [](const Copy& x, const Copy& y) { return std::less<const uint8_t*>()(x.src, y.src); });
@@ -725,7 +738,7 @@ bool PeerExperts::issue_pending(bool wait) {
             continue;
         }
         if (b == nullptr ||
-            cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_bytes(x.layer), cudaMemcpyHostToDevice,
+            cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_size(x.layer, x.in), cudaMemcpyHostToDevice,
                             refill_) != cudaSuccess) {
             basalt::log::warn("basalt", "peer experts: an exclusive swap failed (layer %d, expert %d)", (int) x.layer,
                          (int) x.in);

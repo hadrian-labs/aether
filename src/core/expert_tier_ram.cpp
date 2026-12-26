@@ -131,7 +131,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
             // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
             // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
-            if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
+            if ((has_per_expert(l) || lead_on_ || s_.layers[(size_t) l].packed()) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
                 spare_[(size_t) l] = -1;
                 uint64_t off = 0;
@@ -139,7 +139,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     const size_t idx = (size_t) l * n_expert_ + (size_t) e;
                     if (ram_idx_[idx] >= 0) {
                         ram_compact_off_[idx] = off;
-                        off += blob_bytes_at(l, e);
+                        off += host_bytes_at(l, e);
                     }
                 }
                 ram_compact_span_[(size_t) l] = off;
@@ -183,7 +183,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             core::LoadItem it;
             it.file = experts_file;
             it.off = blob_off_at(l, e);
-            it.bytes = blob_bytes_at(l, e);
+            it.bytes = host_bytes_at(l, e);   // (a packed expert has no home on a card)
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
                 plan.add(it);
@@ -270,6 +270,7 @@ bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
 
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
+    if (landing_.is_open() && !check_packed(err)) return false;   // before the first of them is unpacked
     // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
     if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
     init_sparse_down();
@@ -287,6 +288,11 @@ bool ExpertTier::attach(std::string& err) {
 // prompt staging share one layout with no per-transfer unpermute.
 void ExpertTier::init_sparse_down() {
     namespace kc = kernels::cpu;
+    if (landing_.is_open()) {   // packed: the processor reads W2 by columns as it lies, and the card gets it that way
+        sparse_down_ = true;
+        for (kc::NativeFmt& f : fmt_) f.sparse_down = f.packed = true;
+        return;
+    }
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
     if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;

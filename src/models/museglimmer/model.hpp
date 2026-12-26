@@ -4,7 +4,10 @@
 // blocks (Pack::mx8), the MLP's gate and up stacked.
 #pragma once
 
+#include "basalt/core/card_squeeze.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -25,7 +28,8 @@
 namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
-/// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
+/// Rows of a prompt chunk (prompt.hpp) at most: a window layer's ring holds its window and a chunk. An Aether pack takes
+/// the widest of kChunk, a half and a quarter of it that leaves room for a conversation (Geometry::chunk).
 constexpr int kChunk = 2048;
 
 /// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
@@ -55,12 +59,22 @@ struct LayerWeights {
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    Mat k8, v8;                           ///< an Aether pack's k and v, FP8 E4M3 with a tensor scale: qgkv then holds q and gate
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
+
+/// Sets the prompt chunk: kChunk, or for an Aether pack the widest of kChunk, a half and a quarter of it that `fits()`
+/// (called with the chunk set). The quarter stays when none does, for the refusal's figures.
+template <class Fits>
+void fit_chunk(Pack& pack, Fits&& fits) {
+    pack.geo.chunk = kChunk;
+    if (!pack.aether) return;
+    while (!fits() && pack.geo.chunk > kChunk / 4) pack.geo.chunk /= 2;
+}
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
@@ -84,6 +98,10 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    /// An Aether pack's token embedding: Q8_0 rows in page-locked RAM (null for other packs, whose table is embedding()),
+    /// and the ones its weightless norm multiplies by.
+    const uint8_t* embedding_q8() const { return static_cast<const uint8_t*>(embd_q8_.dev); }
+    const float* ones() const { return ones_; }
     const Mat& embedding() const { return embd_; }            ///< [vocab_rows][n_embd], NVFP4 or MXFP8 (Pack::mx8)
     const Mat& head() const { return head_; }                 ///< [vocab_rows][n_embd], the same
     const float* output_norm() const { return output_norm_; }
@@ -95,6 +113,8 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
+    /// ModelSession::card_room, on one card.
+    bool card_room(int64_t& over, int64_t& drafter);
     const DraftWeights& drafter() const { return *draft_; }
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
@@ -117,11 +137,17 @@ public:
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
     uint64_t card_spare() const { return card_spare_; }
+    /// The current card's free memory as this pack plans it.
+    void card_free(size_t* free_b, size_t* total_b) const;
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
+    bool fp8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool aether_q_gate(const std::string& name, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool aether_mlp(int l, core::LoadPlan& reads, int file, LayerWeights& w, std::string& err);
+    bool aether_embedding(core::LoadPlan& reads, int file, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
@@ -149,7 +175,10 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    core::MappedTable embd_q8_;
+    float* ones_ = nullptr;
     std::unique_ptr<DraftWeights> draft_;
+    core::CardSqueeze squeeze_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;
@@ -176,6 +205,12 @@ private:
 /// (the drafter's anchor and mask rows): embed_rows, or embed_rows_mx8 over an 8-bit pack's table.
 inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int rows, float* out, void* stream, bool norm = true) {
     const Geometry& g = m.geo();
+    if (const uint8_t* q8 = m.embedding_q8()) {
+        constexpr int kQ8_0 = 8;   // 32 codes and an fp16 scale a block
+        basalt::kernels::iq_embed_rows(kQ8_0, q8, (size_t) g.n_embd / 32 * 34, tokens, rows, g.n_embd, out, stream);
+        if (norm) stq_rms_norm_f32(out, m.ones(), g.rms_eps, rows, g.n_embd, out, stream);   // reads a row whole before writing it
+        return;
+    }
     const Mat& em = m.embedding();
     if (m.pack().mx8) embed_rows_mx8(em.w, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
     else embed_rows(em.w, em.scale, em.rows, tokens, rows, g.n_embd, g.rms_eps, out, stream, norm);
@@ -197,7 +232,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
                       bool mx8 = false, int rows = kRows);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + g.chunk + 95) / 96 * 96; }
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.

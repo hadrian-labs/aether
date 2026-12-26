@@ -36,6 +36,18 @@ struct ExpertLayout {
         const size_t i = (size_t) layer;
         return i < expert_bytes.size() && !expert_bytes[i].empty();
     }
+    /// Whether a v8 per-expert layer holds only NVFP4 (40) and MXFP8 (46) experts (Aether's mixed packs).
+    bool is_per_expert_fp4_mx8(int64_t layer) const {
+        if (!native || !has_per_expert(layer)) return false;
+        const size_t i = (size_t) layer;
+        for (size_t e = 0; e < expert_gu_type[i].size(); ++e) {
+            const int g = expert_gu_type[i][e], d = expert_d_type[i][e], u = expert_up_type[i][e];
+            const bool fp4 = (g == 40 && d == 40 && u == 40);
+            const bool mx8 = (g == 46 && d == 46 && u == 46);
+            if (!fp4 && !mx8) return false;
+        }
+        return !expert_gu_type[i].empty();
+    }
     uint64_t blob_offset(int64_t layer, int64_t expert) const {
         if (has_per_expert(layer)) return layer_offset(layer) + expert_off[(size_t) layer][(size_t) expert];
         return layer_offset(layer) + (uint64_t) expert * blob_bytes(layer);
@@ -70,6 +82,8 @@ struct ExpertLayout {
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere.
 bool cpu_avx512_ok();
+/// cpu_avx512_ok, with VBMI2 and GFNI (Ice Lake, Zen 4 and later): the packed experts' rows.
+bool cpu_avx512_gfni_ok();
 /// The VBMI-free AVX-512 kernels (IQ no-VBMI gate/up, EXL3, STQ PAIR1, MXFP4) require VNNI and BMI2, but no VBMI.
 bool cpu_avx512_novbmi_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
