@@ -2,7 +2,7 @@
 
 Linux x64 and Windows x64 with NVIDIA Blackwell (sm_120), and Arm64 with an integrated Blackwell GPU (sm_121): Linux on the DGX
 Spark and Windows on Arm on the RTX Spark laptops, described in [arm64](arm64.md). Basalt tests and benchmarks its
-engine on Linux x64; Aether's own work is tested and measured on Windows x64. The build job compiles both x64 systems and runs no tests.
+engine on Linux x64; Aether's own work is measured on Windows x64, and v1.1.0 was also tested on Linux x64 with one card (Ubuntu 24.04, Muse). The build job compiles both x64 systems and runs no tests.
 
 The main card is this build's Blackwell (sm_120 on x86-64, sm_121 on Arm64), with one exception in the multi-GPU tier: when built with `-DPEER_ADA=ON` or `-DPEER_AMPERE=ON`, a second card of sm_89 (Ada) or sm_86 / sm_80 (Ampere) can be a Flash-Next, GLM-5.3-Flash, DeepSeek or Hy4-flash peer that holds and
 computes experts (`gpu-mode peer`, [GPUs](configuration/gpus.md#an-older-peer-card)); every other path and every other
