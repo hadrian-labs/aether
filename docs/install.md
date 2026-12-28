@@ -1,14 +1,40 @@
-# Install Aether from a release
+# Install Aether
+
+Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/hadrian-labs/aether/main/install.ps1 | iex
+```
+
+Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hadrian-labs/aether/main/install.sh | sh
+```
+
+The script asks before it installs, puts everything into `Aether` in your home folder (Linux: `~/aether`) and starts `aether start`:
+
+| Command | What it does |
+| --- | --- |
+| `aether start` | checks the PC, lists the models that fit, downloads the one you choose and serves it; the last one is the default next time |
+| `aether start qwen4` | the same without asking which model; `aether start --list` shows the names |
+| `aether start --models-dir D:\Models` | keeps the models in another folder, and remembers it |
+| `aether start --port 8090` | passes any option of `aether serve` on |
+
+Run the install line again to update; the models stay. To remove Aether, delete its folder (and `~/.local/bin/aether` on Linux, or its
+`app\bin` in your PATH on Windows).
+
+## By hand, from a release
 
 For one Blackwell card and an x64 computer. Arm64 machines build from source ([Arm64](arm64.md)). Use PowerShell on Windows or a
 terminal on Linux, run one command at a time, and stop at the first error.
 
-## 1. Check your computer
+### 1. Check your computer
 
 Run `nvidia-smi`. If it does not list your card, install or update the NVIDIA driver first (the R580 branch or newer). Run
 `python --version` (Linux: `python3 --version`): Aether needs Python 3.12, 3.13 or 3.14. The full list is in [platforms](platforms.md).
 
-## 2. Unpack Aether
+### 2. Unpack Aether
 
 Open [Releases](https://github.com/hadrian-labs/aether/releases/latest), expand **Assets** and download the archive with `win64` or
 `linux-x86_64` in its name, not the source code. Unpack it. Open a terminal in the unpacked folder, where `bin`, `serve` and
@@ -21,7 +47,7 @@ Open [Releases](https://github.com/hadrian-labs/aether/releases/latest), expand 
 
 If you use [uv](https://docs.astral.sh/uv/getting-started/installation/), `uv sync` does both. Leave the `.venv` folder in place.
 
-## 3. Check the installation
+### 3. Check the installation
 
 | System | Command |
 | --- | --- |
@@ -31,7 +57,7 @@ If you use [uv](https://docs.astral.sh/uv/getting-started/installation/), `uv sy
 It prints one line for everything that is missing. The usual one is cuBLAS: install the CUDA 13 toolkit, or see
 [platforms](platforms.md#release-archives) for the two files alone. Then open a new terminal.
 
-## 4. Load a model
+### 4. Load a model
 
 Download an `.aether` file, for example [`Qwen4-35B-A3B-Single-GPU.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether)
 (29.4 GB) for a 16 GB card, into a folder of your own. Then start Aether:
@@ -44,7 +70,7 @@ Download an `.aether` file, for example [`Qwen4-35B-A3B-Single-GPU.aether`](http
 The console opens in your browser. Add the folder under **Models**, pick the file and load it. The console says beforehand whether the
 model fits your card.
 
-## 5. Use it
+### 5. Use it
 
 Chat in the console, or set an OpenAI client's base URL to `http://127.0.0.1:8080/v1`. Ctrl+C in the terminal stops Aether. Next time only
 the start command is needed; add the folder to it (`serve FOLDER --open`) to have its models listed at once.

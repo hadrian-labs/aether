@@ -15,37 +15,29 @@ Older cards (RTX 40 series and before) are not supported.
 
 - An NVIDIA Blackwell card and a driver of the R580 branch or newer.
 - Windows 10 (1903) or newer, or Linux with glibc 2.38 or newer (Ubuntu 24.04), on an x64 processor with AVX2.
-- Python 3.12 to 3.14.
-- cuBLAS 13: from the CUDA 13 toolkit, or [its two files alone](docs/platforms.md#release-archives).
+- Python 3.12 to 3.14 and cuBLAS 13; the installer fetches them if they are missing.
 
 Details: [platforms](docs/platforms.md). Arm64 machines (DGX Spark, RTX Spark) build from source: [Arm64](docs/arm64.md).
 
 ## Install
 
-Download the Windows or Linux archive from [Releases](https://github.com/hadrian-labs/aether/releases), unpack it, and open a terminal in
-the unpacked folder. Keep `bin` inside it.
-
-Windows:
+Windows, in PowerShell:
 
 ```powershell
-python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-.\bin\aether.exe doctor
-.\bin\aether.exe serve --open
+irm https://raw.githubusercontent.com/hadrian-labs/aether/main/install.ps1 | iex
 ```
 
 Linux:
 
 ```sh
-sudo apt install python3-venv           # Ubuntu and Debian
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-bin/aether doctor
-bin/aether serve --open
+curl -fsSL https://raw.githubusercontent.com/hadrian-labs/aether/main/install.sh | sh
 ```
 
-`doctor` names whatever is still missing, one line each. `serve --open` starts Aether without a model and opens the console: pick the folder
-with your `.aether` files, see what fits your card, and load one. Step by step: [installation](docs/install.md).
+It installs Aether into one folder of your account, without administrator rights, and opens a guide: it checks your PC, shows which models fit,
+downloads the one you choose and starts it. A download that stops continues where it was, and every file is checked against its published
+SHA-256. You need the NVIDIA driver; the guide can fetch the rest. Later, `aether start` is all you type.
+
+By hand, or to see each step: [installation](docs/install.md).
 
 ## Models
 
