@@ -19,4 +19,7 @@ bool read_server_args(int argc, char** argv, ServerArgs& out);
 
 int serve_subcommand(int argc, char** argv);
 
+/// `aether start [MODEL] [--models-dir DIR] [server args...]`: the guided start (serve/start.py).
+int start_subcommand(int argc, char** argv);
+
 }  // namespace basalt::program::cli

@@ -6,7 +6,10 @@
 namespace basalt::program::cli {
 
 void usage() {
-    basalt::log::raw_text(basalt::product::text("basalt serve --config FILE [--python PY] [server args...]\n"
+    basalt::log::raw_text(basalt::product::text("basalt start [MODEL] [--models-dir DIR] [--yes] [--list] [server args...]\n"
+                 "    guides from a fresh installation to a running model: checks the PC, lists the models that fit it,\n"
+                 "    downloads the chosen one and serves it.  With MODEL (a name from --list) it does not ask which\n"
+                 "basalt serve --config FILE [--python PY] [server args...]\n"
                  "basalt serve MODEL.basalt [--python PY] [server args...]\n"
                  "    runs the Python server (serve/) over this binary: the server reads its options and the engine flags\n"
                  "    from the config file and the command line (the model is the config's or MODEL.basalt, which stands\n"

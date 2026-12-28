@@ -14,6 +14,7 @@
 
 #include "basalt/log.hpp"
 #include "basalt/platform/dynlib.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 
 // X(library, function, parameters, arguments); library 0 is cuBLAS, 1 is cuBLASLt.
@@ -109,9 +110,10 @@ Loaded load() {
     Loaded s;
     const std::string files[2] = { file_name("cublas"), file_name("cublasLt") };
     s.info.file = files[0];
+    const std::string root = install_root(), beside = root.empty() ? root : root + "/bin";   // `aether start` puts NVIDIA's files there
     // cuBLASLt first: cuBLAS needs it, and on Windows a DLL's own dependencies resolve beside it only once loaded
     for (int i : { 1, 0 }) {
-        s.libs[i] = DynLib::open_app(files[i]);
+        s.libs[i] = DynLib::open_app(files[i], beside);
         if (!s.libs[i]) {
             s.info.problem = DynLib::open_error();
             return s;

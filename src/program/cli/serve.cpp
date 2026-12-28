@@ -70,6 +70,38 @@ bool read_server_args(int argc, char** argv, ServerArgs& out) {
     return true;
 }
 
+/// `basalt start [MODEL] [args...]`: runs serve/start.py over this binary, which ends in `basalt serve`. It checks the machine
+/// itself, so it starts on one where a check fails. Only returns on failure.
+int start_subcommand(int argc, char** argv) {
+    const std::string exe = basalt::platform::module_path(), root = basalt::platform::install_root();
+    if (exe.empty() || root.empty()) {
+        basalt::log::error("basalt start", "cannot find this binary and the directory above it");
+        return 1;
+    }
+    std::string python = basalt::platform::python_interpreter(root);
+    std::vector<std::string> rest;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if ((a == "--python" || a == "--models-dir") && i + 1 < argc) {
+            std::string value = argv[++i], real;
+            if (a == "--python") { python = value; continue; }
+            // the working directory changes below
+            rest.insert(rest.end(), {a, basalt::platform::absolute_path(value, real) ? real : value});
+        } else {
+            rest.push_back(a);
+        }
+    }
+    if (basalt::platform::set_working_dir(root) != 0) {
+        basalt::log::error("basalt start", "cannot enter %s", root.c_str());
+        return 1;
+    }
+    std::vector<std::string> args = {python, "-m", "serve.start", "--engine-bin", exe};
+    args.insert(args.end(), rest.begin(), rest.end());
+    basalt::platform::exec_replacing(args);
+    basalt::log::error("basalt start", "cannot run %s: %s", python.c_str(), std::strerror(errno));
+    return 1;
+}
+
 /// `basalt serve --config FILE` or `basalt serve MODEL.basalt [--python PY] [server args...]`: runs the Python server
 /// over this binary.  The server gets `--engine-bin` and the arguments with their model and config paths made absolute;
 /// a MODEL.basalt argument stands for `--model MODEL.basalt`. The checks of `basalt doctor` run first, and a problem
