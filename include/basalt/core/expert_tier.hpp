@@ -560,8 +560,14 @@ private:
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// A lead tier's expert only RAM homes (no second card holds it): a lend and a take-back favour its copy.
     bool ram_homed(int layer, int e) const { return !ram_home_.empty() && ram_home_[(size_t) layer * n_expert_ + e] != 0; }
-    bool cuda_pinned(int layer) const {
-        return layer >= 0 && (size_t) layer < ram_pins_.size() && ram_pins_[(size_t) layer].registered_bytes > 0;
+    bool cuda_pinned(int layer, int e) const {
+        const size_t span = ram_span(layer, e);
+        return span < ram_pins_.size() && ram_pins_[span].registered_bytes > 0;
+    }
+    /// The span of ram_allocations_ that holds expert (layer, e): a compact layer's part, else the layer's own.
+    size_t ram_span(int layer, int e) const {
+        const bool compact = !ram_compact_.empty() && ram_compact_[(size_t) layer];
+        return (compact ? (size_t) ram_part_[(size_t) layer * n_expert_ + (size_t) e] * n_layers_ : 0) + (size_t) layer;
     }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
@@ -727,12 +733,16 @@ private:
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
+    /// [part * n_layers + layer] the RAM spans. A compact layer's experts lie in kRamParts of them, most routed first, taken part
+    /// by part over the layers: where the pins end, every layer has its most routed experts pinned. Any other layer has part 0 only.
+    static constexpr int kRamParts = 4;
     std::vector<core::RamAllocation> ram_allocations_;
-    std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
+    std::vector<core::RamPin> ram_pins_;    ///< [span] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])
     std::vector<uint8_t> ram_compact_;      ///< [layer] 1 when v8 compact packing is active for this layer (homes_.file == 0)
     std::vector<uint64_t> ram_compact_span_;///< [layer] exact byte span of compact-packed RAM experts in this layer
-    std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in ram_[layer] when ram_compact_[layer]
+    std::vector<uint64_t> ram_compact_off_; ///< [layer * n_expert + e] byte offset in the expert's span when ram_compact_[layer]
+    std::vector<uint8_t> ram_part_;         ///< [layer * n_expert + e] its part when ram_compact_[layer]
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier

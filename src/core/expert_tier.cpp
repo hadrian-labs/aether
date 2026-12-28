@@ -66,10 +66,8 @@ ExpertTier::~ExpertTier() {
     if (copy_stream_) cudaStreamDestroy(copy_stream_);
     if (out_stream_) cudaStreamDestroy(out_stream_);
     if (fetch_stream_) cudaStreamDestroy(fetch_stream_);
-    for (size_t l = 0; l < ram_.size(); ++l) {
-        if (ram_[l] == nullptr) continue;
-        if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
-    }
+    for (size_t s = 0; s < std::min(ram_allocations_.size(), ram_pins_.size()); ++s)
+        if (ram_allocations_[s].data() != nullptr) core::unpin_ram(ram_allocations_[s].data(), ram_pins_[s]);
     ram_allocations_.clear();
     platform::free_aligned(act_);
     if (held_ev_) {
@@ -1030,13 +1028,13 @@ bool ExpertTier::check_packed(std::string& err) const {
 
 cudaError_t ExpertTier::to_card(uint8_t* dst, int layer, int e, const uint8_t* src, cudaStream_t stream, bool behind) {
     if (!s_.layers[(size_t) layer].packed()) return cudaMemcpyAsync(dst, src, blob_bytes_at(layer, e), cudaMemcpyHostToDevice, stream);
-    const PackedLanding::Copy c{src, (size_t) host_bytes_at(layer, e), dst, pinned(layer, e) && cuda_pinned(layer)};
+    const PackedLanding::Copy c{src, (size_t) host_bytes_at(layer, e), dst, pinned(layer, e) && cuda_pinned(layer, e)};
     return landing_.put(&c, 1, stream, behind);
 }
 
 uint8_t* ExpertTier::ram_ptr(int layer, int e) const {
     if (!ram_compact_.empty() && ram_compact_[(size_t) layer])
-        return ram_[(size_t) layer] + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
+        return ram_allocations_[ram_span(layer, e)].data() + (size_t) ram_compact_off_[(size_t) layer * n_expert_ + (size_t) e];
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
     return ram_[(size_t) layer] + (size_t) r * (size_t) s_.layers[(size_t) layer].blob_bytes;
 }

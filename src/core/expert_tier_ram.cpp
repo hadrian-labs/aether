@@ -125,6 +125,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+    ram_part_.assign((size_t) n_layers_ * n_expert_, 0);
+    std::vector<uint64_t> spans((size_t) n_layers_ * kRamParts, 0);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
             // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
@@ -134,43 +136,43 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             if ((has_per_expert(l) || lead_on_ || s_.layers[(size_t) l].packed()) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
                 spare_[(size_t) l] = -1;
-                uint64_t off = 0;
-                for (int e = 0; e < n_expert_; ++e) {
+                uint64_t all = 0, before = 0;
+                for (int e = 0; e < n_expert_; ++e)
+                    if (ram_idx_[(size_t) l * n_expert_ + (size_t) e] >= 0) all += host_bytes_at(l, e);
+                for (int r = 0; r < n_expert_; ++r) {
+                    const int e = ranked(l, r);
                     const size_t idx = (size_t) l * n_expert_ + (size_t) e;
-                    if (ram_idx_[idx] >= 0) {
-                        ram_compact_off_[idx] = off;
-                        off += host_bytes_at(l, e);
-                    }
+                    if (ram_idx_[idx] < 0) continue;
+                    const int part = (int) (before * kRamParts / all);   // (before < all: the cuts are by bytes)
+                    uint64_t& span = spans[(size_t) part * n_layers_ + (size_t) l];
+                    ram_part_[idx] = (uint8_t) part;
+                    ram_compact_off_[idx] = span;
+                    span += host_bytes_at(l, e);
+                    before += host_bytes_at(l, e);
                 }
-                ram_compact_span_[(size_t) l] = off;
+                ram_compact_span_[(size_t) l] = all;
             } else {
                 spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+                spans[(size_t) l] = s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
             }
         }
     }
     ram_t0_ = std::chrono::steady_clock::now();
     ram_queued_ = true;
-    // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
-    ram_allocations_.resize((size_t) n_layers_);
+    // the layout: one span per layer with its swap spare, or a compact layer's exact bytes in kRamParts spans
+    ram_allocations_.resize(spans.size());
     uint64_t ram_total = 0;
-    for (int l = 0; l < n_layers_; ++l) {
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l]
-                                  ? ram_compact_span_[(size_t) l]
-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
-        ram_total += core::ram_padded(span);
-    }
+    for (const uint64_t span : spans)
+        if (span > 0) ram_total += core::ram_padded(span);
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty();
-    for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
-        if (cover_ <= 0) continue;
-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
+    for (size_t s = 0; s < spans.size(); ++s) {
+        if (spans[s] == 0) continue;
+        if (!ram_allocations_[s].allocate(spans[s], true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
-        ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+        if (s < (size_t) n_layers_) ram_[s] = ram_allocations_[s].data();
     }
     // every expert's blob: into its RAM place, and onto the card that is its home, in the start's pass (the file's
     // share is not read)
@@ -475,11 +477,17 @@ bool ExpertTier::land_ram(std::string& err) {
         ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
-        int unpinned = 0;
-        for (const core::RamPin& p : ram_pins_) unpinned += p.registered_bytes == 0;
+        uint64_t all = 0, unpinned = 0;
+        std::string locked;
+        for (size_t s = 0; s < ram_pins_.size(); ++s) {
+            all += ram_allocations_[s].bytes();
+            if (ram_allocations_[s].bytes() == 0 || ram_pins_[s].registered_bytes > 0) continue;
+            unpinned += ram_allocations_[s].bytes();
+            locked = ram_pins_[s].lock_note;
+        }
         if (unpinned > 0)
-            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %d of %d layers not pinned, locked: %s", unpinned, n_layers_,
-                              ram_pins_[(size_t) n_layers_ - 1].lock_note.c_str());
+            basalt::log::warn(s_.area.c_str(), "RAM expert tier: %.2f of %.2f GiB not pinned, locked: %s", (double) unpinned / 1073741824.0,
+                              (double) all / 1073741824.0, locked.c_str());
         // Pinned past what the driver backs, the runtime stops answering on every card, and returning the pages does not
         // bring it back: the start ends here rather than at the first request.
         std::vector<int> cards{-1};   // the main card is the current one
