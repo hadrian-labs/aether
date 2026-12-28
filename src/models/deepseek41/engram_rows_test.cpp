@@ -1,8 +1,8 @@
 // src/models/deepseek41/engram_rows_test.cpp - Engram table rows as floats against the formats' definitions: MXFP4 (OCP
 // microscaling: E2M1 codes times 2^(e - 127) per 32 values; low nibble value j, high nibble j + 16) for every scale
 // exponent and code, Q5_K and Q6_K super-blocks bit-exact against ports of ggml's dequantize_row_q5_K and
-// dequantize_row_q6_K, MXFP8 blocks against their definition, and IQ4_NL rows equal to the block dequantizer they
-// always took. No GPU.
+// dequantize_row_q6_K, MXFP8 blocks against their definition, IQ4_NL rows equal to the block dequantizer they
+// always took, and PAIR1 rows of every rate against their tile read bit by bit. No GPU.
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <cmath>
@@ -192,6 +192,33 @@ int main() {
     for (int b = 0; b < 8; ++b) basalt::dequantize_iq4_nl(row.data() + b * 18, want.data() + b * 32);
     bad2 = std::memcmp(got.data(), want.data(), 256 * sizeof(float)) != 0;
     std::printf("IQ4_NL rows: %s\n", bad2 ? "FAIL" : "same as the block dequantizer");
+    // PAIR1: a tile's bits run from the top bit of each little-endian 32-bit word and wrap at the tile's end; codeword j is
+    // the 16 bits that end at bit ((2j + 2) n) >> 4. 64 random rows a rate, the scales zero, negative and subnormal too.
+    namespace kc = basalt::kernels::cpu;
+    int bad6 = 0;
+    for (int n = kc::kStqPairMinN; n <= kc::kStqPairMaxN; n += 2) {
+        const int type = kc::kStqPairTypeBase + (n - kc::kStqPairMinN) / 2, bits = 16 * n;
+        for (int trial = 0; trial < 64; ++trial) {
+            std::vector<uint8_t> x((size_t) n * 2 + 2);
+            for (auto& c : x) c = (uint8_t) rng();
+            const uint16_t scales[4] = {0, 0x8001, 0x0200, (uint16_t) (rng() & 0xfbff)};   // the last one finite
+            const uint16_t h = trial < 3 ? scales[trial] : scales[3];
+            std::memcpy(x.data() + 2 * n, &h, 2);
+            std::vector<float> y(256), ref(256);
+            for (int j = 0; j < 128; ++j) {
+                uint16_t cw = 0, w[2];
+                for (int b = ((2 * j + 2) * n >> 4) - 16, k = 0; k < 16; ++k, ++b) {
+                    const int at = (b + bits) % bits;
+                    cw = (uint16_t) (cw << 1 | (x[(size_t) (at / 32 * 4 + 3 - at % 32 / 8)] >> (7 - at % 8) & 1));
+                }
+                kc::stq_decode_pair(cw, kc::stq_pair_row(n), w[0], w[1]);
+                for (int i = 0; i < 2; ++i) ref[(size_t) (2 * j + i)] = basalt::fp16_to_fp32(w[i]) * basalt::fp16_to_fp32(h);
+            }
+            engram_row_f32(type, 256, x.data(), y.data());
+            bad6 += std::memcmp(y.data(), ref.data(), 256 * sizeof(float)) != 0;
+        }
+    }
+    std::printf("PAIR1 rows, 21 rates: %s\n", bad6 ? "FAIL" : "exact");
     // the row geometry the pack's meta must agree with: 256 values a row, whole blocks only, 0 otherwise
     const bool sizes = engram_row_bytes(kEngramIq4Nl, 256) == 144 && engram_row_bytes(kEngramMxfp4, 256) == 136 &&
                        engram_row_bytes(kEngramQ5K, 256) == 176 && engram_row_bytes(kEngramQ5K, 512) == 352 &&
@@ -199,7 +226,10 @@ int main() {
                        engram_row_bytes(kEngramMxfp8, 256) == 264 && engram_row_bytes(kEngramMxfp8, 512) == 528 &&
                        engram_row_bytes(kEngramMxfp8, 33) == 0 && engram_row_bytes(kEngramQ5K, 128) == 0 &&
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
-                       engram_row_bytes(8, 256) == 0;
+                       engram_row_bytes(192, 256) == 50 && engram_row_bytes(194, 256) == 58 &&
+                       engram_row_bytes(196, 256) == 66 && engram_row_bytes(212, 256) == 130 &&
+                       engram_row_bytes(196, 128) == 0 && engram_row_bytes(191, 256) == 0 &&
+                       engram_row_bytes(213, 256) == 0 && engram_row_bytes(8, 256) == 0;
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad6 || bad_e4m3 || !sizes ? 1 : 0;
 }

@@ -55,6 +55,9 @@ download or any re-quantizing.
 - **Tensor type 44, `F8_E4M3`, no version change:** one E4M3 code per value with the matrix's FP32 scale as a separate
   `<name>.scale` tensor (F32 [1]), as NVIDIA's FP8 checkpoints store them. The Qwen3.8-27B pack's projections use it. An engine
   from before it refuses such a tensor by name ("the dense kernels read ...").
+- **PAIR1 Engram rows, no version change:** `meta.engram` `type_id` `192..212` (`192 + (n - 24) / 2`, 1.50 to 4.00 bits a value):
+  a row is one PAIR1 tile (`n` uint16; codeword `j` gives values `2j` and `2j + 1`, no rotation) and then an fp16 scale for its 256
+  values, `2n + 2` bytes. An engine from before it refuses the `type_id`.
 - **Engram row types, no version change:** the `engram` section holds rows of IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8
   (type 43: one E8M0 scale, then 32 E4M3 codes per 32 values, as Unsloth's standalone table stores it), with the
   geometry in `meta.engram` (`type_id`, `row_values`, `row_bytes`). An engine from before the wider set refuses an

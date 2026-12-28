@@ -150,7 +150,7 @@ void expect_reject(const Spec& sp, const char* label, const char* needle) {
 }  // namespace
 
 int main() {
-    // 1. Valid packs across all five supported Engram row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8).
+    // 1. Valid packs across the supported Engram row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, PAIR1).
     struct RowTypeCase {
         int type;
         size_t row_bytes;
@@ -162,6 +162,8 @@ int main() {
         {kEngramQ6K, 210, "Q6_K"},
         {kEngramMxfp4, 136, "MXFP4"},
         {kEngramMxfp8, 264, "MXFP8"},
+        {194, 58, "PAIR1, 1.75 bits"},
+        {196, 66, "PAIR1, 2 bits"},
     };
     for (const RowTypeCase& tc : types) {
         Spec sp;
@@ -291,7 +293,7 @@ int main() {
             R"({"section":"engram","rows":5,"row_values":256,"row_bytes":144,"type_id":12,)"
             R"("ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
             R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
-        expect_reject(sp, "unsupported engram type Q4_K", "Q6_K, MXFP4 and MXFP8");
+        expect_reject(sp, "unsupported engram type Q4_K", "MXFP8 and PAIR1");
     }
     {
         Spec sp;
