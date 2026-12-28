@@ -104,7 +104,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 peer_list.push_back(ae);
                 continue;
             }
-            if (!ae.src.dev && ae.src.pinned) {   // RAM-only experts: the second card may take a priced share
+            if (!ae.src.dev && ae.src.pinned && tier_->peers_read_ram()) {   // RAM-only: the second card may take a priced share
                 ae.from_ram = true;
                 ram_list.push_back(ae);
                 continue;

@@ -165,10 +165,11 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (const uint64_t span : spans)
         if (span > 0) ram_total += core::ram_padded(span);
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
-    const bool all_devices = !peers_.empty();
+    const bool all_devices = !peers_.empty() && s_.peers_read_ram;
+    const uint64_t pin_cap = !peers_.empty() && !all_devices ? core::main_card_pin_cap() : 0;
     for (size_t s = 0; s < spans.size(); ++s) {
         if (spans[s] == 0) continue;
-        if (!ram_allocations_[s].allocate(spans[s], true, huge, all_devices)) {
+        if (!ram_allocations_[s].allocate(spans[s], true, huge, all_devices, pin_cap)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }

@@ -52,7 +52,8 @@ public:
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
     /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `all_devices`: map host VMM on all cards
     /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true);
+    /// `pin_cap`: the most the process pins this way, in place of the bound taken from the cards' free memory (0: that bound).
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true, uint64_t pin_cap = 0);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -89,6 +90,8 @@ bool host_pin_budget(uint64_t& limit, std::string& why);
 /// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
 /// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false);
+/// The most RAM pinned for the main card alone beside second cards: half the machine's, less 3 GiB for the driver.
+uint64_t main_card_pin_cap();
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);

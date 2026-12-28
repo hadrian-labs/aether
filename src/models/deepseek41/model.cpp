@@ -50,6 +50,8 @@ constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 // how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
 constexpr int kAdmitMargin = 2;
+// A second card whose link is slower than this share of the main card's leaves the RAM experts to it.
+constexpr double kPeerLinkShare = 0.45;
 // The 40 MoE layers' decode routing demand: damped 0.5 + 0.5 * ratio and mean-normalized to 1.000. Early layers (0-2),
 // the midpoint layers (19, 23), and the final layers (37-39) receive more main-card copies than quiet valleys (6-10, 24-29).
 constexpr float kLayerSlotWeights[40] = {
@@ -327,6 +329,13 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         sp.max_rows = (int64_t) s.share_max_tokens * g.n_used;
         sp.max_blob_bytes = max_stq_blob;
         s.peer_prefill_reserve_bytes = StqPeerPrefill::min_reserve_bytes(sp);
+    }
+    // Trellis experts alone, in peer mode, where the driver bounds pinned RAM (Windows): a second card reads RAM experts only over
+    // a link near the main card's.
+    if (platform::kBoundHostRegistration && has_stq_layer && s.gpus.mode == program::GpuMode::Peer && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3)) {
+        const double main_link = core::device_rates(s.gpus.cards[0].device).link_bytes;
+        for (size_t c = 1; c < s.gpus.cards.size(); ++c)
+            if (core::device_rates(s.gpus.cards[c].device).link_bytes < kPeerLinkShare * main_link) s.peers_read_ram = false;
     }
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not

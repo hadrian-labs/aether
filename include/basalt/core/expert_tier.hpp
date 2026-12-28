@@ -90,6 +90,9 @@ struct ExpertTierSpec {
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
+    /// Whether the second cards read RAM experts over their own links. False: the pinned RAM is mapped on the main card alone.
+    /// Windows counts it once for each card that maps it, so a card on a slow link would cost the main one most of its share.
+    bool peers_read_ram = true;
     /// With two or more second cards, each holds a share of every layer's second-card homes (core::policy::PeerSplit)
     /// instead of a block of layers, so every layer's second-card work runs on all of them. Needs one blob size per
     /// layer; a model with per-expert sizes keeps the blocks.
@@ -382,6 +385,8 @@ public:
     Source locate(int layer, int e) const;
     /// The expert at a position in this layer's startup profile, for read-ahead only.
     int ranked(int layer, int r) const;
+    /// Whether a second card may read `Source::pinned` (ExpertTierSpec::peers_read_ram).
+    bool peers_read_ram() const { return s_.peers_read_ram; }
     /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;

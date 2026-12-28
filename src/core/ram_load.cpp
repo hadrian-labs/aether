@@ -409,7 +409,12 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     return *this;
 }
 
-bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices) {
+uint64_t main_card_pin_cap() {
+    const uint64_t half = platform::total_physical_memory() / 2;
+    return half > (3ull << 30) ? half - (3ull << 30) : 0;
+}
+
+bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices, uint64_t pin_cap) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -486,7 +491,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     uint64_t min_nvml_vf = ~uint64_t(0), min_cuda_vf = ~uint64_t(0);
                     bool has_nvml = false;
                     if (min_mapped_vram(min_nvml_vf, min_cuda_vf, has_nvml)) {
-                        const uint64_t vram_cap = vram_cap_from(min_nvml_vf, min_cuda_vf, has_nvml);
+                        const uint64_t vram_cap = pin_cap > 0 ? pin_cap : vram_cap_from(min_nvml_vf, min_cuda_vf, has_nvml);
                         track.initial_vram_ok = true;
                         track.initial_has_nvml = has_nvml;
                         track.initial_nvml_free = min_nvml_vf;
