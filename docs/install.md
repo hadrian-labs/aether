@@ -17,7 +17,7 @@ The script asks before it installs, puts everything into `Aether` in your home f
 | Command | What it does |
 | --- | --- |
 | `aether start` | checks the PC, lists the models that fit, downloads the one you choose and serves it; the last one is the default next time |
-| `aether start qwen4` | the same without asking which model; `aether start --list` shows the names |
+| `aether start qwen4` | the same without asking which model; `aether start --list` shows the names. The name of its Hugging Face page works too: `aether start HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether` |
 | `aether start --models-dir D:\Models` | keeps the models in another folder, and remembers it |
 | `aether start --port 8090` | passes any option of `aether serve` on |
 

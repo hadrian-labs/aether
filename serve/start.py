@@ -191,7 +191,7 @@ def show_pc(report: dict) -> None:
 def choose(models: list[dict], report: dict, folders: list[Path], last: str, wanted: str, yes: bool) -> tuple[dict, Path | None]:
     rows = [(m, p := find_local(m, folders), *judge(m, report, p is not None)) for m in models]
     if wanted:
-        row = next((r for r in rows if r[0]["id"] == wanted), None)
+        row = next((r for r in rows if wanted.lower() in (r[0]["id"].lower(), r[0]["repo"].lower())), None)
         if row is None:
             raise Stop(f"there is no model '{wanted}': " + ", ".join(m["id"] for m in models))
         if not row[2]:
@@ -268,7 +268,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="aether start", allow_abbrev=False, description="Checks this PC, helps to choose and download a model, and starts it.")
     ap.add_argument("--engine-bin", required=True, help=argparse.SUPPRESS)
     ap.add_argument("--models-dir", help="the folder for the models (default: the one used last, else 'models' beside Aether)")
-    ap.add_argument("model", nargs="?", default="", help="take this model without asking which (the names: --list)")
+    ap.add_argument("model", nargs="?", default="", help="take this model without asking which: a name from --list, or its Hugging Face page (owner/name)")
     ap.add_argument("--list", action="store_true", help="list the models and end")
     ap.add_argument("--yes", action="store_true", help="agree to every question, licences and downloads included")
     ap.add_argument("--no-serve", action="store_true", help="end when the model is on this PC")

@@ -164,6 +164,9 @@ class Guide(unittest.TestCase):
 
     def test_a_named_model_is_not_asked_about(self):
         self.assertEqual(self.pick(pc(), wanted="qwen4")[0], "qwen4")
+        for m in self.models:   # the name of its Hugging Face page, as that page's button fills it in
+            self.assertEqual(self.pick(pc(cards=2), wanted=m["repo"])[0], m["id"])
+        self.assertEqual(self.pick(pc(), wanted="hadrianlabs/muse-glimmer-1.5-30b-aether")[0], "muse")
         with self.assertRaisesRegex(start.Stop, "no model 'x'"):
             self.pick(pc(), wanted="x")
 
