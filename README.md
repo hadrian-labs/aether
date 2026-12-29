@@ -3,23 +3,19 @@
 # Aether
 
 Aether runs large language models on your own NVIDIA Blackwell graphics card (RTX 50 series, RTX PRO Blackwell), on Windows and Linux.
-What does not fit on the card is kept in ordinary memory. It has a console in the browser and serves the OpenAI and Anthropic APIs.
+What does not fit on your GPU is kept in system memory. Chat in your browser, or connect your apps through the OpenAI and Anthropic APIs.
 
-It is made by [Hadrian Labs](https://github.com/hadrian-labs) on top of [Basalt](https://github.com/jesdga95/basalt) by Jesús Gulfo and
-contributors: Aether 1.1 starts from Basalt v0.11.0, and most of the code is theirs ([about](docs/about.md)). Version numbers are
-Aether's own.
+It is made by [Hadrian Labs](https://github.com/hadrian-labs) on top of [Basalt](https://github.com/jesdga95/basalt).
 
-Older cards (RTX 40 series and before) are not supported.
+Older cards (RTX 40 series and earlier) are not supported.
 
 ## What you need
 
-- An NVIDIA Blackwell card and a driver of the R580 branch or newer.
-- Windows 10 (1903) or newer, or Linux with glibc 2.38 or newer (Ubuntu 24.04), on an x64 processor with AVX2.
-- Python 3.12 to 3.14 and cuBLAS 13; the installer fetches them if they are missing.
+- An NVIDIA Blackwell GPU (RTX 50 series or RTX PRO Blackwell) with 16 GB or more, and a driver of the R580 branch or newer.
 
 Details: [platforms](docs/platforms.md). Arm64 machines (DGX Spark, RTX Spark) build from source: [Arm64](docs/arm64.md).
 
-## Install
+## Quick Install
 
 Windows, in PowerShell:
 
@@ -33,11 +29,9 @@ Linux:
 curl -fsSL https://raw.githubusercontent.com/hadrian-labs/aether/main/install.sh | sh
 ```
 
-It installs Aether into one folder of your account, without administrator rights, and opens a guide: it checks your PC, lists our models in the
-order that suits its memory, downloads the one you choose and starts it. A download that stops continues where it was, and every file is checked against its published
-SHA-256. You need the NVIDIA driver; the guide can fetch the rest. Later, `aether start` is all you type.
+A guide then opens by itself. It shows which models fit your PC, downloads the one you choose and starts it. After that, just type `aether start`.
 
-By hand, or to see each step: [installation](docs/install.md).
+More details: [installation guide](docs/install.md).
 
 ## Models
 
@@ -46,7 +40,7 @@ By hand, or to see each step: [installation](docs/install.md).
 | DeepSeek-V4.1-Flash | [`DeepSeek-V4.1-Flash-1214.aether`](https://huggingface.co/HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether) | 199.4 GB | one 16 GB card, about 45 GB of free memory and a fast SSD; faster with more memory |
 | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | [`NemoChonk-Nano-95B-A7B.aether`](https://huggingface.co/HadrianLabs/NemoChonk-Nano-95B-A7B-Aether) | 47.1 GB | one 16 GB card and 47 GB of free memory |
 | Qwen4-35B-A3B, single card | [`Qwen4-35B-A3B-Single-GPU.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether) | 29.4 GB | one 16 GB card |
-| Qwen4-35B-A3B, 4-bit | [`Qwen4-35B-A3B.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) | 35.2 GB | two 16 GB cards or one of 32 GB; one 16 GB card with part of it in ordinary memory |
+| Qwen4-35B-A3B, 4-bit | [`Qwen4-35B-A3B.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) | 35.2 GB | two 16 GB cards or one of 32 GB; one 16 GB card with part of it in system memory |
 | Muse-Glimmer-1.5-30B | [`Muse-Glimmer-1.5-30B.aether`](https://huggingface.co/HadrianLabs/Muse-Glimmer-1.5-30B-Aether) | 15.9 GB | one 16 GB card |
 | Muse-Glimmer-1.5-30B, reads pictures | [`Muse-Glimmer-1.5-30B-Vision.aether`](https://huggingface.co/HadrianLabs/Muse-Glimmer-1.5-30B-Aether) | 17.6 GB | one 16 GB card |
 | Inkling-2-Mini | [`Hadrian-Inkling-2-Mini-NVFP4.aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether) | 17.7 GB | one 16 GB card |
@@ -61,65 +55,49 @@ enough with little else open; we have not tested one.
 
 ## Speed
 
-Aether v1.1.0 on Windows 11 with one RTX 5060 Ti 16 GB that also drives the screen, in tokens a second. Writing is the average over four texts (conversation, code,
-JSON, prose) of 512 tokens each; a token is a word or a piece of one.
+Decode speed in tokens a second, on one RTX 5060 Ti 16 GB:
 
-| Model | Writing | Without its drafter | Reading a long prompt |
-|---|---|---|---|
-| NemoChonk-Nano-95B-A7B | 132 | 96 | 15,294 tokens in 3.2 s |
-| Qwen4-35B-A3B, single card | 169 | 102 | 15,749 tokens in 3.9 s |
-| Muse-Glimmer-1.5-30B | 94 | 31 | 15,195 tokens in 7.9 s |
-| Inkling-2-Mini (NVFP4) | 117 | 78 | 12,787 tokens in 2.6 s |
+| Model | Chat | Code | JSON | Stories |
+|---|---|---|---|---|
+| NemoChonk-Nano-95B-A7B | 132 | 138 | 142 | 118 |
+| Qwen4-35B-A3B, single card | 140 | 224 | 211 | 136 |
+| Muse-Glimmer-1.5-30B | 69 | 155 | 171 | 63 |
+| Inkling-2-Mini (NVFP4) | 104 | 142 | 129 | 104 |
 
-The drafter is on by default. How much it helps depends on the text; code and JSON are the fastest. Measured one request
-at a time with the settings below, on a Ryzen 9 9900X.
+**434 tokens a second in coding tasks:** Qwen4's median over the 164 problems of HumanEval, on the same card (thinking off, Aether v1.0).
+
+A prompt of about 15,000 tokens is read in 3.2 s with NemoChonk, 3.9 s with Qwen4 and 7.9 s with Muse.
+
+Aether keeps getting faster:
+
+- v1.1.0 made Muse about 28% faster, in code from 123 to 155 tokens a second.
+- Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 37% more.
+
+Windows 11, Ryzen 9 9900X, one request at a time, answers of up to 512 tokens, Aether v1.1.0.
 
 ## Start a model from the command line
 
-On Windows write `.\bin\aether.exe` for `bin/aether`, and put each command on one line. The console is then at <http://127.0.0.1:8080/>.
-
-NemoChonk on one 16 GB card:
-
 ```sh
-bin/aether serve NemoChonk-Nano-95B-A7B.aether --max-context 32768 --max-running 1
+aether serve NemoChonk-Nano-95B-A7B.aether --max-context 32768 --max-running 1
 ```
 
-Qwen4 on one 16 GB card:
+The chat is then at <http://127.0.0.1:8080/>. The commands for the other models are on their Hugging Face pages, and every setting is in the [configuration](docs/configuration/index.md).
 
-```sh
-bin/aether serve Qwen4-35B-A3B-Single-GPU.aether --drafter dflash2 --spec 12 --kv int8 --max-context 65536 \
-  --max-running 1 --vram-reserve-mib 256 --prefill-cpu-share 0.2
-```
+## Connect your apps
 
-Qwen4 (4-bit) across two 16 GB cards:
+Start a model, then enter one of these addresses in your app:
 
-```sh
-bin/aether serve Qwen4-35B-A3B.aether --gpu 0,1 --gpu-mode peer --drafter dflash2 --kv int8 --max-context 65536
-```
+- OpenAI API: `http://127.0.0.1:8080/v1`
+- Anthropic API: `http://127.0.0.1:8080`
 
-Muse-Glimmer or Inkling-2-Mini on one 16 GB card:
-
-```sh
-bin/aether serve Muse-Glimmer-1.5-30B.aether --kv int8 --max-context 32768 --max-running 1
-bin/aether serve Hadrian-Inkling-2-Mini-NVFP4.aether --kv int8 --max-context 16384 --max-running 1
-```
-
-- `--vision dynamic` lets a model read pictures, if its file holds the vision part.
-- If the card also drives your display, leave more room: `--vram-reserve-mib 1024`, or a smaller `--max-context`.
-- `--ple-io ram` makes Qwen4 faster when you have memory to spare: it keeps one more table in memory, not on the SSD.
-- To use the console from another computer, add `--host 0.0.0.0 --api-key YOUR-KEY`.
-
-Every setting: [configuration](docs/configuration/index.md).
-
-## Use it from a program
+A quick test:
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"What is 35 * 46?"}],"max_tokens":64}'
 ```
 
-Set an OpenAI client's base URL to `http://127.0.0.1:8080/v1`, an Anthropic client's to `http://127.0.0.1:8080`. The reference is at
-`/docs` on the running server ([API](docs/api.md)).
+Everything else: [API](docs/api.md).
 
 ## Build from source
 
@@ -134,11 +112,11 @@ On Windows run `.\build.bat`. On Linux:
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_PYTHON_ENV=OFF \
-  "-DBASALT_MODELS=qwen4exp;museglimmer;mistral5;inkling2"
+  "-DBASALT_MODELS=qwen4exp;museglimmer;mistral5;inkling2;deepseek41"
 cmake --build build -j
 ```
 
-The program is `bin/aether`. Make the Python environment as under Install. More: [building](docs/building.md).
+The program is `bin/aether`. The Python part is explained in the [installation guide](docs/install.md). More: [building](docs/building.md).
 
 ## Documentation
 
@@ -154,11 +132,8 @@ The figures in these pages are Basalt's unless a page says otherwise.
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
   kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash), [Google](https://huggingface.co/google) (Gemma 4), [Mistral AI](https://huggingface.co/mistralai) (Mistral 5 Nano) and [Meta](https://huggingface.co/meta-models) (Muse Glimmer 1.5), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
 
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) to Basalt.
+Thank you to everyone who has contributed.
 
 ## License
 
