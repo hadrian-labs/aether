@@ -16,6 +16,7 @@ import time
 import zipfile
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 from . import library
 from .download import DownloadError, PART, fetch
@@ -90,6 +91,11 @@ def progress(clock=time.monotonic):
 
 
 def catalogue() -> list[dict]:
+    """data/models.json, best first. Per model: `card_gb`, the least a card must have; `vram_gb`, what the cards it uses must have in
+    all; `cards`, how many it was tested with, taken until `most_vram_gb` (else `vram_gb`) is reached; `free_ram_gb`, below which it is not
+    offered; `whole_ram_gb`, by graphics memory the free RAM that keeps all of it off the SSD; `speeds` by the cards measured;
+    `family`, versions of one model, of which the guide shows the one that suits; `named_only`, never the answer to Enter. Memory is
+    counted as Windows shows it (GiB)."""
     return json.loads((ROOT / "data" / "models.json").read_text(encoding="utf-8"))
 
 
@@ -152,37 +158,77 @@ def check_pc(engine: str, folder: Path, yes: bool) -> dict:
     return report
 
 
+def ram_gb(report: dict, key: str = "available_mib") -> float:
+    return ((report.get("ram") or {}).get(key) or 0) / 1024
+
+
+def vram(card: dict) -> float:
+    return (card.get("vram_mib") or 0) * 1.048576 / 1000   # MiB to GB: a card reports a little more than its name says
+
+
+def suitable(report: dict) -> list[dict]:
+    """The Blackwell cards of the report, the best main card first, as the console picks it."""
+    order = {g["index"]: i for i, g in enumerate(library.rank_gpus(library.detect_hardware()["gpus"]))}
+    cards = [g for g in report.get("gpus") or [] if str(g.get("arch", "")).startswith("12.")]
+    return sorted(cards, key=lambda g: order.get(g["index"], len(order)))
+
+
+def cards_for(m: dict, cards: list[dict]) -> list[dict]:
+    """The cards `m` runs on here, [] when they are too small: one, and more only where it was tested with more and they are of use."""
+    used: list[dict] = []
+    for c in cards:
+        if vram(c) >= m["card_gb"] and len(used) < m["cards"] and sum(map(vram, used)) < m.get("most_vram_gb", m["vram_gb"]):
+            used.append(c)
+    return used if sum(map(vram, used)) >= m["vram_gb"] else []
+
+
+def ram_steps(m: dict, used: list[dict]) -> list[int]:
+    """The free RAM `m` needs on the cards `used`: to run, and to keep all of it off the SSD where the list tells the two apart."""
+    whole = [n for size, n in m.get("whole_ram_gb", {}).items() if sum(map(vram, used)) >= int(size)]
+    return [m["free_ram_gb"], *whole[-1:]] if used else []
+
+
 def settled(engine: str, folder: Path, models: list[dict], report: dict) -> dict:
     """The report once no more memory comes free: an Aether that ended a moment ago can hold it for some seconds. Read again only
     while a model is short of memory that this PC has."""
-    def ram(r: dict, key: str) -> int:
-        return (r.get("ram") or {}).get(key) or 0
+    cards = suitable(report)
+    steps = [n for m in models for n in ram_steps(m, cards_for(m, cards))]
     for turn in range(30):
-        have, total = ram(report, "available_mib"), ram(report, "total_mib")
-        if not have or not any(have < m["free_ram_gb"] * 1024 <= total for m in models):
+        have, total = ram_gb(report), ram_gb(report, "total_mib")
+        if not have or not any(have < n <= total for n in steps):
             break
         time.sleep(1)
         report = examine(engine, folder)
-        if ram(report, "available_mib") - have < 256:
+        if ram_gb(report) - have < 0.25:
             break
         if turn == 0:
             say("Memory is still coming free, one moment.")
     return report
 
 
-def judge(m: dict, report: dict, here: bool) -> tuple[bool, str]:
-    """Whether `m` can run on this PC as listed, and the reason when it cannot."""
-    cards = [g.get("vram_mib") or 0 for g in report.get("gpus") or []]
-    fitting = sum(1 for v in cards if v * 1.048576 / 1000 >= m["card_gb"])   # MiB to GB; a 16 GB card reports a little more
-    if fitting < m["cards"]:
-        return False, f"needs {'a card' if m['cards'] == 1 else str(m['cards']) + ' cards'} with {m['card_gb']} GB"
-    ram = (report.get("ram") or {}).get("available_mib") or 0
-    if m["free_ram_gb"] and ram and ram / 1024 < m["free_ram_gb"]:
-        return False, f"needs {m['free_ram_gb']} GB of free memory, {ram / 1024:.0f} GB are free now"
-    free = (report.get("disk") or {}).get("free_bytes")
-    if not here and free is not None and free < m["bytes"] + SPARE:
-        return False, f"needs {gb(m['bytes'] + SPARE)} of disk space, {gb(free)} are free"
-    return True, ""
+class Row(NamedTuple):
+    m: dict
+    path: Path | None      # where its file is on this PC
+    cards: list[dict]
+    state: int             # 0: all of it in memory, 1: partly read from the SSD, 2: does not run here
+    why: str
+
+
+def judge(m: dict, report: dict, cards: list[dict], path: Path | None, part: int = 0) -> Row:
+    """How `m` would run on this PC as listed. `part`: what an earlier download left of its file."""
+    used = cards_for(m, cards)
+    have, free = ram_gb(report), (report.get("disk") or {}).get("free_bytes")
+    needed = m["bytes"] - part + SPARE
+    row = lambda state, why="": Row(m, path, used, state, why)
+    if not used:
+        return row(2, f"needs {m['vram_gb']} GB of graphics memory")
+    if have and have < m["free_ram_gb"]:
+        return row(2, f"needs {m['free_ram_gb']} GB of free memory, {have:.0f} GB are free now")
+    if path is None and free is not None and free < needed:
+        return row(2, f"needs {gb(needed)} of free disk space, {gb(free)} are free")
+    if have and have < (whole := ram_steps(m, used)[-1]):
+        return row(1, f"slower here, a part is read from the SSD ({whole} GB of free memory would hold it all)")
+    return row(0)
 
 
 def find_local(m: dict, folders: list[Path]) -> Path | None:
@@ -206,42 +252,70 @@ def show_pc(report: dict) -> None:
     say()
 
 
-def choose(models: list[dict], report: dict, folders: list[Path], last: str, wanted: str, yes: bool) -> tuple[dict, Path | None]:
-    rows = [(m, p := find_local(m, folders), *judge(m, report, p is not None)) for m in models]
+def rate(models: list[dict], report: dict, folders: list[Path]) -> list[Row]:
+    cards, rows = suitable(report), []
+    for m in models:
+        part = folders[0] / (m["file"] + PART)
+        rows.append(judge(m, report, cards, find_local(m, folders), part.stat().st_size if part.is_file() else 0))
+    return rows
+
+
+def best_of(rows: list[Row]) -> Row:
+    """Of the versions of one model: one that runs and is here, else the first that runs, else the smallest."""
+    runs = [r for r in rows if r.state < 2]
+    return next((r for r in runs if r.path), runs[0] if runs else min(rows, key=lambda r: r.m["vram_gb"]))
+
+
+def choose(models: list[dict], report: dict, folders: list[Path], last: str, wanted: str, yes: bool) -> Row:
+    rows = rate(models, report, folders)
     if wanted:
-        row = next((r for r in rows if wanted.lower() in (r[0]["id"].lower(), r[0]["repo"].lower())), None)
-        if row is None:
+        name = wanted.lower()
+        exact = [r for r in rows if r.m["id"] == name] or [r for r in rows if name in (r.m.get("family"), r.m["repo"].lower())]
+        if not exact:
             raise Stop(f"there is no model '{wanted}': " + ", ".join(m["id"] for m in models))
-        if not row[2]:
-            raise Stop(f"{row[0]['name']} {row[3]}")
-        return row[0], row[1]
-    able = [i for i, r in enumerate(rows) if r[2]]
+        row = best_of(exact)
+        if row.state == 2:
+            raise Stop(f"{row.m['name']} {row.why}")
+        return row
+    kin = lambda r: [q for q in rows if q.m.get("family", q.m["id"]) == r.m.get("family", r.m["id"])]
+    rows = sorted((r for r in rows if r is best_of(kin(r)) or (r.path and r.state < 2)), key=lambda r: r.state)   # the list's order within each state
+    able = [i for i, r in enumerate(rows) if r.state < 2]
     if not able:
-        for m, _, _, why in rows:
-            say(f"  - {m['name']}: {why}")
+        for r in rows:
+            say(f"  - {r.m['name']}: {r.why}")
         raise Stop("none of the models fits this PC as it is now")
-    best = next((i for i in able if rows[i][0]["id"] == last and rows[i][1]), None)
-    if best is None:
-        best = next((i for i in able if rows[i][1]), able[0])
+    here = [i for i in able if rows[i].path]
+    best = next((i for i in here if rows[i].m["id"] == last), None)
+    if best is None:   # nothing large is loaded because somebody pressed Enter
+        best = next(iter(here), next((i for i in able if not rows[i].m.get("named_only")), None))
     say("Choose a model")
-    for i, (m, path, ok, why) in enumerate(rows):
-        state = why if not ok else "on this PC" if path else f"{gb(m['bytes'])} download"
-        speed = f", about {m['tokens_per_second']} tokens a second on an RTX 5060 Ti" if ok and m["tokens_per_second"] else ""
-        say(f"  {i + 1}  {m['name']:<20} {state}")
-        if ok:
-            say(f"     {'':<20} {m['about']}{speed}")
+    for i, r in enumerate(rows):
+        say(f"  {i + 1}  {r.m['name']:<22} " + (r.why if r.state == 2 else "on this PC" if r.path else f"{gb(r.m['bytes'])} download"))
+        if r.state < 2:
+            names = {c["name"] for c in r.cards}
+            speed = r.m["speeds"].get(f"{len(r.cards)} x {names.pop()}") if len(names) == 1 and r.state == 0 else None
+            say(f"     {'':<22} {r.m['about']}" + (f", about {speed} tokens a second" if speed else ""))
+            if r.state == 1:
+                say(f"     {'':<22} {r.why}")
     say()
+    usual = str(best + 1) if best is not None else "q"
     while True:
-        a = ask(f"Number, or q to quit [{best + 1}]:", str(best + 1), yes)
+        a = ask(f"Number, or q to quit [{usual}]:", usual, yes)
         if a.lower() in ("q", "quit"):
             raise Stop("nothing was started")
         if a.isascii() and a.isdigit() and 1 <= int(a) <= len(rows):
-            m, path, ok, why = rows[int(a) - 1]
-            if ok:
-                return m, path
-            say(f"{m['name']} {why}.")
+            r = rows[int(a) - 1]
+            if r.state < 2:
+                return r
+            say(f"{r.m['name']} {r.why}.")
         else:
             say(f"Please type a number from 1 to {len(rows)}.")
+
+
+def takes(n: int) -> str:
+    """How long `n` bytes take on a common connection."""
+    minutes = n * 8 / 100e6 / 60
+    return f"about {minutes / 60:.0f} hours" if minutes >= 90 else f"about {minutes:.0f} minutes"
 
 
 def download(m: dict, folder: Path, yes: bool) -> Path:
@@ -249,7 +323,9 @@ def download(m: dict, folder: Path, yes: bool) -> Path:
     part = dest.with_name(dest.name + PART)
     say()
     say(m["name"])
-    say(f"  File     {m['file']}, {gb(m['bytes'])}" + (f" ({gb(part.stat().st_size)} already here)" if part.is_file() else ""))
+    got = part.stat().st_size if part.is_file() else 0
+    say(f"  File     {m['file']}, {gb(m['bytes'])}" + (f" ({gb(got)} already here)" if got else ""))
+    say(f"  Time     {takes(m['bytes'] - got)} at 100 Mbit/s")
     say(f"  From     {HUB}/{m['repo']}")
     say(f"  To       {folder}")
     say(f"  Licence  {m['license']}")
@@ -262,12 +338,6 @@ def download(m: dict, folder: Path, yes: bool) -> Path:
         raise Stop("paused. Run `aether start` again to continue where it stopped") from None
     say("Complete, and its SHA-256 is the published one.")
     return dest
-
-
-def cards_for(m: dict) -> str:
-    """The `--gpu` list for `m`: the cards with the fastest links first, as the console picks them."""
-    ranked = library.rank_gpus(library.detect_hardware()["gpus"])
-    return ",".join(str(g["index"]) for g in ranked[:m["cards"]]) or "0"
 
 
 def state_path() -> Path:
@@ -305,7 +375,7 @@ def main(argv: list[str]) -> int:
         report = settled(a.engine_bin, folder, models, check_pc(a.engine_bin, folder, a.yes))
         show_pc(report)
         folders = [folder] + [Path(d) for d in library.load_library_state()["folders"]]
-        m, path = choose(models, report, folders, str(state.get("model") or ""), a.model, a.yes)
+        m, path, cards, _, _ = choose(models, report, folders, str(state.get("model") or ""), a.model, a.yes)
         if path is None:
             path = download(m, folder, a.yes)
         library.add_folder(str(path.parent))
@@ -317,7 +387,8 @@ def main(argv: list[str]) -> int:
         say(f"Starting {m['name']}. The console opens in your browser; Ctrl+C here stops Aether.")
         say("Next time: aether start")
         print(flush=True)
-        return subprocess.call([a.engine_bin, "serve", str(path), "--open", "--gpu", cards_for(m), *m["args"], *server_args])
+        return subprocess.call([a.engine_bin, "serve", str(path), "--open", "--gpu", ",".join(str(c["index"]) for c in cards), *m["args"],
+                                *(m.get("several_args", []) if len(cards) > 1 else []), *server_args])
     except (Stop, DownloadError) as e:
         say(str(e)[:1].upper() + str(e)[1:] + ("" if str(e).endswith((".", "?")) else "."))
         return 1
