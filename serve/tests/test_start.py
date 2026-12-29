@@ -171,7 +171,7 @@ class Guide(unittest.TestCase):
                               (pc(vram=32607, name="RTX 5090"), ["nemochonk", "muse", "qwen4-4bit", "inkling-nvfp4", "deepseek"])):
             self.assertEqual(self.shown(report)[0], first)
         self.assertIn("slower here, a part is read from the SSD (107 GB of free memory would hold it all)", self.shown(pc())[1])
-        self.assertIn("needs 50 GB of free memory, 26 GB are free now", self.shown(pc(ram_gb=26))[1])
+        self.assertIn("needs 45 GB of free memory, 26 GB are free now", self.shown(pc(ram_gb=26))[1])
 
     def test_a_speed_only_for_the_card_it_was_measured_with(self):
         self.assertIn("about 132 tokens a second", self.shown(pc())[1])
