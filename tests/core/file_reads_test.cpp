@@ -85,7 +85,7 @@ int main() {
     CHECK(reads.wait(err));
     CHECK(std::memcmp(again.data(), data.data() + 10, again.size()) == 0);
 
-    // the same blobs read around the file cache, as a split stage or a peer tier sized by itself refills them (on
+    // the same blobs read around the file cache, as the expert tier refills them (on
     // Windows too): the misaligned pieces go through the staging buffer and the last one is a short read at the end of
     // the file
     {
@@ -96,9 +96,16 @@ int main() {
         std::vector<FileReads::Blob> blobs;
         for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); ++i) dst.emplace_back(lens[i], 0);
         for (size_t i = 0; i < dst.size(); ++i) blobs.push_back({offs[i], lens[i], dst[i].data()});
+        // longer than the largest read, more of them than there are staging buffers
+        const uint64_t long_offs[] = {0, 1, 4096, 5, 777};
+        const uint64_t long_lens[] = {kBytes, kBytes - 1, kBytes - 4096, (8u << 20) + 3, kBytes - 778};
+        std::vector<std::vector<uint8_t>> longs;
+        for (size_t i = 0; i < 5; ++i) longs.emplace_back(long_lens[i], 0);
+        for (size_t i = 0; i < 5; ++i) blobs.push_back({long_offs[i], long_lens[i], longs[i].data()});
         around.start(blobs);
         CHECK(around.wait(err));
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
+        for (size_t i = 0; i < 5; ++i) CHECK(std::memcmp(longs[i].data(), data.data() + long_offs[i], long_lens[i]) == 0);
     }
 
     // the direct path: 4096-aligned offsets, lengths and destinations land in place, no staging copy

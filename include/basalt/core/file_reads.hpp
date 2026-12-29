@@ -38,8 +38,9 @@ public:
 
     /// `path` is the file, `fd` a descriptor of it that reads through the file cache. `mapped_elsewhere` (the default):
     /// the process also maps the pack, so Windows reads it through the file cache, concurrently
-    /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
-    /// tier whose RAM is sized to what the machine has left.
+    /// (platform::DirectFile::open); false reads it around the cache there too, in large reads, because NTFS runs them one at
+    /// a time. The cache's pages do not count as available while it holds them, and with experts read all the time it grows
+    /// until the RAM guard stops the requests: a tier whose RAM is sized to what the machine has left reads around it.
     bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true);
     bool is_open() const { return thread_.joinable(); }
     /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
@@ -72,7 +73,10 @@ private:
 
     platform::DirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
+    uint32_t piece_ = 0;          ///< the most one read takes, and how many are in flight
+    int depth_ = 0;
+    size_t stage_bytes_ = 0;
+    uint8_t* stage_ = nullptr;    ///< depth_ aligned buffers of one piece each
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;

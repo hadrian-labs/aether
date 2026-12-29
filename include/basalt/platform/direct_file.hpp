@@ -32,6 +32,14 @@ struct Completion {
 /// "error N: the system's text for it", for a `Completion::os_error` (or any code of the same kind).
 std::string os_error_text(uint32_t code);
 
+/// Whether the unbuffered reads of a file that is also mapped run one at a time (NTFS): their size sets the speed then, not
+/// their number. 7 GB/s of drive gave 1.7 GB/s in reads of 1 MiB and 5.3 in reads of 7 MiB.
+#if defined(_WIN32)
+inline constexpr bool kSerialMappedReads = true;
+#else
+inline constexpr bool kSerialMappedReads = false;
+#endif
+
 class DirectFile {
 public:
     DirectFile();
