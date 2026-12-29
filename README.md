@@ -33,8 +33,8 @@ Linux:
 curl -fsSL https://raw.githubusercontent.com/hadrian-labs/aether/main/install.sh | sh
 ```
 
-It installs Aether into one folder of your account, without administrator rights, and opens a guide: it checks your PC, shows which models fit,
-downloads the one you choose and starts it. A download that stops continues where it was, and every file is checked against its published
+It installs Aether into one folder of your account, without administrator rights, and opens a guide: it checks your PC, lists our models in the
+order that suits its memory, downloads the one you choose and starts it. A download that stops continues where it was, and every file is checked against its published
 SHA-256. You need the NVIDIA driver; the guide can fetch the rest. Later, `aether start` is all you type.
 
 By hand, or to see each step: [installation](docs/install.md).
@@ -43,6 +43,7 @@ By hand, or to see each step: [installation](docs/install.md).
 
 | Model | File | Size | Runs on |
 |---|---|---|---|
+| DeepSeek-V4.1-Flash | [`DeepSeek-V4.1-Flash-1214.aether`](https://huggingface.co/HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether) | 199.4 GB | one 16 GB card, about 50 GB of free memory and a fast SSD; faster with more memory |
 | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | [`NemoChonk-Nano-95B-A7B.aether`](https://huggingface.co/HadrianLabs/NemoChonk-Nano-95B-A7B-Aether) | 47.1 GB | one 16 GB card and 47 GB of free memory |
 | Qwen4-35B-A3B, single card | [`Qwen4-35B-A3B-Single-GPU.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether) | 29.4 GB | one 16 GB card |
 | Qwen4-35B-A3B, 4-bit | [`Qwen4-35B-A3B.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) | 35.2 GB | two 16 GB cards or one of 32 GB; one 16 GB card with part of it in ordinary memory |
