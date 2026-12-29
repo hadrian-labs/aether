@@ -43,7 +43,7 @@ More details: [installation guide](docs/install.md).
 | Qwen4-35B-A3B, 4-bit | [`Qwen4-35B-A3B.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) | 35.2 GB | two 16 GB cards or one of 32 GB; one 16 GB card with part of it in system memory |
 | Muse-Glimmer-1.5-30B | [`Muse-Glimmer-1.5-30B.aether`](https://huggingface.co/HadrianLabs/Muse-Glimmer-1.5-30B-Aether) | 15.9 GB | one 16 GB card |
 | Muse-Glimmer-1.5-30B, reads pictures | [`Muse-Glimmer-1.5-30B-Vision.aether`](https://huggingface.co/HadrianLabs/Muse-Glimmer-1.5-30B-Aether) | 17.6 GB | one 16 GB card |
-| Inkling-2-Mini | [`Hadrian-Inkling-2-Mini-NVFP4.aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether) | 17.7 GB | one 16 GB card |
+| Inkling-2-Mini | [`Hadrian-Inkling-2-Mini-NVFP4.aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether) | 17.7 GB | 24 GB recommended, runs on 16 GB |
 | Inkling-2-Mini, smaller | [`Hadrian-Inkling-2-Mini-Compact.aether`](https://huggingface.co/HadrianLabs/Inkling-2-Mini-Hadrian-Aether) | 16.2 GB | one 16 GB card |
 
 Basalt's own `.basalt` files of these models open too. The archives hold the engine for the models above; a
@@ -71,7 +71,7 @@ A prompt of about 15,000 tokens is read in 3.2 s with NemoChonk, 3.9 s with Qwen
 Aether keeps getting faster:
 
 - v1.1.0 made Muse about 28% faster, in code from 123 to 155 tokens a second.
-- Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 37% more.
+- Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 35% more.
 
 Windows 11, Ryzen 9 9900X, one request at a time, answers of up to 512 tokens, Aether v1.1.0.
 
@@ -129,8 +129,8 @@ The figures in these pages are Basalt's unless a page says otherwise.
 ## Credits
 
 - **Code:** [Strata](https://github.com/Niko1221/Strata) (MIT), where Basalt started; [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
+  (Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
+  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Apache-2.0), whose FP8, int8 and expert
   kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
 
 Thank you to everyone who has contributed.
