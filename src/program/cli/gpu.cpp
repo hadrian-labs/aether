@@ -1,20 +1,40 @@
 #include "gpu.hpp"
 
 #include "basalt/core/card_link.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/program/memory_release.hpp"
 #include "basalt/program/options.hpp"
 #include "../generate/session_model.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cuda_runtime.h>
 #include <string>
+#include <thread>
 
 namespace basalt::program::cli {
+
+namespace {
+// The RAM and the first `cards` devices' memory: what a server that has just ended still gives back.
+void await_release(int cards) {
+    const ReleaseWait w = wait_for_release(
+        [cards] {
+            uint64_t sum = basalt::platform::available_memory();
+            for (int d = 0; d < cards; ++d)
+                if (size_t free_b = 0, total_b = 0; basalt::core::nvml_device_memory(d, free_b, total_b)) sum += free_b;
+            return sum;
+        },
+        [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
+    if (w.bytes > 0)
+        basalt::log::info("basalt", "waited %.1f s for memory of a program that ended: %.1f GiB came free", w.ms / 1000.0, (double) w.bytes / 1073741824.0);
+}
+}  // namespace
 
 std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_cards, const model::ModelAdapter* adapter) {
     namespace bp = basalt::program;
@@ -46,6 +66,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                            std::to_string(choice.cards.size()) + " GPUs chosen";
             return false;
         }
+        if (!o.gpu_plan) await_release((int) choice.cards.size());   // before the first reading a start is sized from
         basalt::model::GpuCards& gc = o.gpus;
         gc = {};
         gc.mode = choice.mode;

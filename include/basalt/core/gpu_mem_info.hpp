@@ -29,18 +29,17 @@ inline bool current_device_integrated() {
     return integrated != 0;
 }
 
-/// The current device's memory as NVML reports it; false where NVML gives it no size.
-inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
+/// The memory of device `d` as NVML reports it, with no context made on it; false where NVML gives it no size.
+inline bool nvml_device_memory(int d, size_t& free_bytes, size_t& total_bytes) {
     static const basalt::platform::DynLib lib = basalt::platform::DynLib::open_nvml();
     static const auto init = lib.sym<int (*)()>("nvmlInit_v2");
     static const bool ready = init != nullptr && init() == 0;
     const auto by_bus = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
     const auto mem = lib.sym<int (*)(void*, unsigned long long*)>("nvmlDeviceGetMemoryInfo");
-    int d = 0;
     char bus[32] = {};
     void* h = nullptr;
     unsigned long long m[3] = {};   // nvmlMemory_t: total, free, used
-    if (!ready || !by_bus || !mem || cudaGetDevice(&d) != cudaSuccess || cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
+    if (!ready || !by_bus || !mem || cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
@@ -48,6 +47,16 @@ inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
     total_bytes = (size_t) m[0];
     free_bytes = (size_t) m[1];
     return true;
+}
+
+/// The same for the current device.
+inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return nvml_device_memory(d, free_bytes, total_bytes);
 }
 
 /// An integrated GPU's free memory: the RAM this process can get (`host_available`, platform::available_memory), at

@@ -152,6 +152,24 @@ def check_pc(engine: str, folder: Path, yes: bool) -> dict:
     return report
 
 
+def settled(engine: str, folder: Path, models: list[dict], report: dict) -> dict:
+    """The report once no more memory comes free: an Aether that ended a moment ago can hold it for some seconds. Read again only
+    while a model is short of memory that this PC has."""
+    def ram(r: dict, key: str) -> int:
+        return (r.get("ram") or {}).get(key) or 0
+    for turn in range(30):
+        have, total = ram(report, "available_mib"), ram(report, "total_mib")
+        if not have or not any(have < m["free_ram_gb"] * 1024 <= total for m in models):
+            break
+        time.sleep(1)
+        report = examine(engine, folder)
+        if ram(report, "available_mib") - have < 256:
+            break
+        if turn == 0:
+            say("Memory is still coming free, one moment.")
+    return report
+
+
 def judge(m: dict, report: dict, here: bool) -> tuple[bool, str]:
     """Whether `m` can run on this PC as listed, and the reason when it cannot."""
     cards = [g.get("vram_mib") or 0 for g in report.get("gpus") or []]
@@ -284,7 +302,7 @@ def main(argv: list[str]) -> int:
         print()
         say("Aether")
         say()
-        report = check_pc(a.engine_bin, folder, a.yes)
+        report = settled(a.engine_bin, folder, models, check_pc(a.engine_bin, folder, a.yes))
         show_pc(report)
         folders = [folder] + [Path(d) for d in library.load_library_state()["folders"]]
         m, path = choose(models, report, folders, str(state.get("model") or ""), a.model, a.yes)

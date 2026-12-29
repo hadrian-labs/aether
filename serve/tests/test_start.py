@@ -170,6 +170,21 @@ class Guide(unittest.TestCase):
         with self.assertRaisesRegex(start.Stop, "no model 'x'"):
             self.pick(pc(), wanted="x")
 
+    def test_memory_that_comes_free_is_waited_for(self):
+        def after(first, *later):
+            with redirect_stdout(io.StringIO()), mock.patch.object(start.time, "sleep"), mock.patch.object(start, "examine", side_effect=[pc(ram_gb=g) for g in later]) as ex:
+                r = start.settled("e", self.dir, self.models, pc(ram_gb=first))
+            return r["ram"]["available_mib"] // 1024, ex.call_count
+        self.assertEqual(after(80), (80, 0))                 # enough: no second look
+        self.assertEqual(after(10, 30, 60), (60, 2))         # until every model fits
+        self.assertEqual(after(10, 30, 30), (30, 2))         # or no more comes
+        self.assertEqual(after(10, 10), (10, 1))
+        small = pc(ram_gb=10)
+        small["ram"]["total_mib"] = 32768                    # a model this PC can never hold: no wait
+        with mock.patch.object(start, "examine") as ex:
+            self.assertIs(start.settled("e", self.dir, self.models, small), small)
+        ex.assert_not_called()
+
     def test_nobody_there(self):
         with self.assertRaisesRegex(start.Stop, "nobody is here"), redirect_stdout(io.StringIO()), mock.patch("builtins.input", side_effect=EOFError):
             start.choose(self.models, pc(), [self.dir], "", "", False)

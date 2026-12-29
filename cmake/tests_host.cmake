@@ -91,6 +91,12 @@ if(MSVC AND Python3_Interpreter_FOUND AND CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "^M
   set_tests_properties(windows_crt_imports_test PROPERTIES TIMEOUT 30)
 endif()
 
+# the wait for memory a program that ended still gives back, before a start is sized (no GPU)
+add_executable(memory_release_test tests/program/memory_release_test.cpp)
+target_include_directories(memory_release_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+basalt_embed_manifest(memory_release_test)
+basalt_cpu_test(NAME memory_release_test COMMAND memory_release_test)
+
 # the engine's load lines condensed for basalt-bench: lines, throttling, terminal mode (CPU only)
 add_executable(load_summary_test tests/program/load_summary_test.cpp)
 target_link_libraries(load_summary_test PRIVATE engine_session warnings)
