@@ -7,9 +7,8 @@ lists the ones Aether runs. To start, see [running](running.md) and [configurati
 
 ## Who builds Aether, and where it comes from
 
-Aether is built by Hadrian Labs on [Basalt](https://github.com/jesdga95/basalt), the engine Jesús Gulfo founded and builds with its
-[contributors](https://github.com/jesdga95/basalt/graphs/contributors). Most of the code here is theirs. Basalt itself started from
-[Strata](https://github.com/Niko1221/Strata)'s code. Aether 1.1 starts from Basalt v0.11.0 and adds changes of its own; the code
+Aether is built by Hadrian Labs on [Basalt](https://github.com/jesdga95/basalt), and most of the code here comes from Basalt. Basalt
+itself started from [Strata](https://github.com/Niko1221/Strata)'s code. Aether 1.1 starts from Basalt v0.11.0 and adds changes of its own; the code
 keeps Basalt's names, so that a new Basalt version can be taken over.
 
 The figures and measurements in these pages are Basalt's, taken with the version each page names, unless a page says otherwise.

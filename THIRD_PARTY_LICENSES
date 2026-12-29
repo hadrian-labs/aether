@@ -1,4 +1,4 @@
-Aether is built on Basalt (https://github.com/jesdga95/basalt) v0.11.0 by Jesús Gulfo and contributors. Version numbers are
+Aether is built on Basalt (https://github.com/jesdga95/basalt) v0.11.0. Version numbers are
 Aether's own and are not Basalt's. The wide prompt tiles of Muse Glimmer's STQ kernels
 (src/models/museglimmer/kernels/stq_prompt_mxfp8.cu) are those of Basalt's open pull request #4002, by dmilewski and giveen.
 Aether includes or is derived from the following projects.
