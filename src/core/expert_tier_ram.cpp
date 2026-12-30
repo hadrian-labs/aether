@@ -166,13 +166,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         if (span > 0) ram_total += core::ram_padded(span);
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     const bool all_devices = !peers_.empty() && s_.peers_read_ram;
-    const uint64_t pin_cap = !peers_.empty() && !all_devices ? core::main_card_pin_cap() : 0;
-    // a card by itself: the bound from its free memory moves by 24 times what other programs take of it, 10 to 58 GiB from
-    // one start to the next
-    const uint64_t pin_least = peers_.empty() && !split_stage() ? core::main_card_pin_cap() : 0;
+    // The RAM of one card alone, with second cards beside it or without. The bound from its free memory moves by 24 times what
+    // other programs take of it: 10 GiB on a card that drives a screen, and past what Windows can lock on an empty one, where the
+    // card then refuses every call.
+    const uint64_t pin_cap = all_devices || split_stage() ? 0 : core::main_card_pin_cap();
     for (size_t s = 0; s < spans.size(); ++s) {
         if (spans[s] == 0) continue;
-        if (!ram_allocations_[s].allocate(spans[s], true, huge, all_devices, pin_cap, pin_least)) {
+        if (!ram_allocations_[s].allocate(spans[s], true, huge, all_devices, pin_cap)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }

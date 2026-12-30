@@ -53,8 +53,7 @@ public:
     /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `all_devices`: map host VMM on all cards
     /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
     /// `pin_cap`: the most the process pins this way, in place of the bound taken from the cards' free memory (0: that bound).
-    /// `pin_least`: that bound is at least this.
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true, uint64_t pin_cap = 0, uint64_t pin_least = 0);
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true, uint64_t pin_cap = 0);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
