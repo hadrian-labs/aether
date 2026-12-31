@@ -22,8 +22,10 @@ The script asks before it installs, puts everything into `Aether` in your home f
 | `aether start --port 8090` | passes any option of `aether serve` on, `--max-context N` for longer conversations too |
 
 If the command `aether` is not known yet, the script asks to add it to your PATH: on Linux it adds `~/.local/bin` in your shell's
-profile (`~/.bashrc`, `~/.zshrc`, fish's `conf.d` or `~/.profile`), on Windows the folder's `app\bin` to your user PATH. New terminals
-know it; the script prints the line that teaches the one you are in.
+profile (`~/.bashrc`, `~/.zshrc`, fish's `conf.d`, or `~/.profile` for any other shell and when `$SHELL` is not set), on Windows the
+folder's `app\bin` to your user PATH. For bash the line also goes to `~/.bash_profile` or `~/.bash_login` when that file exists and
+does not load `~/.bashrc`, so a login over SSH knows the command too. New terminals know it; the script prints the line that teaches
+the one you are in.
 
 Options go after `sh -s --` on Linux. On Windows, run the script as a script block to pass them:
 

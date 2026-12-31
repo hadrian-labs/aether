@@ -67,6 +67,14 @@ main() {
             if grep -qxF "$line" "$rc" 2> /dev/null; then run=aether
             elif agree "Let every new terminal know the command \"aether\" (adds ~/.local/bin to your PATH in $rc)?"; then
                 mkdir -p "$(dirname "$rc")" && printf '\n# Added by the Aether installer.\n%s\n' "$line" >> "$rc" && run=aether
+                # a bash login shell, as over SSH, reads the first of these and nothing else
+                if [ "$rc" = "$HOME/.bashrc" ]; then
+                    for login in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+                        [ -f "$login" ] || continue
+                        grep -q -e bashrc -e "$line" "$login" || printf '\n# Added by the Aether installer.\n%s\n' "$line" >> "$login"
+                        break
+                    done
+                fi
             fi
             # a script cannot change the PATH of the terminal that runs it
             [ "$run" != aether ] || say "This terminal knows it after you open a new one, or run: $line" ;;
@@ -78,7 +86,8 @@ main() {
 }
 
 say() { printf '  %s\n' "$1"; }
-profile() { case "${SHELL##*/}" in bash) echo "$HOME/.bashrc" ;; zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;; fish) echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/aether.fish" ;; *) echo "$HOME/.profile" ;; esac; }
+# $SHELL is not set in a container, under cron or in many CI runners
+profile() { s="${SHELL:-}"; case "${s##*/}" in bash) echo "$HOME/.bashrc" ;; zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;; fish) echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/aether.fish" ;; *) echo "$HOME/.profile" ;; esac; }
 stop() { printf '\n  Stopped: %s\n' "$1" >&2; exit 1; }
 agree() { [ -z "$yes" ] || return 0; printf '  %s [Y/n] ' "$1"; read -r a < /dev/tty || stop "nobody is here to answer: add --yes"; case "$a" in '' | y | Y | yes) return 0 ;; *) return 1 ;; esac; }
 fetch() { curl -fL --retry 5 --progress-bar -o "$2" "$1" || stop "the download failed: $1"; }
