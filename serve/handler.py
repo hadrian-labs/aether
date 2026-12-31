@@ -576,7 +576,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, router.slot_rows(router.shown()))
             elif path == "/v1/status":
                 if self._authorized():
-                    status = router.shown().v1_status() if router.services else {"service": "aether"}
+                    status = {"service": "aether"}
+                    if router.services:
+                        svc = router.shown()
+                        status = {**svc.v1_status(), "placement": router.placement(svc)}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
                     build = router.build()
                     self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
@@ -709,7 +712,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             target.fifo.release()
                         result = "loaded"
                     build = router.build()
-                    self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
+                    self._json(200, {"status": result, **target.v1_status(), "placement": router.placement(target), "engine": build["version"] if build else None})
                     return
                 if path == "/api/pricing":
                     shown = router.shown()
