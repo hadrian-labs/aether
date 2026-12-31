@@ -33,6 +33,13 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- `GET /v1/status` has `placement`: where the loaded model lives, `null` with none loaded or asleep. `gpus` has one
+  entry a card (`ordinal` as nvidia-smi numbers it), then `memory` (host RAM) and `disk` (the model file), each with
+  `experts` (routed layer-expert pairs whose fastest home is there), `copies` (pairs a faster tier holds too; the
+  engine does not report them, so 0), `bytes` (the experts' bytes there) and `weights_bytes` (every other weight
+  there, no KV cache). A dense model has only `weights_bytes`. The figures are the engine's: the cards' expert slots,
+  the RAM tier and the experts only the file holds, and the start's placement less the experts it put on each card.
+  Weights the engine reads from the file as it runs (an n-gram table's rows) are not counted.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
