@@ -1,6 +1,6 @@
 // tests/core/expert_tier_v8_homes_test.cpp - tiered multi-class VRAM slots for v8 main-card homes (homes_.main > 0):
 // capacity-matched placement, VRAM savings vs uniform max_b, capacity-safe home swaps with file spill, and exact
-// zero-slack sizing when all experts reside as main-card homes.
+// zero-slack sizing when all experts reside as main-card homes; and what spill() says of experts left in the file.
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/loader.hpp"
@@ -225,6 +225,81 @@ int main() {
             std::printf("expert_tier_v8_homes_test: v8 full-resident main homes ok (vram=%llu == exact=%llu < uniform=%llu)\n",
                         (unsigned long long) actual_all, (unsigned long long) exact_all,
                         (unsigned long long) uniform_all);
+        }
+    }
+
+    // 3. experts left in the file: spill() gives their own bytes, and the RAM to add is exactly what leaves none there
+    {
+        constexpr int kHomes = 12;
+        core::ExpertTierSpec homes;
+        homes.area = "basalt test";
+        homes.name = "test-v8-spill";
+        homes.n_layers = kLayers;
+        homes.n_expert = kExperts;
+        homes.top_k = 4;
+        homes.n_embd = homes.n_ff = kDim;
+        homes.layers = layers;
+        homes.path = path;
+        homes.fd = fd;
+        homes.range = core::FileRange(path, 0, data.size());
+        homes.diag_tier_vram = kHomes;
+        homes.keep_homes = true;
+        core::ExpertTierSpec copies = homes;   // no home on the card: copies of experts in RAM
+        copies.keep_homes = false;
+        copies.diag_tier_vram = 8;
+        size_t free_b = 0, total_b = 0;
+        CHECK(cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+        core::ExpertTier::Reserve no_homes;
+        no_homes.homes = total_b;
+        auto start = [&](core::ExpertTierSpec s, const core::ExpertTier::Reserve& res, uint64_t budget) {
+            s.resident_budget = budget;
+            auto t = std::make_unique<core::ExpertTier>(s);
+            core::LoadPlan plan;
+            core::Loader loader;
+            std::string err;
+            const bool ok = t->open(res, h_rows, plan, err) && loader.run(plan, err) && t->attach(err);
+            if (!ok) std::fprintf(stderr, "spill at a budget of %llu: %s\n", (unsigned long long) budget, err.c_str());
+            CHECK(ok);
+            return ok ? std::move(t) : nullptr;
+        };
+        for (const int on_card : {kHomes, 0}) {
+            const core::ExpertTierSpec& s = on_card ? homes : copies;
+            const core::ExpertTier::Reserve res = on_card ? core::ExpertTier::Reserve{} : no_homes;
+            auto bytes_from = [&](int first) {
+                uint64_t sum = 0;
+                for (const auto& ly : layers)
+                    for (int e = first; e < kExperts; ++e) sum += ly.expert_bytes[(size_t) e];
+                return sum;
+            };
+            const uint64_t cold = bytes_from(on_card);
+            for (const uint64_t budget : {cold / 2, cold - 1}) {
+                const auto some = start(s, res, budget);
+                if (!some) continue;
+                const program::ExpertSpill sp = some->spill();
+                const int off = (int) (sp.experts / kLayers);
+                CHECK(off > 0 && sp.experts == (int64_t) off * kLayers && sp.total == (int64_t) kLayers * kExperts);
+                CHECK(sp.bytes == bytes_from(kExperts - off));
+                const uint64_t places = (uint64_t) kLayers * (uint64_t) (kExperts - on_card - off) * l_xl.bytes;   // of the largest size
+                CHECK(sp.ram > 0 && sp.ram < sp.bytes && places + sp.ram == cold);
+                const auto none = start(s, res, places + sp.ram);
+                CHECK(none && none->spill().experts == 0 && none->spill().bytes == 0 && none->spill().ram == 0);
+                const auto short_by_one = start(s, res, places + sp.ram - 1);
+                CHECK(short_by_one && short_by_one->spill().experts > 0);
+                std::printf("expert_tier_v8_homes_test: %d homes, %d experts a layer in the file: %llu bytes, %llu more in RAM leave none there\n",
+                            on_card, off, (unsigned long long) sp.bytes, (unsigned long long) sp.ram);
+            }
+        }
+        // experts of one size: RAM lacks what the file holds
+        copies.layers.assign(kLayers, {});
+        for (int l = 0; l < kLayers; ++l) {
+            auto& ly = copies.layers[(size_t) l];
+            ly.gu_type = ly.d_type = kQ4K;
+            ly.offset = (uint64_t) l * kExperts * l_sm.bytes;
+            ly.blob_bytes = l_sm.bytes;
+        }
+        if (const auto t = start(copies, no_homes, (uint64_t) kLayers * (kExperts / 2) * l_sm.bytes)) {
+            const program::ExpertSpill sp = t->spill();
+            CHECK(sp.experts > 0 && sp.bytes == (uint64_t) sp.experts * l_sm.bytes && sp.ram == sp.bytes);
         }
     }
 

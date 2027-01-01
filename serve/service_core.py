@@ -117,8 +117,9 @@ def slot_tag(slot: int | None) -> str:
 
 
 def spill_of(info: dict) -> dict | None:
-    """The experts only the file holds, from the engine's INFO words: {experts, total, bytes}, None when none are."""
-    words = {k: info.pop(f"spill_{k}", None) for k in ("experts", "total", "bytes")}
+    """The experts only the file holds, from the engine's INFO words: {experts, total, bytes, ram_bytes}, None when none are.
+    `ram_bytes` is the RAM to add so that no expert stays there."""
+    words = {k: info.pop(f"spill_{k}", None) for k in ("experts", "total", "bytes", "ram_bytes")}
     return words if isinstance(words["experts"], int) and words["experts"] > 0 else None
 
 

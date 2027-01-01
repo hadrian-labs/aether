@@ -390,7 +390,7 @@ window.BASALT_LOCALES.ko = {
   "experts.shownLine": "칸마다 전문가 {per}개 · 밝게 빛나는 칸은 평소보다 처리량이 많습니다",
   "experts.weightsMapTitle": "가중치를 576개 구역으로 나눈 지도입니다. 위쪽 행부터 레이어 순서대로 배열되며, 각 구역의 색은 가중치가 저장된 위치를 나타냅니다. 요청을 처리하는 동안 진행 표시가 한 번에 한 행씩 아래로 이동합니다. 디코드 속도가 빨라지면 진행도 빨라지고, RAM에서 가중치를 가져오는 구간에서는 느려집니다.",
   "experts.splitTitle": "각 칸은 마지막 요청의 전문가 조회 1/{cells}이며, 위치별로 색칠됩니다.",
-  "experts.ssdLine": "SSD의 전문가 {n}개 ({gib} GiB) · RAM {gib} GiB 추가 필요",
+  "experts.ssdLine": "SSD의 전문가 {n}개 ({gib} GiB) · RAM {ram} GiB 추가 필요",
   "experts.weightsInRam": "RAM의 가중치 {gib} GiB",
   "experts.weightsOnSsd": "SSD의 가중치 {gib} GiB",
   "experts.weightsSplitTitle": "각 칸은 가중치 바이트의 1/{cells}이며, 위치별로 색칠됩니다.",

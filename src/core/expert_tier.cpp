@@ -933,9 +933,24 @@ void ExpertTier::fill_share_rates() {
 }
 
 program::ExpertSpill ExpertTier::spill() const {
-    uint64_t one_each = 0;
-    for (const ExpertTierSpec::Layer& e : s_.layers) one_each += e.blob_bytes;
-    return {(int64_t) n_layers_ * homes_.file, (int64_t) n_layers_ * n_expert_, one_each * (uint64_t) homes_.file};
+    program::ExpertSpill s{(int64_t) n_layers_ * homes_.file, (int64_t) n_layers_ * n_expert_};
+    if (homes_.file == 0) return s;
+    // A RAM place beside experts in the file is as large as the layer's largest expert. With none in the file load_ram()
+    // packs a layer of per-expert sizes at those sizes, so that layer lacks less than its bytes in the file.
+    uint64_t need = 0, held = 0;
+    for (int l = 0; l < n_layers_; ++l) {
+        uint64_t in_file = 0, in_ram = 0;
+        for (int r = 0; r < n_expert_; ++r) {
+            const core::policy::Place at = core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r);
+            if (at == core::policy::Place::Ram) in_ram += host_bytes_at(l, ranked(l, r));
+            if (at == core::policy::Place::File) in_file += host_bytes_at(l, ranked(l, r));
+        }
+        s.bytes += in_file;
+        need += in_file;
+        if (has_per_expert(l)) need += in_ram, held += (uint64_t) cover_ * s_.layers[(size_t) l].blob_bytes;
+    }
+    s.ram = need > held ? need - held : 0;
+    return s;
 }
 
 bool ExpertTier::has_per_expert(int layer) const {

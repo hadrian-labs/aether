@@ -280,10 +280,10 @@ class SsdShare(unittest.TestCase):
 
     def test_spill_in_metrics(self):
         from serve.service_core import spill_of
-        info = {"expert_slots": 9, "spill_experts": 320, "spill_total": 15360, "spill_bytes": 2751463424}
-        self.assertEqual(spill_of(info), {"experts": 320, "total": 15360, "bytes": 2751463424})
+        info = {"expert_slots": 9, "spill_experts": 320, "spill_total": 15360, "spill_bytes": 2751463424, "spill_ram_bytes": 1073741824}
+        self.assertEqual(spill_of(info), {"experts": 320, "total": 15360, "bytes": 2751463424, "ram_bytes": 1073741824})
         self.assertEqual(info, {"expert_slots": 9})                 # the raw words leave the engine block
-        self.assertIsNone(spill_of({"spill_experts": 0, "spill_total": 15360, "spill_bytes": 0}))
+        self.assertIsNone(spill_of({"spill_experts": 0, "spill_total": 15360, "spill_bytes": 0, "spill_ram_bytes": 0}))
         self.assertIsNone(spill_of({}))                              # an engine that reports no spill
 
 

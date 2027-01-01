@@ -390,7 +390,7 @@ window.BASALT_LOCALES.fr = {
   "experts.shownLine": "{per} experts par cellule · Lueur : plus sollicitée que d'habitude",
   "experts.weightsMapTitle": "Les poids en 576 tranches, couche par couche depuis la ligne du haut, chacune teintée selon l'endroit où elle se trouve. Pendant une requête, le passage descend d'une ligne à la fois ; il va plus vite quand la génération accélère, et ralentit là où les poids viennent de la RAM.",
   "experts.splitTitle": "Chaque cellule vaut 1/{cells} des appels d'experts de la dernière requête, colorée selon l'endroit qui les a servis.",
-  "experts.ssdLine": "{n} experts sur SSD ({gib} Gio) · il manque {gib} Gio de RAM",
+  "experts.ssdLine": "{n} experts sur SSD ({gib} Gio) · il manque {ram} Gio de RAM",
   "experts.weightsInRam": "{gib} Gio de poids en RAM",
   "experts.weightsOnSsd": "{gib} Gio de poids sur SSD",
   "experts.weightsSplitTitle": "Chaque cellule vaut 1/{cells} des octets des poids, colorée selon l'endroit où ils se trouvent.",

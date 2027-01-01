@@ -24,8 +24,8 @@ model::ModelSession::ExpertCounts tier_counts(Tiers tiers);
 std::vector<model::ModelSession::CardExperts> tier_cards(Tiers tiers);
 /// The server's expert map over the tiers' pairs in layer order; false when the session has no tier.
 bool tier_map(Tiers tiers, int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
-/// `expert_slots=N expert_slots_primary=N ram_experts_mib=N <kv> spill_experts=N spill_total=N spill_bytes=N` over
-/// the tiers, `kv` being the session's cache word; empty when the session has no tier.
+/// `expert_slots=N expert_slots_primary=N ram_experts_mib=N <kv> spill_experts=N spill_total=N spill_bytes=N
+/// spill_ram_bytes=N` over the tiers, `kv` being the session's cache word; empty when the session has no tier.
 std::string tier_info_words(Tiers tiers, const std::string& kv);
 
 }  // namespace basalt::core

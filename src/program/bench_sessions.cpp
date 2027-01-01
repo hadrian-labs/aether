@@ -208,8 +208,8 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         }
         if (o.community) {
             // every expert must sit in VRAM, the peer GPU or RAM: reads from the file would make the row incomparable
-            const char* k = "spill_bytes";
-            const double spill = eng.info.count(k) ? std::atof(eng.info[k].c_str()) / 1073741824.0 : -1.0;
+            const auto gib = [&](const char* k) { return eng.info.count(k) ? std::atof(eng.info[k].c_str()) / 1073741824.0 : -1.0; };
+            const double spill = gib("spill_bytes");
             if (spill != 0.0) {
                 eng.stop();
                 if (spill < 0)
@@ -217,7 +217,7 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 else
                     basalt::log::error("basalt-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
                                  "expert in VRAM, the peer GPU or RAM: free roughly %.0f GiB more RAM (close other programs) "
-                                 "and run again. No row was written.", spill, std::ceil(spill));
+                                 "and run again. No row was written.", spill, std::ceil(gib("spill_ram_bytes")));
                 return 1;
             }
         }

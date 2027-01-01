@@ -58,9 +58,11 @@ std::string tier_info_words(Tiers tiers, const std::string& kv) {
         slots += (int64_t) t->gpu_slots();
         primary += (int64_t) t->slots();
         ram_mib += t->ram_bytes() >> 20;
-        spill.experts += t->spill().experts;
-        spill.total += t->spill().total;
-        spill.bytes += t->spill().bytes;
+        const program::ExpertSpill one = t->spill();
+        spill.experts += one.experts;
+        spill.total += one.total;
+        spill.bytes += one.bytes;
+        spill.ram += one.ram;
         any = true;
     }
     if (!any) return {};

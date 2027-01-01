@@ -390,7 +390,7 @@ window.BASALT_LOCALES.hu = {
   "experts.shownLine": "cellánként {per} szakértő · Ragyogás: a szokásosnál forgalmasabb",
   "experts.weightsMapTitle": "A súlyok 576 szeletben, rétegről rétegre a legfelső sortól lefelé, mindegyik aszerint színezve, hogy hol található. Kérés futása közben a menet soronként halad lefelé; a decode sebességével gyorsul, és ott lassul, ahol a súlyok a RAM-ból jönnek.",
   "experts.splitTitle": "Minden cella az utolsó kérés szakértő-lekéréseinek 1/{cells} része, aszerint színezve, hogy honnan szolgálták ki őket.",
-  "experts.ssdLine": "{n} szakértő SSD-n ({gib} GiB) · még {gib} GiB RAM kell",
+  "experts.ssdLine": "{n} szakértő SSD-n ({gib} GiB) · még {ram} GiB RAM kell",
   "experts.weightsInRam": "{gib} GiB súly a RAM-ban",
   "experts.weightsOnSsd": "{gib} GiB súly SSD-n",
   "experts.weightsSplitTitle": "Minden cella a súlyok bájtjainak 1/{cells} része, aszerint színezve, hogy hol vannak.",

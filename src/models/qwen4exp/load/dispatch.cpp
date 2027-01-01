@@ -108,7 +108,7 @@ int dispatch(Context& context) {
                 }
             }
         }
-        tier_spill = {n_file, g.n_layers * g.n_expert, b_file};
+        tier_spill = {n_file, g.n_layers * g.n_expert, b_file, b_file};
         const double total = (double) (b_vram + b_peer + b_ram + b_top + b_file);
         if (total <= 0.0) return;
         basalt::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top) / (double) (g.n_layers * g.n_expert) / 1e6);

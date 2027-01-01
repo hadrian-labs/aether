@@ -390,7 +390,7 @@ window.BASALT_LOCALES.ar = {
   "experts.shownLine": "خبراء لكل خلية: {per} · الوهج: نشاط أعلى من المعتاد",
   "experts.weightsMapTitle": "الأوزان في 576 شريحة، طبقةً بعد طبقة من الأعلى إلى الأسفل، وكل شريحة بلون مكانها. أثناء الطلب يتحرك المؤشر صفًا بعد صف: يسرع كلما أسرع التوليد، ويبطؤ عندما تأتي الأوزان من RAM.",
   "experts.splitTitle": "كل خلية تمثل 1/{cells} من استدعاءات الخبراء في آخر طلب، ولونها يدل على مصدرها.",
-  "experts.ssdLine": "خبراء على SSD: {n} ({gib} GiB) · يلزم {gib} GiB إضافية من RAM",
+  "experts.ssdLine": "خبراء على SSD: {n} ({gib} GiB) · يلزم {ram} GiB إضافية من RAM",
   "experts.weightsInRam": "الأوزان في RAM: {gib} GiB",
   "experts.weightsOnSsd": "الأوزان على SSD: {gib} GiB",
   "experts.weightsSplitTitle": "كل خلية تمثل 1/{cells} من بايتات الأوزان، ولونها يدل على مكانها.",

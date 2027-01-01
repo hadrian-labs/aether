@@ -403,8 +403,9 @@ Aether refuses settings that would leave the machine without memory, and never s
 - While loading, a served start stops when less than 1 GiB of RAM is free, or less than a smaller `--ram-reserve-mib`; `0` turns
   this check off too, and a load that runs out of RAM can then swap the machine or fail at an allocation. On Windows the
   same check and the guard watch the commit charge ([platforms](platforms.md#windows-limitations)).
-- Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
-  repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
+- Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free Y GiB RAM`. Y is the
+  RAM to add so that none stays there, less than X where a pack's experts differ in size. The console repeats it and the
+  stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
 - `--resident-budget-gib` that would leave less than the floor is refused with the largest safe value.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
