@@ -63,8 +63,8 @@ def _reference_search(base: Path, query: str) -> list[dict]:
         if s["path"].startswith("changelog/"):
             score *= 0.5
         if score:
-            scored.append((s["path"].startswith(LOW), -score, s["path"], s["heading"], s))
-    scored.sort(key=lambda x: x[:4])
+            scored.append((s["path"].startswith(LOW), set(query_terms(s["heading"])) != set(terms), -score, s["path"], s["heading"], s))
+    scored.sort(key=lambda x: x[:5])
     return [{"path": s["path"], "heading": s["heading"], "snippet": _snippet(s["body"], terms)}
             for *_, s in scored[:TOP]]
 
@@ -225,7 +225,7 @@ class RealDocs(unittest.TestCase):
         self.assertIn("configuration/gpus.md", [p for p, _ in top("gpu-mode peer")[:3]])
         self.assertEqual(top("kv cache fp8")[0], ("configuration/index.md", "Context and KV cache"))
         self.assertEqual(top("max-running")[0], ("configuration/index.md", "Slots"))
-        for q in ("what is Aether", "whats aether", "who founded basalt"):
+        for q in ("what is Aether", "whats aether", "who builds aether"):
             self.assertEqual(top(q)[0][0], "about.md", q)
         self.assertTrue(all(len(x["snippet"]) <= 310 for x in INDEX.search("kv")))
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))

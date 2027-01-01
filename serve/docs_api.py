@@ -128,7 +128,7 @@ class DocsIndex:
                         heading = s["heading"] or title
                         body = s["body"]
                         idx = len(sections)
-                        sections.append({"path": rel, "heading": heading, "body": body})
+                        sections.append({"path": rel, "heading": heading, "body": body, "asks": set(query_terms(heading))})
                         word_counts.append(len(body.split()) + 1)
                         changelog.append(is_cl)
                         text_counts = collections.Counter(TOKEN.findall(body.lower()))
@@ -196,7 +196,8 @@ class DocsIndex:
                     scores[idx] = scores_get(idx, 0.0) + idf_t * tf * 2.2 / (tf + norm[idx])
         if not scores:
             return []
-        scored = [(sections[idx]["path"].startswith(LOW), -(score * 0.5 if changelog[idx] else score),
+        asked = set(terms)                         # a heading that is the question itself comes first
+        scored = [(sections[idx]["path"].startswith(LOW), sections[idx]["asks"] != asked, -(score * 0.5 if changelog[idx] else score),
                    sections[idx]["path"], sections[idx]["heading"], idx)
                   for idx, score in scores.items()]
         top = heapq.nsmallest(TOP, scored)

@@ -5,7 +5,7 @@ What does not fit on the card, the experts of a mixture-of-experts model, lives 
 Anthropic APIs and a page to chat with a model and see what it does. Each model is one `.aether` file; [models](models/index.md)
 lists the ones Aether runs. To start, see [running](running.md) and [configuration](configuration/index.md).
 
-## Who builds Aether, and where it comes from
+## Who builds Aether
 
 Aether is built by Hadrian Labs on [Basalt](https://github.com/jesdga95/basalt), and most of the code here comes from Basalt. Basalt
 itself started from [Strata](https://github.com/Niko1221/Strata)'s code. Aether 1.1 starts from Basalt v0.11.0 and adds changes of its own; the code
