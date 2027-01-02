@@ -38,7 +38,7 @@ More details: [installation guide](docs/install.md).
 | Model | File | Size | Runs on |
 |---|---|---|---|
 | DeepSeek-V4.1-Flash | [`DeepSeek-V4.1-Flash-1214.aether`](https://huggingface.co/HadrianLabs/DeepSeek-V4.1-Flash-1214-Aether) | 199.4 GB | one 16 GB card, about 45 GB of free memory and a fast SSD; faster with more memory |
-| NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | [`NemoChonk-Nano-95B-A7B.aether`](https://huggingface.co/HadrianLabs/NemoChonk-Nano-95B-A7B-Aether) | 47.1 GB | one 16 GB card and 47 GB of free memory |
+| NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | [`NemoChonk-Nano-95B-A7B.aether`](https://huggingface.co/HadrianLabs/NemoChonk-Nano-95B-A7B-Aether) | 47.1 GB | one 16 GB card and 44 GB of free memory |
 | Qwen4-35B-A3B, single card | [`Qwen4-35B-A3B-Single-GPU.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Single-GPU-Aether) | 29.4 GB | one 16 GB card |
 | Qwen4-35B-A3B, 4-bit | [`Qwen4-35B-A3B.aether`](https://huggingface.co/HadrianLabs/Qwen4-35B-A3B-Aether) | 35.2 GB | two 16 GB cards or one of 32 GB; one 16 GB card with part of it in system memory |
 | Muse-Glimmer-1.5-30B | [`Muse-Glimmer-1.5-30B.aether`](https://huggingface.co/HadrianLabs/Muse-Glimmer-1.5-30B-Aether) | 15.9 GB | one 16 GB card |
@@ -50,7 +50,7 @@ Basalt's own `.basalt` files of these models open too. The archives hold the eng
 [build of your own](docs/building.md) can hold every model Basalt supports (`-DBASALT_MODELS=all`). What each model can do:
 [models](docs/models/index.md).
 
-NemoChonk needs about 47 GB of free memory when it starts, 50 GB with pictures; it says so and stops if there is less. A PC with 64 GB should be
+NemoChonk needs about 44 GB of free memory when it starts, 47 GB with pictures; it says so and stops if there is less. A PC with 64 GB should be
 enough with little else open; we have not tested one.
 
 ## Speed
@@ -66,13 +66,15 @@ Decode speed in tokens a second, on one RTX 5060 Ti 16 GB:
 
 **434 tokens a second in coding tasks:** Qwen4's median over the 164 problems of HumanEval, on the same card (thinking off, Aether v1.0).
 
-A prompt of about 16,000 tokens is read in 3.1 s with Qwen4 and 24 s with DeepSeek, which keeps part of itself on the SSD (v1.2.2). One of about 15,000 takes 3.2 s with NemoChonk and 7.9 s with Muse.
+DeepSeek, by far the largest, writes about 20 tokens a second on that card.
+
+A prompt of about 16,000 tokens is read in 3.1 s with Qwen4 and 17 to 24 s with DeepSeek, which keeps part of itself on the SSD (v1.2.2). One of about 15,000 takes 3.2 s with NemoChonk and 7.9 s with Muse.
 
 Aether keeps getting faster:
 
 - v1.2.2 reads prompts about twice as fast with DeepSeek on one 16 GB card (16,000 tokens in 24 s, before 51 s), and 12 to 22% faster with Qwen4 on Windows.
 - v1.1.0 made Muse about 28% faster, in code from 123 to 155 tokens a second.
-- Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 35% more.
+- Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 35% more. One card still reads long prompts faster.
 
 Windows 11, Ryzen 9 9900X, one request at a time, answers of up to 512 tokens, Aether v1.1.0 unless noted. DeepSeek ran with 96 GB of system memory.
 
