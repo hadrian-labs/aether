@@ -74,7 +74,7 @@ Aether keeps getting faster:
 
 - v1.2.2 reads prompts about twice as fast with DeepSeek on one 16 GB card (16,000 tokens in 24 s, before 51 s), and 12 to 22% faster with Qwen4 on Windows.
 - v1.1.0 made Muse about 28% faster, in code from 123 to 155 tokens a second.
-- Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 35% more. One card still reads long prompts faster.
+- Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 35% more.
 
 Windows 11, Ryzen 9 9900X, one request at a time, answers of up to 512 tokens, Aether v1.1.0 unless noted. DeepSeek ran with 96 GB of system memory.
 
