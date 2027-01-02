@@ -214,7 +214,8 @@ struct CommonOptions {
     enum class ConversationParkMode { Auto, Stream, Image };
     ConversationParkMode conversation_cache_park_mode = ConversationParkMode::Auto;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
-    /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
+    /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never); the start
+    /// begins with the model's own (ModelAdapter::prompt_cache_root)
     int64_t prompt_cache_root = model::flag_default::prompt_cache_root;
     /// --serve: the token that opens a chat turn (the pack's own, or --turn-token).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.

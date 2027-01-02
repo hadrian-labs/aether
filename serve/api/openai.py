@@ -6,12 +6,20 @@ also gets `usage` on its finish chunk, which Basalt's monitor and page read, whe
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
 from serve.service import Service
+
+
+def refused_field(message: str, req) -> str | None:
+    """Which field of the request a refusal is about, for OpenAI's `error.param`: the name a message begins with
+    ("logit_bias: ..."), if the request has that field."""
+    m = re.match(r"([a-z_]+)((?:\.[a-z_]+)*): ", message)
+    return m.group(1) + m.group(2) if m and isinstance(req, dict) and m.group(1) in req else None
 
 
 def checked_return_progress(req: dict) -> bool:

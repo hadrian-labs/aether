@@ -104,8 +104,8 @@ eos-ids.flag = {value = "LIST", type = "custom"}
 eos-ids.help = "the end-of-turn token ids for --stop-eos (default the pack's); implies it"
 eos-ids.doc = {binary = "engine", default = "the pack's", text = "The end-of-turn tokens."}
 prompt-cache-root.flag = {value = "N", type = "i64", min = 0, default = 2048}
-prompt-cache-root.help = "--serve: checkpoint a prompt's first turn boundary when it is at least N tokens\nlong (default {default}, 0 = never)"
-prompt-cache-root.doc = {type = "tokens", default = "2048 (`0` = never)", text = "Checkpoint the end of the system prompt when it is at least this long."}
+prompt-cache-root.help = "--serve: checkpoint a prompt's first turn boundary when it is at least N tokens\nlong (default {default}, DeepSeek 256; 0 = never)"
+prompt-cache-root.doc = {type = "tokens", default = "2048, DeepSeek 256 (`0` = never)", text = "Checkpoint the end of the system prompt, with its tools, when it is at least this long: the next new chat with the same one does not read it again."}
 stall-seconds.flag = {value = "N", type = "int", default = 60}
 stall-seconds.help = "--serve: end the engine when a request's heartbeat stops for N s and restart it,\nrather than leave a stuck kernel holding the GPU (default {default}, 0 = never).  A\nprompt layer reading experts from the SSD can take longer than a decode step"
 stall-seconds.doc = {type = "seconds", default = "60 (`0` = never)", text = "End the engine when a served request's heartbeat (a token, a prompt chunk, a verify window) stops for this long, so the server starts it again instead of a stuck kernel holding the GPU. Raise it on a pack whose prompt layers read experts from the SSD: such a layer can take longer than a decode step, and at the default it is ended mid-read (#1076)."}

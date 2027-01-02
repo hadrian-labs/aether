@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.api.logit_bias import REQUEST_KEY, checked, engine_key, normalize  # noqa: E402
+from serve.api.openai import refused_field  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -105,6 +106,25 @@ class Http(unittest.TestCase):
                 self.engine.requests.clear()
                 self.assertEqual(self.post("/v1/chat/completions", **extra)[0], 200)
                 self.assertFalse(self.engine.requests[0][1][REQUEST_KEY])
+
+    def test_the_error_names_the_field(self):
+        for field, value in (("logit_bias", {"x": 1}), ("n", 2), ("stream_options", 3)):
+            for stream in (False, True):
+                with self.subTest(field=field, stream=stream):
+                    code, body = self.post("/v1/chat/completions", stream=stream, **{field: value})
+                    error = json.loads(body)["error"]
+                    self.assertEqual((code, error["param"], error["code"], error["type"]), (400, field, None, "invalid_request_error"))
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=b"{broken", headers={"Content-Type": "application/json"})
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=30)
+        with e.exception as r:
+            self.assertEqual((r.code, json.loads(r.read())["error"]["param"]), (400, None))
+
+    def test_a_field_is_named_only_when_the_request_has_it(self):
+        self.assertEqual(refused_field("stream_options.include_usage: expected a boolean", {"stream_options": {}}), "stream_options.include_usage")
+        for message in ("logit_bias: not a map", "the model is asleep: wake it first", "", "Messages: none"):
+            self.assertIsNone(refused_field(message, {"n": 1, "messages": []}))
+        self.assertIsNone(refused_field("n: only 1 choice per request, not 2", None))
 
     def test_a_bad_map_is_a_400_before_the_stream(self):
         for bad in (True, {"x": 1}, {"1": 500}, [[1, 2]]):

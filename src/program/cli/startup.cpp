@@ -147,6 +147,7 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         opts.community_kv = identity.community_kv;
         opts.quality_flags = adapter->quality_flags();
         opts.quality_window = adapter->quality_window();
+        opts.prompt_cache_root = adapter->prompt_cache_root();   // the command line, read next, goes before it
     };
     out = adapter != nullptr ? adapter->make_options() : std::make_unique<CommonOptions>();
     if (adapter != nullptr) fill_adapter_meta(*out);

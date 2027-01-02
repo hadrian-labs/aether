@@ -13,6 +13,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from serve.api.logs import stream_logs
+from serve.api.openai import refused_field
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
@@ -638,6 +639,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 finally:
                     self._end_request()
                 return
+            req = None                                          # not read yet: a body that is no JSON has no fields
             try:
                 body_limit = CONTROL_BODY_MAX if own_what is not None else None
                 req = json.loads(self._body(body_limit) or b"{}")
@@ -862,6 +864,9 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(400, responses_error_body(str(e)))
                 elif path == "/v1/messages" and isinstance(e, ContextOverflow):
                     self._json(400, {"error": {"type": "invalid_request_error", "message": e.anthropic_text()}})
+                elif path in ("/v1/chat/completions", "/v1/completions"):   # OpenAI's own shape: clients read which field it was
+                    self._json(400, {"error": {"type": "invalid_request_error", "param": refused_field(str(e), req),
+                                               "code": None, "message": str(e)}})
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:

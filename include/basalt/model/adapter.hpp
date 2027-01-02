@@ -682,6 +682,10 @@ public:
     virtual const char* quality_flags() const { return ""; }
     /// The widest window the gate scores on this model; 0 takes what the request asks.
     virtual int quality_window() const { return 1; }
+    /// The shortest system prompt (with its tools) a served start keeps for the next chat, unless --prompt-cache-root says
+    /// otherwise. A model that reads part of itself from RAM or the SSD spends seconds on a prompt another model reads in
+    /// no time, so a shorter one is worth keeping there.
+    virtual int64_t prompt_cache_root() const { return flag_default::prompt_cache_root; }
     /// The most slots the model batches: each slot's window takes at least one row of a batch window. A start asking for
     /// more (--max-running) is refused; a model of one slot takes no slot flag.
     virtual int max_slots() const = 0;
