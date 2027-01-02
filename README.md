@@ -66,14 +66,15 @@ Decode speed in tokens a second, on one RTX 5060 Ti 16 GB:
 
 **434 tokens a second in coding tasks:** Qwen4's median over the 164 problems of HumanEval, on the same card (thinking off, Aether v1.0).
 
-A prompt of about 15,000 tokens is read in 3.2 s with NemoChonk, 3.9 s with Qwen4 and 7.9 s with Muse.
+A prompt of about 16,000 tokens is read in 3.1 s with Qwen4 and 24 s with DeepSeek, which keeps part of itself on the SSD (v1.2.2). One of about 15,000 takes 3.2 s with NemoChonk and 7.9 s with Muse.
 
 Aether keeps getting faster:
 
+- v1.2.2 reads prompts about twice as fast with DeepSeek on one 16 GB card (16,000 tokens in 24 s, before 51 s), and 12 to 22% faster with Qwen4 on Windows.
 - v1.1.0 made Muse about 28% faster, in code from 123 to 155 tokens a second.
 - Work on v1.2.0 took DeepSeek on several cards from 31 to 42 tokens a second, about 35% more.
 
-Windows 11, Ryzen 9 9900X, one request at a time, answers of up to 512 tokens, Aether v1.1.0.
+Windows 11, Ryzen 9 9900X, one request at a time, answers of up to 512 tokens, Aether v1.1.0 unless noted. DeepSeek ran with 96 GB of system memory.
 
 ## Start a model from the command line
 
