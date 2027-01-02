@@ -84,7 +84,8 @@ bin/aether serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 - **RAM:** the checkpoint blocks (`--prompt-cache` + 1 per slot, about 3 MB each) are allocated page-locked at start, with a
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file
-  reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
+  reads (only when experts may stay in the file, at most 240 experts; 32 reads' room where one card reads trellis experts in the
+  pipeline of the long prompts below), the staging of a short read, a peer card's prompt
   rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
   the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
@@ -140,6 +141,9 @@ modes it runs.
 
 ## Long prompts
 
+- On one card, the trellis (STQ, EXL3) experts that stay in the file are read in batches of 8 while the card works on the ones before
+  them. One RTX 5060 Ti 16 GB (PCIe 5.0 x8), 96 GB of RAM, 172 of 384 experts a layer in the file: 4,096 tokens in 9.1 s against 19.0
+  one read at a time, 16,384 in 23.5 s against 51.3.
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
 - A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
