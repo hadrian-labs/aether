@@ -181,6 +181,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     conversation = _run_field("conversation")
     conversation_totals = _run_field("conversation_totals")
     load_status = _run_field("load_status")
+    load_shares = _run_field("load_shares")
+    load_homes = _run_field("load_homes")
+    first_cards = _run_field("first_cards")
+    cards_smi = _run_field("cards_smi")
 
     @cached_property
     def _tl(self) -> threading.local:
@@ -363,9 +367,10 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             if log:
                 visible = (env or os.environ).get("CUDA_VISIBLE_DEVICES", "")
                 gpus = [int(x) for x in visible.split(",") if x.strip().isdigit()]
+                self.cards_smi = gpus
                 narrator = threading.Thread(target=narrate_start, args=(log, log_start, loading),
                                             kwargs={"gpus": gpus, "on_progress": self._run.note_load, "kv_rooms": kv_rooms,
-                                                    "kv_floors": kv_floors},
+                                                    "kv_floors": kv_floors, "shares": self._run.load_shares, "homes": self._run.load_homes},
                                             daemon=True)
                 narrator.start()
             self.max_context = 0
@@ -685,8 +690,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.restart()
 
     def _restart(self, tries):
-        # A solo start omits batch_slots and a full grant omits the reason for a reduction.
-        info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots")}
+        # A solo start omits batch_slots and a full grant omits the reason for a reduction. The cards line is the old
+        # process's expert slots: the new one sends its own right after READY.
+        info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots") and k != "cards"}
         with self.slot_cv:
             self.starting = True                 # prepare() answers 503 meanwhile
         self.loading, self.load_status = True, {}

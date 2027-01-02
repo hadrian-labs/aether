@@ -33,6 +33,20 @@ check that both pages still render.
 - To serialize requests for one conversation on a batched engine, send `x-session-conversations: 1` alongside
   a stable session identifier such as `x-opencode-session-id`. This also applies to raw completions and Kobold
   generation. Give independent workers distinct identifiers to let them run concurrently.
+- `GET /v1/status` has `placement`: where the loaded model lives, `null` with none loaded or asleep. `gpus` has one
+  entry a card (`ordinal` as nvidia-smi numbers it), then `memory` (host RAM) and `disk` (the model file), each with
+  `experts` (routed layer-expert pairs whose fastest home is there), `copies` (pairs held there that a faster tier
+  holds too), `bytes` (the experts' bytes there, copies included) and `weights_bytes` (every other weight there, no KV
+  cache). A dense model has only `weights_bytes`. A figure the engine's words do not settle is `null`, not 0.
+  A card's `experts` are its open expert slots. Slots that are an expert's home are always full; a slot for a copy of a
+  RAM expert can be empty for a moment after a long prompt borrowed it, so `experts` can briefly be more than the card
+  holds (and `memory.experts` as many fewer). With more such slots than RAM has experts, some stay empty or hold an
+  expert RAM has since given up for one read from the file: `memory.experts` and `memory.copies` are then `null`.
+  `memory.weights_bytes` is `null` whenever RAM holds experts: the load counts them with the other weights there, and
+  the engine's size of the RAM tier can include a spare place a layer.
+  In `--gpu-mode pool` the replicas are added up: every loaded one's cards, and the sums of `memory` and `disk`, so
+  what replicas share (the file, a shared RAM tier) counts once a replica.
+  Weights the engine reads from the file as it runs (an n-gram table's rows) are not counted.
 - Streaming is described per route: `stream: true` answers `text/event-stream`, each API in its own event shape.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
