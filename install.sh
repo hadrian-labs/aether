@@ -2,7 +2,7 @@
 # Installs Aether for Linux into one folder of your account and starts its guide. Paste into a terminal:
 #   curl -fsSL https://raw.githubusercontent.com/hadrian-labs/aether/main/install.sh | sh
 # No root rights. Every download is checked against its published SHA-256. Run it again to update; the models stay.
-# To remove Aether, delete the folder and ~/.local/bin/aether.
+# To remove Aether, delete the folder, ~/.local/bin/aether and the line it added to your shell's profile.
 # Options (after `sh -s --`): --folder DIR, --version vX.Y.Z, --from URL, --yes
 set -eu
 
@@ -57,13 +57,37 @@ main() {
     mkdir -p "$HOME/.local/bin"
     if [ ! -e "$HOME/.local/bin/aether" ] || [ -L "$HOME/.local/bin/aether" ]; then ln -sfn "$app/bin/aether" "$HOME/.local/bin/aether"; fi
     printf '\n'
-    case ":$PATH:" in *":$HOME/.local/bin:"*) say "Installed. From now on: aether start" ;; *) say "Installed. From now on: $app/bin/aether start" ;; esac
+    run="$app/bin/aether"
+    # shellcheck disable=SC2016 # the line is written as it is; the profile expands it
+    case ":$PATH:" in
+        *":$HOME/.local/bin:"*) run=aether ;;
+        *)
+            rc=$(profile) line='export PATH="$HOME/.local/bin:$PATH"'
+            [ "${rc##*.}" != fish ] || line='fish_add_path --path "$HOME/.local/bin"'
+            if grep -qxF "$line" "$rc" 2> /dev/null; then run=aether
+            elif agree "Let every new terminal know the command \"aether\" (adds ~/.local/bin to your PATH in $rc)?"; then
+                mkdir -p "$(dirname "$rc")" && printf '\n# Added by the Aether installer.\n%s\n' "$line" >> "$rc" && run=aether
+                # a bash login shell, as over SSH, reads the first of these and nothing else
+                if [ "$rc" = "$HOME/.bashrc" ]; then
+                    for login in "$HOME/.bash_profile" "$HOME/.bash_login"; do
+                        [ -f "$login" ] || continue
+                        grep -q -e bashrc -e "$line" "$login" || printf '\n# Added by the Aether installer.\n%s\n' "$line" >> "$login"
+                        break
+                    done
+                fi
+            fi
+            # a script cannot change the PATH of the terminal that runs it
+            [ "$run" != aether ] || say "This terminal knows it after you open a new one, or run: $line" ;;
+    esac
+    say "Installed. From now on: $run start"
     [ -z "$yes" ] || return 0
     # this script may be the standard input, so the answers come from the terminal
     exec "$app/bin/aether" start < /dev/tty
 }
 
 say() { printf '  %s\n' "$1"; }
+# $SHELL is not set in a container, under cron or in many CI runners
+profile() { s="${SHELL:-}"; case "${s##*/}" in bash) echo "$HOME/.bashrc" ;; zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;; fish) echo "${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/aether.fish" ;; *) echo "$HOME/.profile" ;; esac; }
 stop() { printf '\n  Stopped: %s\n' "$1" >&2; exit 1; }
 agree() { [ -z "$yes" ] || return 0; printf '  %s [Y/n] ' "$1"; read -r a < /dev/tty || stop "nobody is here to answer: add --yes"; case "$a" in '' | y | Y | yes) return 0 ;; *) return 1 ;; esac; }
 fetch() { curl -fL --retry 5 --progress-bar -o "$2" "$1" || stop "the download failed: $1"; }

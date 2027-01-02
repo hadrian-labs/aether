@@ -21,8 +21,31 @@ The script asks before it installs, puts everything into `Aether` in your home f
 | `aether start --models-dir D:\Models` | keeps the models in another folder, and remembers it |
 | `aether start --port 8090` | passes any option of `aether serve` on, `--max-context N` for longer conversations too |
 
-Run the install line again to update; the models stay. To remove Aether, delete its folder (and `~/.local/bin/aether` on Linux, or its
-`app\bin` in your PATH on Windows).
+If the command `aether` is not known yet, the script asks to add it to your PATH: on Linux it adds `~/.local/bin` in your shell's
+profile (`~/.bashrc`, `~/.zshrc`, fish's `conf.d`, or `~/.profile` for any other shell and when `$SHELL` is not set), on Windows the
+folder's `app\bin` to your user PATH. For bash the line also goes to `~/.bash_profile` or `~/.bash_login` when that file exists and
+does not load `~/.bashrc`, so a login over SSH knows the command too. New terminals know it; the script prints the line that teaches
+the one you are in.
+
+Options go after `sh -s --` on Linux. On Windows, run the script as a script block to pass them:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/hadrian-labs/aether/main/install.sh | sh -s -- --folder /data/aether
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/hadrian-labs/aether/main/install.ps1))) -Folder D:\Aether
+```
+
+| Linux | Windows | What it does |
+| --- | --- | --- |
+| `--folder DIR` | `-Folder DIR` | installs into another folder; give the same one again to update it |
+| `--version vX.Y.Z` | `-Version vX.Y.Z` | installs that release instead of the latest |
+| `--yes` | `-Yes` | answers yes to every question and does not start the guide |
+| `--from URL` | `-From URL` | downloads the release from another place that has the same files, such as a fork's releases |
+
+Run the install line again to update; the models stay. To remove Aether, delete its folder (and on Linux `~/.local/bin/aether` and
+the line added to your profile, or on Windows its `app\bin` in your PATH).
 
 ## By hand, from a release
 
