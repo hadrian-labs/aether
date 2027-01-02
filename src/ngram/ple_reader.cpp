@@ -4,7 +4,11 @@
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/memory.hpp"
+#if defined(_WIN32)
+#include "basalt/platform/win.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -191,6 +195,40 @@ struct TicketState {
     std::vector<std::pair<uint32_t, uint8_t*>> split;  // rows read in two parts: cached from `dst` on collect
 };
 
+#if defined(_WIN32)
+// BULK REQUESTS. A prompt asks for tens of thousands of scattered rows at once. The model file is mapped elsewhere, so
+// its reads go through the file cache (see DirectFile::open), and the cache manager hands out about 250,000 pages a
+// second however many threads ask, even when it holds them all. One PrefetchVirtualMemory call reads the pages of
+// hundreds of rows side by side instead, and the rows are then copied out of the view: about a million new rows a
+// second on a PCIe 4.0 drive. A decode window's few rows keep the worker below, whose tickets complete sooner.
+constexpr size_t kBulkRows = 1024;        // a request of more rows is a bulk one (the decode ring asks for at most this)
+constexpr size_t kBulkBatch = 512;        // rows of one prefetch call
+constexpr size_t kBulkView = (size_t) 1 << 18;   // rows read through one view of the table. Their pages count as this
+                                                 // process's memory until it closes, so then a new one takes over
+constexpr int kBulkThreads = 16;
+
+struct Bulk {
+    uint32_t ticket = 0;
+    std::vector<uint32_t> rows;
+    uint8_t* out = nullptr;
+    size_t next = 0;       // first row no thread has taken
+    size_t left = 0;       // rows not yet in `out`
+};
+
+/// Row i of `rows` to `out + i * rb`, zeros for one outside the table. False when the OS could not read a page.
+bool copy_rows(const uint8_t* table, uint64_t n_rows, uint32_t rb, const uint32_t* rows, size_t n, uint8_t* out) {
+    __try {
+        for (size_t i = 0; i < n; ++i) {
+            if (rows[i] >= n_rows) std::memset(out + i * rb, 0, rb);
+            else std::memcpy(out + i * rb, table + (uint64_t) rows[i] * rb, rb);
+        }
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 // THREADING. One worker thread owns every DirectFile call: it submits queued jobs
@@ -240,6 +278,120 @@ struct PleReader::Impl {
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
     std::vector<platform::ReadRequest> batch_reqs;
     std::vector<size_t> batch_idx;
+
+#if defined(_WIN32)
+    std::string path;
+    std::mutex bulk_mu;                   // guards the bulk members; never held together with `mu`
+    std::condition_variable bulk_cv;
+    std::deque<std::shared_ptr<Bulk>> bulk;
+    std::vector<std::thread> bulk_pool;   // started by the first bulk request
+    bool bulk_stop = false;
+    std::shared_ptr<const platform::MappedFile> table;   // the view new batches read through; none between requests
+    size_t table_rows = 0;                // rows read through it so far
+
+    std::shared_ptr<const platform::MappedFile> table_view() const {
+        platform::MapOptions o;
+        o.offset = table_offset;
+        o.bytes = n_rows * (uint64_t) row_bytes;
+        auto v = platform::MappedFile::open_ro(path, nullptr, o);
+        return v ? std::make_shared<const platform::MappedFile>(std::move(*v)) : nullptr;
+    }
+
+    /// Queues a bulk request. False, with nothing queued, when it cannot run: the caller reads the rows the other way.
+    bool queue_bulk(uint32_t ticket, const uint32_t* rows, size_t n, uint8_t* out) {
+        if (!platform::read_ahead_enabled()) return false;
+        auto b = std::make_shared<Bulk>();
+        b->ticket = ticket;
+        b->rows.assign(rows, rows + n);
+        b->out = out;
+        b->left = n;
+        {
+            std::lock_guard<std::mutex> lk(bulk_mu);
+            if (!table && !(table = table_view())) return false;
+            try {
+                while (bulk_pool.size() < (size_t) kBulkThreads) bulk_pool.emplace_back([this] { bulk_loop(); });
+            } catch (const std::exception&) {
+                if (bulk_pool.empty()) return false;   // fewer threads only take longer
+            }
+            bulk.push_back(std::move(b));
+        }
+        bulk_cv.notify_all();
+        return true;
+    }
+
+    void bulk_loop() {
+        std::vector<const void*> at;
+        std::vector<uint64_t> bytes;
+        std::unique_lock<std::mutex> lk(bulk_mu);
+        for (;;) {
+            bulk_cv.wait(lk, [&] { return bulk_stop || !bulk.empty(); });
+            if (bulk_stop) return;
+            const std::shared_ptr<Bulk> b = bulk.front();
+            const size_t i0 = b->next, n = std::min(kBulkBatch, b->rows.size() - i0);
+            b->next += n;
+            if (b->next == b->rows.size()) bulk.pop_front();
+            std::shared_ptr<const platform::MappedFile> view = table;
+            table_rows += n;
+            if (bulk.empty() || table_rows >= kBulkView) {
+                table_rows = 0;
+                table = bulk.empty() ? nullptr : table_view();
+                if (!table && !bulk.empty()) table = view;   // no second view: the first one goes on
+            }
+            lk.unlock();
+            const uint8_t* const data = view->data();
+            const uint32_t* rows = b->rows.data() + i0;
+            at.clear();
+            bytes.clear();
+            for (size_t i = 0; i < n; ++i)
+                if (rows[i] < n_rows) {
+                    at.push_back(data + (uint64_t) rows[i] * row_bytes);
+                    bytes.push_back(row_bytes);
+                }
+            platform::advise_willneed(at.data(), bytes.data(), at.size());
+            const bool ok = copy_rows(data, n_rows, row_bytes, rows, n, b->out + i0 * row_bytes);
+            {
+                std::lock_guard<std::mutex> done(mu);
+                stats.reads += at.size();
+                stats.bytes += (uint64_t) at.size() * PAGE;
+                if (!ok && error.empty()) {
+                    error = "PleReader: a table read failed (the OS could not read a page of it)";
+                    cancel_queued();
+                }
+                b->left -= n;
+                if (b->left == 0) {
+                    last_read_us = std::max(last_read_us, now_us());
+                    const auto it = tickets.find(b->ticket);
+                    if (it != tickets.end()) it->second.pending = 0;
+                }
+                if (b->left == 0 || !ok) signal_done();
+            }
+            if (ok) {   // `out` may be gone from here on: the cache takes the rows from the view
+                for (size_t k = 0; k < n; k += 64) {
+                    std::lock_guard<std::mutex> cached(mu);
+                    for (size_t i = k; i < std::min(n, k + 64); ++i)
+                        if (rows[i] < n_rows) cache.insert(rows[i], data + (uint64_t) rows[i] * row_bytes);
+                }
+            }
+            view.reset();       // the last batch of a view closes it here, beside the other threads' reads
+            lk.lock();
+        }
+    }
+
+    /// Ends the bulk threads; rows no thread has taken are dropped.
+    void stop_bulk() {
+        {
+            std::lock_guard<std::mutex> lk(bulk_mu);
+            bulk_stop = true;
+            bulk.clear();
+        }
+        bulk_cv.notify_all();
+        for (std::thread& t : bulk_pool) t.join();
+        bulk_pool.clear();
+        bulk_stop = false;
+        table.reset();
+        table_rows = 0;
+    }
+#endif
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
@@ -538,6 +690,9 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
         return false;
     }
     impl_->table_offset = table_offset;
+#if defined(_WIN32)
+    impl_->path = path;
+#endif
     impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * PAGE);
@@ -592,6 +747,9 @@ bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err,
 
 void PleReader::close() {
     Impl& m = *impl_;
+#if defined(_WIN32)
+    m.stop_bulk();
+#endif
     if (m.worker.joinable()) {
         {
             std::lock_guard<std::mutex> lk(m.mu);
@@ -683,6 +841,20 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const double now = now_us();
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
+#if defined(_WIN32)
+    if (n > kBulkRows && m.delay_us <= 0 && m.error.empty()) {
+        m.tickets[id].pending = 1;
+        lk.unlock();
+        if (m.queue_bulk(id, rows, n, out_raw)) {
+            lk.lock();
+            m.stats.requests += n;
+            lk.unlock();
+            if (rearm) m.cv_work.notify_one();
+            return Ticket{id};
+        }
+        lk.lock();
+    }
+#endif
     const uint32_t rb = m.row_bytes;
     for (size_t i = 0; i < n; ++i) {
         uint8_t* dst = out_raw + i * rb;

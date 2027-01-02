@@ -229,6 +229,45 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         }
     }
 
+    // Whole prompts: requests of tens of thousands of rows from several callers, together more than one view of a bulk
+    // reader takes, with decode windows between them. Then closing while such requests are in flight.
+    for (uint64_t cache : {(uint64_t) 0, (uint64_t) 4096}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(rd.open(path.string(), kHeader, kRows, 64, cache, err, rb), "open: %s", err.c_str());
+        std::vector<std::thread> callers;
+        for (int w = 0; w < 4; ++w) {
+            callers.emplace_back([&, w] {
+                std::mt19937_64 own(50 + (uint64_t) w);
+                std::string e;
+                for (const size_t tokens : {(size_t) 64, (size_t) 65, (size_t) 2048, (size_t) 5001}) {
+                    Pending big, window;
+                    big.rows = window_rows(own, tokens);
+                    big.out.assign(big.rows.size() * rb, 0xCC);
+                    big.t = rd.issue(big.rows.data(), big.rows.size(), big.out.data());
+                    window.rows = window_rows(own, 2);
+                    window.out.assign(window.rows.size() * rb, 0xCC);
+                    window.t = rd.issue(window.rows.data(), window.rows.size(), window.out.data());
+                    CHECK(rd.collect(window.t, e), "window beside a prompt: %s", e.c_str());
+                    rows_match(window.rows, window.out.data(), rb, "window beside a prompt");
+                    CHECK(rd.collect(big.t, e, false), "prompt: %s", e.c_str());
+                    rows_match(big.rows, big.out.data(), rb, "prompt");
+                }
+            });
+        }
+        for (auto& t : callers) t.join();
+        std::vector<Pending> live(3);
+        for (auto& p : live) {
+            p.rows = window_rows(rng, 8000);
+            p.out.assign(p.rows.size() * rb, 0);
+            p.t = rd.issue(p.rows.data(), p.rows.size(), p.out.data());
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        rd.close();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(ms < 5000, "close with prompts in flight took %.0f ms", ms);
+    }
+
     // Closing with tickets in flight (reads held back, nobody collecting) returns, and the reader opens again.
     {
         ng::PleReader rd;
