@@ -164,7 +164,9 @@ private:
         void disarm() { armed = false; }
     };
     // prefill_ffn_ahead.cpp
-    StqPeerPrefill* stq_peer_for(int tl) const;
+    StqPeerPrefill* stq_peer_for(int tl, int tokens) const;
+    /// Whether a read of `tokens` takes layer `tl`'s peer experts from the file, its card being behind a narrow link.
+    bool peer_from_file(int tl, int tokens) const;
     const prefill::ShareRates* stq_share_rates_for(int tl) const;
     prefill::PeerShare* active_share(int tl) const;
 

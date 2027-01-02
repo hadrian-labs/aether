@@ -30,6 +30,12 @@ constexpr int kEngramRows = 2048;                  // tokens of Engram rows a ch
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
 constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
+// A peer card behind a link slower than this (PCIe x1, bytes a second) takes no part in a read of at least kNarrowTokens:
+// its products' rows come back slower than the main card reads the same experts from the file.
+constexpr double kNarrowLink = 2e9;
+constexpr int kNarrowTokens = 1024;
+inline bool narrow_link(double bytes_per_second) { return bytes_per_second > 0 && bytes_per_second < kNarrowLink; }   // 0: unknown
+inline bool peer_read_from_file(double bytes_per_second, int tokens) { return tokens >= kNarrowTokens && narrow_link(bytes_per_second); }
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)

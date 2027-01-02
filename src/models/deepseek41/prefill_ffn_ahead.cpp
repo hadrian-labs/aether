@@ -5,8 +5,14 @@
 namespace basalt::models::deepseek41 {
 
 // The second card that computes layer `tl`'s peer experts in --gpu-mode peer or --gpu-mode split, or null without one.
-StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl) const {
-    if (!stq_peers_.empty() && tier_) {
+bool PrefillFfnImpl::peer_from_file(int tl, int tokens) const {
+    if (!file_stride_ || !tier_ || stq_peers_.empty()) return false;
+    const prefill::ShareRates* r = tier_->share_rates_for(tl);
+    return r && prefillp::peer_read_from_file(r->link1, tokens);
+}
+
+StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl, int tokens) const {
+    if (!stq_peers_.empty() && tier_ && !peer_from_file(tl, tokens)) {
         if (tl < 0 || (size_t) tl >= (size_t) g_.n_layers) return nullptr;
         const int idx = tier_->peer_card_index(tl);
         if (idx >= 0 && (size_t) idx < stq_peers_.size() && stq_peers_[(size_t) idx])

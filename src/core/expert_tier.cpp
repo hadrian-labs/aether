@@ -261,6 +261,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
+    if (s_.ring_for_peers && s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;   // before the RAM tier is sized
     uint64_t usable = read_usable();
     if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
         main_homes = std::min(main_homes, main_homes_in(free_b));

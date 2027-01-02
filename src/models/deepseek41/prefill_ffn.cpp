@@ -66,7 +66,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     PromptHost& host = m_.prompt_host();
     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
-    if (all_stq_ && host.ring && m_.cards() == 1 && !tier_->peer()) {
+    if (all_stq_ && host.ring && m_.cards() == 1) {
         const auto stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
         if (stride * prefillp::kFileBanks * prefillp::kFileBatch <= slot_ * host.ring_pieces) file_stride_ = stride;
     }
@@ -243,7 +243,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
-        stq_peer_for(il - tier_lo_) != nullptr) {
+        stq_peer_for(il - tier_lo_, T) != nullptr) {
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
         if (!stage_ok(cudaEventRecord(x_f16_ev_, st), err)) return false;
         ids_x_f16_ready_ = true;

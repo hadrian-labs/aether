@@ -30,7 +30,7 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
     for (int r = 0; r < g_.n_expert && reads.size() < batch * (prefillp::kFileBanks - 2); ++r) {
         const int e = tier_->ranked(tl, r);
         const auto src = tier_->locate(tl, e);
-        if (src.dev || src.pinned || src.peer) continue;
+        if (src.dev || src.pinned || (src.peer && !peer_from_file(tl, rows))) continue;
         if (reads.size() % batch == 0 && !acquire_bank(reads.size() / batch, err)) return false;
         primed_[e] = file_request(il, e, reads.size(), reads);
     }
@@ -53,7 +53,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const int tl = il - tier_lo_;
     // --gpu-mode peer / split: a long chunk hands the second card its own experts and/or a priced share of RAM or
     // offloadable experts; under ~64 tokens the per-layer x-copy and return cost more than parallel products save
-    StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl) : nullptr;
+    StqPeerPrefill* sp = T >= 64 ? stq_peer_for(tl, T) : nullptr;
+    const bool peer_file = peer_from_file(tl, T);
     if (sp && T > sp->max_tokens()) sp = nullptr;
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
@@ -251,7 +252,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     std::vector<ActiveExp*> disk;
     size_t early = 0, reserved = 0;
     if (file_stride_) {
-        auto split = std::stable_partition(other.begin(), other.end(), [](const ActiveExp& a) { return a.src.dev || a.src.pinned; });
+        auto split = std::stable_partition(other.begin(), other.end(), [&](const ActiveExp& a) { return a.src.dev || a.src.pinned || (a.src.peer && !peer_file); });
         if (stq_reads_.busy()) {
             // Retry on demand if a speculative read failed: it may not be needed.
             std::string ignored;
@@ -279,7 +280,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             }
             other.swap(ordered);
         }
-        for (auto& a : other) if (!a.src.dev && !a.src.pinned && !a.early) disk.push_back(&a);
+        for (auto& a : other) if (!a.src.dev && !a.src.pinned && !(a.src.peer && !peer_file) && !a.early) disk.push_back(&a);
         if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err, /*mapped_elsewhere=*/false))
             return false;
     }
@@ -457,7 +458,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             cudaStreamWaitEvent(copy_, B.done, 0);
             if (src.pinned) {
                 cudaMemcpyAsync(B.blobs, src.pinned, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
-            } else if (src.peer && tier_ && tier_->peer_for(tl)) {
+            } else if (src.peer && !ae.file_blob && tier_ && tier_->peer_for(tl)) {
                 int main_dev = 0;
                 cudaGetDevice(&main_dev);
                 const cudaError_t pe =

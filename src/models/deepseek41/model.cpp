@@ -295,8 +295,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
-    // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
-    if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&
+    // The STQ reader stages individual blobs in banks, not whole layers of MMQ groups. Beside peer cards it reads what the
+    // file alone holds and the peers' experts the main card takes over (a layer split keeps its own path).
+    if (cards() == 1 && s.share_stride &&
         std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3))
         s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
     s.share_max_tokens = prefillp::kMaxChunk;
@@ -337,6 +338,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         for (size_t c = 1; c < s.gpus.cards.size(); ++c)
             if (core::device_rates(s.gpus.cards[c].device).link_bytes < kPeerLinkShare * main_link) s.peers_read_ram = false;
     }
+    if (s.gpus.mode == program::GpuMode::Peer && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3))
+        for (size_t c = 1; c < s.gpus.cards.size(); ++c)
+            if (prefillp::narrow_link(core::device_rates(s.gpus.cards[c].device).link_bytes)) s.ring_for_peers = true;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's

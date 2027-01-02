@@ -85,7 +85,19 @@ static void early_experts() {
     }
 }
 
+// Only a card in an x1 slot stays out, and only of a long read: an unknown link (0) is no narrow one.
+static void narrow_peer() {
+    for (const double x1 : {0.25e9, 0.985e9, 1.969e9}) {            // PCIe 1.0, 3.0 and 4.0, one lane
+        CHECK(peer_read_from_file(x1, kNarrowTokens) && peer_read_from_file(x1, 16384));
+        CHECK(!peer_read_from_file(x1, kNarrowTokens - 1) && !peer_read_from_file(x1, 64));
+    }
+    for (const double wide : {3.94e9, 7.877e9, 31.5e9, 63.0e9})     // 3.0 x4, 4.0 x4, 5.0 x8, 5.0 x16
+        CHECK(!narrow_link(wide) && !peer_read_from_file(wide, 16384));
+    CHECK(!narrow_link(0) && !peer_read_from_file(0, 16384));
+}
+
 int main() {
+    narrow_peer();
     early_experts();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor

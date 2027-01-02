@@ -141,9 +141,12 @@ modes it runs.
 
 ## Long prompts
 
-- On one card, the trellis (STQ, EXL3) experts that stay in the file are read in batches of 8 while the card works on the ones before
-  them. One RTX 5060 Ti 16 GB (PCIe 5.0 x8), 96 GB of RAM, 172 of 384 experts a layer in the file: 4,096 tokens in 9.1 s against 19.0
+- On one card, and beside peer cards, the trellis (STQ, EXL3) experts that stay in the file are read in batches of 8 while the card
+  works on the ones before them. One RTX 5060 Ti 16 GB (PCIe 5.0 x8), 96 GB of RAM, 172 of 384 experts a layer in the file: 4,096 tokens in 9.1 s against 19.0
   one read at a time, 16,384 in 23.5 s against 51.3.
+- A peer card in a PCIe x1 slot takes no part in a read of 1,024 tokens or more: the main card reads that card's experts from the file,
+  which is quicker than waiting for its results. It still computes them while writing and for shorter prompts. Three RTX 5060 Ti 16 GB
+  (PCIe 5.0 x8, 3.0 x1, 4.0 x4): 4,096 tokens in 7.4 s against 16.5, 8,192 in 11.7 s against 28.7.
 - Chunks are 16,384 tokens, halved down to 256 to fit memory.
 - A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
